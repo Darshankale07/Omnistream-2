@@ -11,6 +11,7 @@ import com.example.anime.domain.model.AnimeAudioTrack
 import com.example.anime.domain.model.AnimeCollectionEntry
 import com.example.anime.domain.model.AnimeCollectionStatus
 import com.example.anime.domain.model.AnimeEpisode
+import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeFeedSection
 import com.example.anime.domain.model.AnimeItem
 import com.example.anime.domain.model.AnimeResolvedStream
@@ -77,7 +78,16 @@ class AnimeRepository(
             is AnimeServiceResult.Failure -> {
                 // Return stale cached metadata gracefully if offline / rate-limited
                 if (cached.isNotEmpty()) {
-                    AnimeServiceResult.Success(cached.map { it.toDomain() }, fromCache = true)
+                    val retryAfter = if (remote.reason == AnimeErrorReason.RATE_LIMITED) {
+                        remote.retryAfterSeconds ?: 60
+                    } else {
+                        null
+                    }
+                    AnimeServiceResult.Success(
+                        data = cached.map { it.toDomain() },
+                        fromCache = true,
+                        rateLimitedRetryAfterSeconds = retryAfter,
+                    )
                 } else {
                     remote
                 }
@@ -112,7 +122,16 @@ class AnimeRepository(
 
             is AnimeServiceResult.Failure -> {
                 if (cached != null) {
-                    AnimeServiceResult.Success(cached.toDomain(), fromCache = true)
+                    val retryAfter = if (remote.reason == AnimeErrorReason.RATE_LIMITED) {
+                        remote.retryAfterSeconds ?: 60
+                    } else {
+                        null
+                    }
+                    AnimeServiceResult.Success(
+                        data = cached.toDomain(),
+                        fromCache = true,
+                        rateLimitedRetryAfterSeconds = retryAfter,
+                    )
                 } else {
                     remote
                 }
@@ -257,6 +276,43 @@ class AnimeRepository(
     }
 
     /**
+     * Increments the user's watched episode counter by +1 and saves it in Room.
+     * Automatically sets Watching, and promotes to Completed once the final episode is reached.
+     */
+    suspend fun incrementEpisodeWatched(
+        item: AnimeItem,
+    ): AnimeCollectionEntry = withContext(Dispatchers.IO) {
+        val existing = collectionDao.getEntry(item.anilistId)
+        val now = clock()
+        val totalEpisodes = item.episodeCount ?: existing?.totalEpisodes
+        val rawNext = (existing?.lastWatchedEpisodeNumber ?: 0) + 1
+        val nextEpisode = if (totalEpisodes != null && totalEpisodes > 0) {
+            rawNext.coerceAtMost(totalEpisodes)
+        } else {
+            rawNext
+        }
+        val nextStatus = if (totalEpisodes != null && totalEpisodes > 0 && nextEpisode >= totalEpisodes) {
+            AnimeCollectionStatus.COMPLETED
+        } else {
+            AnimeCollectionStatus.WATCHING
+        }
+        val entity = AnimeCollectionEntity(
+            anilistId = item.anilistId,
+            title = item.title,
+            coverImageUrl = item.coverImageUrl ?: existing?.coverImageUrl,
+            bannerImageUrl = item.bannerImageUrl ?: existing?.bannerImageUrl,
+            totalEpisodes = totalEpisodes,
+            status = nextStatus.name,
+            lastWatchedEpisodeNumber = nextEpisode,
+            lastWatchedEpisodeId = existing?.lastWatchedEpisodeId,
+            lastPositionMs = existing?.lastPositionMs ?: 0L,
+            updatedAt = now,
+        )
+        collectionDao.upsert(entity)
+        entity.toDomain()
+    }
+
+    /**
      * Records episode resume progress.
      * - Automatically sets collection status to WATCHING when playback starts.
      * - Automatically promotes status to COMPLETED once >= 90% of the final episode is watched.
@@ -354,6 +410,10 @@ class AnimeRepository(
         format = format,
         cachedAt = cachedAt,
         expiresAt = expiresAt,
+        studio = studio,
+        trailerYoutubeId = trailerYoutubeId,
+        trailerSite = trailerSite,
+        streamingLinksJson = AnimeDetailCacheEntity.encodeStreamingLinks(streamingLinks),
     )
 
     companion object {

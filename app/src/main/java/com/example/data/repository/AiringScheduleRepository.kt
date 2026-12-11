@@ -1,8 +1,10 @@
 package com.example.data.repository
 
 import com.example.anime.data.remote.anilist.AniListService
+import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.core.AppLogger
+import com.example.core.ScheduleTimeFormatter
 import com.example.core.UrlSecurity
 import com.example.data.local.dao.AiringScheduleCacheDao
 import com.example.data.local.entity.AiringScheduleCacheEntity
@@ -114,6 +116,76 @@ class AiringScheduleRepository(
             )
         }
         resolved
+    }
+
+    /**
+     * AniList-only 7-day rolling airing schedule (device local time, 6h Room cache).
+     * Never calls any third-party proxy or scraper. On HTTP 429 or transient network error,
+     * returns cached entries with [AnimeServiceResult.Success.rateLimitedRetryAfterSeconds] when available.
+     */
+    suspend fun getAnime7DayScheduleResult(
+        forceRefresh: Boolean = false,
+        timeZone: TimeZone = TimeZone.getDefault(),
+    ): AnimeServiceResult<List<AnimeAiringScheduleEntry>> = withContext(Dispatchers.IO) {
+        val nowMs = clock()
+        val cachedEntity = airingScheduleCacheDao.getByKey(ANIME_7DAY_KEY)
+        val cachedEntries = cachedEntity?.let { decodeAnimeSchedule(it.payloadJson) }.orEmpty()
+
+        if (!forceRefresh && cachedEntity != null && cachedEntity.expiresAt > nowMs && cachedEntries.isNotEmpty()) {
+            return@withContext AnimeServiceResult.Success(
+                data = cachedEntries,
+                fromCache = true,
+            )
+        }
+
+        val startOfTodaySec = ScheduleTimeFormatter.localStartOfTodayEpochSeconds(nowMs, timeZone)
+        val endOf7DaysSec = startOfTodaySec + (7L * 24L * 60L * 60L) - 1L
+
+        when (val remote = aniListService.fetchAiringSchedule(startOfTodaySec, endOf7DaysSec)) {
+            is AnimeServiceResult.Success -> {
+                if (remote.data.isNotEmpty()) {
+                    val encoded = animeListAdapter.toJson(
+                        remote.data.map { entry ->
+                            CachedAnimeScheduleDto(
+                                anilistId = entry.anilistId,
+                                title = entry.title,
+                                coverImageUrl = entry.coverImageUrl,
+                                episodeNumber = entry.episodeNumber,
+                                airingAtEpochSeconds = entry.airingAtEpochSeconds,
+                                sourceLabel = "AniList",
+                            )
+                        },
+                    )
+                    airingScheduleCacheDao.upsert(
+                        AiringScheduleCacheEntity(
+                            scheduleKey = ANIME_7DAY_KEY,
+                            source = "AniList",
+                            payloadJson = encoded,
+                            cachedAt = nowMs,
+                            expiresAt = nowMs + SCHEDULE_TTL_MS,
+                        ),
+                    )
+                }
+                AnimeServiceResult.Success(remote.data, fromCache = false)
+            }
+
+            is AnimeServiceResult.Failure -> {
+                if (cachedEntries.isNotEmpty()) {
+                    val retryAfter = if (remote.reason == AnimeErrorReason.RATE_LIMITED) {
+                        remote.retryAfterSeconds ?: 60
+                    } else {
+                        null
+                    }
+                    AnimeServiceResult.Success(
+                        data = cachedEntries,
+                        fromCache = true,
+                        rateLimitedRetryAfterSeconds = retryAfter,
+                    )
+                } else {
+                    remote
+                }
+            }
+        }
     }
 
     suspend fun getUpcomingTvSchedule(

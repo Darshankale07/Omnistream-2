@@ -8,6 +8,10 @@ import com.example.anime.domain.model.AnimeCollectionEntry
 import com.example.anime.domain.model.AnimeCollectionStatus
 import com.example.anime.domain.model.AnimeItem
 import com.example.anime.domain.model.AnimeStatus
+import com.example.anime.domain.model.AnimeStreamingLink
+import com.example.core.UrlSecurity
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Long-TTL Room cache for AniList discovery feeds (Trending, Top Rated, Currently Airing).
@@ -73,6 +77,10 @@ data class AnimeDetailCacheEntity(
     val format: String?,
     val cachedAt: Long,
     val expiresAt: Long,
+    val studio: String? = null,
+    val trailerYoutubeId: String? = null,
+    val trailerSite: String? = null,
+    val streamingLinksJson: String = "[]",
 ) {
     fun toDomain(): AnimeItem = AnimeItem(
         anilistId = anilistId,
@@ -88,7 +96,49 @@ data class AnimeDetailCacheEntity(
         status = AnimeStatus.fromApiOrNull(status),
         seasonYear = seasonYear,
         format = format,
+        studio = studio?.takeIf { it.isNotBlank() },
+        trailerYoutubeId = trailerYoutubeId?.takeIf { it.isNotBlank() },
+        trailerSite = trailerSite?.takeIf { it.isNotBlank() },
+        streamingLinks = decodeStreamingLinks(streamingLinksJson),
     )
+
+    companion object {
+        fun encodeStreamingLinks(links: List<AnimeStreamingLink>): String {
+            val array = JSONArray()
+            links.forEach { link ->
+                val safeUrl = UrlSecurity.sanitizeAnimeStreamingUrlOrNull(link.url) ?: return@forEach
+                val site = link.site.trim()
+                if (site.isNotEmpty()) {
+                    array.put(
+                        JSONObject().apply {
+                            put("site", site)
+                            put("url", safeUrl)
+                        },
+                    )
+                }
+            }
+            return array.toString()
+        }
+
+        fun decodeStreamingLinks(rawJson: String?): List<AnimeStreamingLink> {
+            if (rawJson.isNullOrBlank()) return emptyList()
+            return try {
+                val array = JSONArray(rawJson)
+                buildList {
+                    for (i in 0 until array.length()) {
+                        val obj = array.optJSONObject(i) ?: continue
+                        val site = obj.optString("site").trim()
+                        val safeUrl = UrlSecurity.sanitizeAnimeStreamingUrlOrNull(obj.optString("url"))
+                        if (site.isNotEmpty() && safeUrl != null) {
+                            add(AnimeStreamingLink(site = site, url = safeUrl))
+                        }
+                    }
+                }.distinctBy { it.url }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
 }
 
 /**

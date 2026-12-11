@@ -107,7 +107,7 @@ class DetailsViewModel(
             resumePositionMs = base.resumePos,
             seasonState = seasonState,
             episodeProgress = epProgress,
-            hasInAppStreamAdapter = true,
+            hasInAppStreamAdapter = source.isPlayableInApp,
             preferredAudioLanguage = extra.audio,
             preferredSubtitleLanguage = extra.sub,
             downloads = extra.downloads,
@@ -278,6 +278,10 @@ class DetailsViewModel(
 
     fun dismissDownloadSheet() {
         downloadSheetFlow.value = DownloadSheetUiState.Hidden
+    }
+
+    fun showMessage(message: String) {
+        snackbarMessageFlow.value = message
     }
 
     fun clearSnackbarMessage() {

@@ -64,6 +64,10 @@ class OfflineDownloadRepository(
         downloadEngine.resumeDownload(downloadId)
     }
 
+    suspend fun cancelDownload(downloadId: String) = withContext(Dispatchers.IO) {
+        downloadEngine.cancelDownload(downloadId)
+    }
+
     suspend fun deleteDownload(downloadId: String) = withContext(Dispatchers.IO) {
         downloadEngine.deleteDownload(downloadId)
     }
@@ -72,8 +76,37 @@ class OfflineDownloadRepository(
         downloadEngine.deleteAllDownloads()
     }
 
+    fun isWifiOnlyEnabled(): Boolean = downloadEngine.isWifiOnlyEnabled()
+
     fun setWifiOnlyDownloads(enabled: Boolean) {
         downloadEngine.setWifiOnlyDownloads(enabled)
+    }
+
+    suspend fun enqueueDirectUrlDownload(
+        rawUrl: String,
+        title: String,
+        qualityLabel: String = "Original",
+    ): OfflineDownloadItem? = withContext(Dispatchers.IO) {
+        val safeUrl = com.example.core.UrlSecurity.sanitizeHttpsUrlOrNull(rawUrl) ?: return@withContext null
+        val mime = when {
+            safeUrl.contains(".m3u8", ignoreCase = true) -> "application/x-mpegURL"
+            safeUrl.contains(".mpd", ignoreCase = true) -> "application/dash+xml"
+            else -> "video/mp4"
+        }
+        val cleanTitle = title.trim().ifBlank {
+            safeUrl.substringAfterLast('/').substringBefore('?').substringBeforeLast('.').ifBlank { "Direct Video" }
+        }
+        val spec = DownloadRequestSpec(
+            mediaId = "direct_${safeUrl.hashCode()}",
+            mediaType = DownloadMediaType.MOVIE,
+            mediaSource = MediaSource.ARCHIVE_MOVIE,
+            title = cleanTitle,
+            streamUrl = safeUrl,
+            mimeType = mime,
+            qualityLabel = qualityLabel,
+            audioLanguage = "Original",
+        )
+        downloadEngine.enqueueDownload(spec)?.toDomain()
     }
 
     private fun OfflineDownloadEntity.toDomain(): OfflineDownloadItem {

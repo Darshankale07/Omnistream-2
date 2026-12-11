@@ -1082,17 +1082,18 @@ fun OttOfficialTrailerPlayer(
     onOpenSwitchServer: () -> Unit,
     embedUrlOverride: String? = null,
     isTrailerMode: Boolean = true,
+    applyTopSafePadding: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val safeYoutubeId = remember(youtubeVideoId) {
         UrlSecurity.sanitizeYoutubeVideoIdOrNull(youtubeVideoId)
     }
     val baseUrl = remember { PlaybackMediaRouter.embedOriginBaseUrl() }
-    val embedHtml = remember(youtubeVideoId, embedUrlOverride) {
+    val embedHtml = remember(youtubeVideoId, embedUrlOverride, baseUrl) {
         if (!embedUrlOverride.isNullOrBlank()) {
             PlaybackMediaRouter.buildGenericEmbedHtml(embedUrlOverride)
         } else {
-            PlaybackMediaRouter.buildYoutubeEmbedHtml(youtubeVideoId)
+            PlaybackMediaRouter.buildYoutubeEmbedHtml(youtubeVideoId, originUrl = baseUrl)
         }
     }
     val contentKey = remember(youtubeVideoId, embedUrlOverride) {
@@ -1131,196 +1132,33 @@ fun OttOfficialTrailerPlayer(
         }
     }
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
             .testTag("player_official_trailer_container"),
     ) {
-        if (embedHtml != null && !rendererFallbackMode) {
-            key(contentKey, useSoftwareLayer, reloadNonce) {
-                AndroidView(
-                    factory = { ctx ->
-                        val created = runCatching {
-                            WebView(ctx).apply {
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                )
-                                setBackgroundColor(android.graphics.Color.BLACK)
-                                // Hardware accelerated on real devices; software fallback on virtual GPUs without render nodes
-                                setLayerType(
-                                    if (useSoftwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_HARDWARE,
-                                    null,
-                                )
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                    setRendererPriorityPolicy(
-                                        WebView.RENDERER_PRIORITY_IMPORTANT,
-                                        /* waivedWhenNotVisible = */ false,
-                                    )
-                                }
-                                settings.apply {
-                                    javaScriptEnabled = true
-                                    domStorageEnabled = true
-                                    mediaPlaybackRequiresUserGesture = false
-                                    allowFileAccess = false
-                                    allowContentAccess = false
-                                    setSupportMultipleWindows(false)
-                                    javaScriptCanOpenWindowsAutomatically = false
-                                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                                    cacheMode = WebSettings.LOAD_DEFAULT
-                                }
-                                webChromeClient = object : WebChromeClient() {
-                                    override fun onCreateWindow(
-                                        view: WebView?,
-                                        isDialog: Boolean,
-                                        isUserGesture: Boolean,
-                                        resultMsg: android.os.Message?,
-                                    ): Boolean = false // Strictly block popups
-                                }
-                                webViewClient = createHardenedTrailerWebViewClient(
-                                    onRendererGone = { _ ->
-                                        webViewRef = null
-                                        if (!useSoftwareLayer) {
-                                            useSoftwareLayer = true
-                                        } else {
-                                            rendererFallbackMode = true
-                                        }
-                                    },
-                                    onMainFrameLoadFailed = {
-                                        rendererFallbackMode = true
-                                    },
-                                )
-                                tag = contentKey
-                                loadDataWithBaseURL(baseUrl, embedHtml, "text/html", "UTF-8", null)
-                                webViewRef = this
-                            }
-                        }.getOrElse { err ->
-                            AppLogger.w("OttTrailerPlayer", "WebView initialization failed", err)
-                            rendererFallbackMode = true
-                            View(ctx).apply {
-                                setBackgroundColor(android.graphics.Color.BLACK)
-                            }
-                        }
-                        created
-                    },
-                    update = { view ->
-                        if (view is WebView && view.tag != contentKey) {
-                            view.tag = contentKey
-                            view.loadDataWithBaseURL(baseUrl, embedHtml, "text/html", "UTF-8", null)
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
+        // Dedicated header bar placed ABOVE the WebView (never overlaid on top of YouTube's logo)
+        val headerMod = if (applyTopSafePadding) {
+            Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF0F1014))
+                .safeDrawingPadding()
+                .padding(horizontal = 10.dp, vertical = 6.dp)
         } else {
-            // Graceful fallback preview when Chromium renderer cannot initialize on headless/virtual GPUs
-            Card(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .widthIn(max = 460.dp)
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp)
-                    .testTag("player_trailer_fallback_card"),
-                colors = CardDefaults.cardColors(containerColor = Color(0xEE121722)),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                shape = RoundedCornerShape(18.dp),
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    if (thumbnailUrl != null) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(16f / 9f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xFF0A0D14)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            AsyncImage(
-                                model = thumbnailUrl,
-                                contentDescription = title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            Surface(
-                                color = Color(0xBB090B10),
-                                shape = CircleShape,
-                                modifier = Modifier.size(52.dp),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Filled.PlayArrow,
-                                        contentDescription = stringResource(R.string.player_trailer_reload),
-                                        tint = Color.White,
-                                        modifier = Modifier.size(28.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = title.ifBlank { stringResource(R.string.player_playing_official_trailer) },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = stringResource(R.string.player_trailer_renderer_fallback_body),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFD0D8E8),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Button(
-                            onClick = {
-                                useSoftwareLayer = true
-                                rendererFallbackMode = false
-                                reloadNonce += 1
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("player_trailer_reload_button"),
-                        ) {
-                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.player_trailer_reload))
-                        }
-                        OutlinedButton(
-                            onClick = onOpenSwitchServer,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("player_trailer_fallback_switch_server_button"),
-                        ) {
-                            Text(stringResource(R.string.player_switch_server), color = Color.White)
-                        }
-                    }
-                }
-            }
+            Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF0F1014))
+                .padding(horizontal = 10.dp, vertical = 4.dp)
         }
 
-        // Subtle floating top bar with Back button, "Playing Official Trailer" pill, and Switch Server pill
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.TopCenter)
-                .safeDrawingPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = headerMod.testTag("player_trailer_header_bar"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Surface(
-                color = Color(0xAA090B10),
+                color = Color(0xFF181A20),
                 shape = CircleShape,
             ) {
                 IconButton(
@@ -1338,7 +1176,7 @@ fun OttOfficialTrailerPlayer(
             }
 
             Surface(
-                color = Color(0xBB0D131F),
+                color = Color(0xFF181A20),
                 shape = RoundedCornerShape(20.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
                 modifier = Modifier.testTag("player_official_trailer_pill"),
@@ -1369,7 +1207,7 @@ fun OttOfficialTrailerPlayer(
 
             Surface(
                 onClick = onOpenSwitchServer,
-                color = Color(0xBB141A26),
+                color = Color(0xFF181A20),
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
@@ -1386,6 +1224,186 @@ fun OttOfficialTrailerPlayer(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.secondary,
                     )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (embedHtml != null && !rendererFallbackMode) {
+                key(contentKey, useSoftwareLayer, reloadNonce) {
+                    AndroidView(
+                        factory = { ctx ->
+                            val created = runCatching {
+                                WebView(ctx).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    )
+                                    setBackgroundColor(android.graphics.Color.BLACK)
+                                    // Hardware accelerated on real devices; software fallback on virtual GPUs without render nodes
+                                    setLayerType(
+                                        if (useSoftwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_HARDWARE,
+                                        null,
+                                    )
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        setRendererPriorityPolicy(
+                                            WebView.RENDERER_PRIORITY_IMPORTANT,
+                                            /* waivedWhenNotVisible = */ false,
+                                        )
+                                    }
+                                    settings.apply {
+                                        javaScriptEnabled = true
+                                        domStorageEnabled = true
+                                        mediaPlaybackRequiresUserGesture = false
+                                        allowFileAccess = false
+                                        allowContentAccess = false
+                                        setSupportMultipleWindows(false)
+                                        javaScriptCanOpenWindowsAutomatically = false
+                                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                        cacheMode = WebSettings.LOAD_DEFAULT
+                                    }
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onCreateWindow(
+                                            view: WebView?,
+                                            isDialog: Boolean,
+                                            isUserGesture: Boolean,
+                                            resultMsg: android.os.Message?,
+                                        ): Boolean = false // Strictly block popups
+                                    }
+                                    webViewClient = createHardenedTrailerWebViewClient(
+                                        onRendererGone = { _ ->
+                                            webViewRef = null
+                                            if (!useSoftwareLayer) {
+                                                useSoftwareLayer = true
+                                            } else {
+                                                rendererFallbackMode = true
+                                            }
+                                        },
+                                        onMainFrameLoadFailed = {
+                                            rendererFallbackMode = true
+                                        },
+                                    )
+                                    tag = contentKey
+                                    loadDataWithBaseURL(baseUrl, embedHtml, "text/html", "UTF-8", null)
+                                    webViewRef = this
+                                }
+                            }.getOrElse { err ->
+                                AppLogger.w("OttTrailerPlayer", "WebView initialization failed", err)
+                                rendererFallbackMode = true
+                                View(ctx).apply {
+                                    setBackgroundColor(android.graphics.Color.BLACK)
+                                }
+                            }
+                            created
+                        },
+                        update = { view ->
+                            if (view is WebView && view.tag != contentKey) {
+                                view.tag = contentKey
+                                view.loadDataWithBaseURL(baseUrl, embedHtml, "text/html", "UTF-8", null)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            } else {
+                // Graceful fallback preview when Chromium renderer cannot initialize on headless/virtual GPUs
+                Card(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .widthIn(max = 460.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp)
+                        .testTag("player_trailer_fallback_card"),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xEE121722)),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shape = RoundedCornerShape(18.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (thumbnailUrl != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF0A0D14)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                AsyncImage(
+                                    model = thumbnailUrl,
+                                    contentDescription = title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                                Surface(
+                                    color = Color(0xBB090B10),
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(52.dp),
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Filled.PlayArrow,
+                                            contentDescription = stringResource(R.string.player_trailer_reload),
+                                            tint = Color.White,
+                                            modifier = Modifier.size(28.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = title.ifBlank { stringResource(R.string.player_playing_official_trailer) },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(R.string.player_trailer_renderer_fallback_body),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFD0D8E8),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    useSoftwareLayer = true
+                                    rendererFallbackMode = false
+                                    reloadNonce += 1
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("player_trailer_reload_button"),
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.player_trailer_reload))
+                            }
+                            OutlinedButton(
+                                onClick = onOpenSwitchServer,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("player_trailer_fallback_switch_server_button"),
+                            ) {
+                                Text(stringResource(R.string.player_switch_server), color = Color.White)
+                            }
+                        }
+                    }
                 }
             }
         }

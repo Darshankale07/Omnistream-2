@@ -7,7 +7,7 @@
     <string name="nav_clips">Clips</string>
     <string name="nav_live_tv">Live TV</string>
     <string name="nav_my_space">My Space</string>
-    <string name="nav_library">My Space</string>
+    <string name="nav_library">Library</string>
     <string name="nav_settings">Settings</string>
 
     <!-- Setup -->
@@ -26,7 +26,7 @@
     <string name="home_section_free">Free to Watch</string>
     <string name="home_section_live">Live TV</string>
     <string name="home_tmdb_banner_title">Connect TMDB for Trending &amp; Details</string>
-    <string name="home_tmdb_banner_body">Add your free personal TMDB key in Settings to unlock Trending, Popular, Cast, and Where to Watch.</string>
+    <string name="home_tmdb_banner_body">Add your free personal TMDB key in Settings to unlock Trending, Popular, Cast, Trailers, and Episode Guides.</string>
     <string name="home_tmdb_banner_action">Add Key</string>
     <string name="home_offline_badge">Offline Cache</string>
 
@@ -63,14 +63,6 @@
     <string name="details_overview">Overview</string>
     <string name="details_cast">Cast</string>
     <string name="details_similar">Similar Titles</string>
-    <string name="details_where_to_watch">Where to Watch</string>
-    <string name="details_justwatch_attribution">Watch availability data provided by JustWatch</string>
-    <string name="details_no_providers">No streaming providers listed for your region yet.</string>
-    <string name="details_open_justwatch">View on TMDB / JustWatch</string>
-    <string name="details_provider_stream">Stream</string>
-    <string name="details_provider_rent">Rent</string>
-    <string name="details_provider_buy">Buy</string>
-    <string name="details_provider_free">Free</string>
 
     <!-- Player -->
     <string name="player_verifying">Verifying exact stream…</string>
@@ -124,9 +116,22 @@
     <string name="anime_tab_discover">Discover</string>
     <string name="anime_tab_search">Search</string>
     <string name="anime_tab_collection">My List</string>
-    <string name="anime_section_trending">Trending Anime</string>
+    <string name="anime_section_trending">Trending</string>
     <string name="anime_section_top_rated">Top Rated</string>
     <string name="anime_section_airing">Currently Airing</string>
+    <string name="anime_section_popular_season">Popular This Season</string>
+    <string name="anime_subtitle_header">Discover • Airing Schedule • My List</string>
+    <string name="anime_watch_trailer">Watch Trailer</string>
+    <string name="anime_increment_episode">+1 Episode Watched</string>
+    <string name="anime_watched_progress">Watched %1$d / %2$d episodes</string>
+    <string name="anime_watched_progress_open">Watched %1$d episodes</string>
+    <string name="anime_rate_limit_cached">AniList is busy — showing cached results. Try again in %1$ds.</string>
+    <string name="anime_studio_label">Studio</string>
+    <string name="anime_status_releasing">Airing</string>
+    <string name="anime_status_finished">Finished</string>
+    <string name="anime_status_upcoming">Upcoming</string>
+    <string name="anime_status_hiatus">Hiatus</string>
+    <string name="anime_status_cancelled">Cancelled</string>
     <string name="anime_search_hint">Search anime titles…</string>
     <string name="anime_filter_all">All</string>
     <string name="anime_collection_empty">No anime in this category yet. Open any anime to add it to your collection.</string>
@@ -147,8 +152,8 @@
     <string name="settings_tmdb_proxy_label">TMDB Proxy Override URL (Optional)</string>
     <string name="settings_media_stream_label">Movies &amp; TV Stream Adapter URL (Optional)</string>
     <string name="settings_tmdb_proxy_active">Keyless Cinemeta &amp; TVmaze active by default (no key needed)</string>
-    <string name="settings_region_section">Watch Providers Region</string>
-    <string name="settings_region_desc">Used for "Where to Watch" streaming availability (defaults to India / IN).</string>
+    <string name="settings_region_section">Content Region</string>
+    <string name="settings_region_desc">Used for regional catalog discovery and release listings (defaults to India / IN).</string>
     <string name="settings_providers_saved">Developer provider overrides saved</string>
     <string name="settings_providers_reset">Reset to automatic default providers</string>
     <string name="settings_reset_default">Reset to Default</string>
@@ -196,7 +201,7 @@
     <string name="details_direct_ott_badge">Direct Links</string>
     <string name="settings_enrichment_proxy_label">Enrichment Proxy Override URL (Optional)</string>
     <string name="anime_tab_schedule">Schedule</string>
-    <string name="anime_schedule_subtitle">7-Day Airing Schedule • Local Time (IST)</string>
+    <string name="anime_schedule_subtitle">7-Day Airing Schedule • Local Time</string>
     <string name="anime_schedule_empty_day">No anime episodes scheduled for this day yet.</string>
     <string name="details_watch_now">Watch Now</string>
     <string name="details_audio_subtitle_pill">Audio: %1$s • Subtitles: %2$s</string>
@@ -218,8 +223,8 @@
     <string name="player_episodes_drawer_title">Episodes</string>
     <string name="player_next_episode_in">Next Episode in %1$ds</string>
     <string name="player_play_now">Play Now</string>
-    <string name="player_stream_unavailable_title">Stream Unavailable</string>
-    <string name="player_stream_unavailable_body">We could not reach a playable stream for this title right now. Try switching servers or retrying.</string>
+    <string name="player_stream_unavailable_title">Stream unavailable</string>
+    <string name="player_stream_unavailable_body">This exact stream could not be played right now. Tap Retry to try again.</string>
     <string name="player_speed_2x_boost">2x Speed</string>
 
     <!-- Offline Download Manager -->
@@ -240,6 +245,7 @@
     <string name="download_failed_resolve">Could not resolve a downloadable stream right now.</string>
     <string name="download_pause_cd">Pause download</string>
     <string name="download_resume_cd">Resume download</string>
+    <string name="download_cancel_cd">Cancel download</string>
     <string name="download_delete_cd">Delete download</string>
     <string name="download_play_offline_cd">Play offline</string>
     <string name="download_offline_badge">OFFLINE</string>
@@ -357,9 +363,20 @@
     <string name="live_tv_select_channel">Select a channel or radio station below to start playing</string>
     <string name="live_tv_empty">No live channels loaded right now.</string>
     <string name="local_files_pick_videos">Pick Videos</string>
+    <string name="local_files_open_file">Open File</string>
     <string name="local_files_scan_folder">Scan Folder</string>
+    <string name="local_files_open_link">Open Link</string>
     <string name="local_files_scanning">Scanning videos &amp; matching posters…</string>
-    <string name="local_files_empty">Tap Pick Videos or Scan Folder to play videos stored on your device with subtitles and poster art.</string>
+    <string name="local_files_empty">Tap Pick Videos, Open File, Scan Folder, or Open Link to play local videos or direct HTTPS streams.</string>
+    <string name="direct_link_dialog_title">Open Direct Video Link</string>
+    <string name="direct_link_dialog_desc">Paste a direct HTTPS video stream (.mp4, .m3u8, .mpd, .mkv). Only secure https:// links are allowed.</string>
+    <string name="direct_link_url_label">HTTPS Video URL</string>
+    <string name="direct_link_url_hint">https://example.com/video.mp4</string>
+    <string name="direct_link_title_label">Title (Optional)</string>
+    <string name="direct_link_title_hint">My Video</string>
+    <string name="direct_link_https_error">Enter a valid https:// URL. Non-HTTPS, javascript:, file:, data:, and intent: links are blocked.</string>
+    <string name="direct_link_play">Play</string>
+    <string name="direct_link_download">Download</string>
 
     <!-- Clean 2-Level Settings -->
     <string name="settings_row_video_quality">Video Quality</string>

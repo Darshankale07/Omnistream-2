@@ -9,6 +9,9 @@ import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Rational
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -23,24 +26,24 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -50,13 +53,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -64,7 +68,6 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -78,40 +81,115 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.anime.domain.model.AnimeAudioTrack
-import com.example.core.DurationUtils
+import com.example.domain.model.MediaItem
 import com.example.ui.theme.OmniIcons
+import com.example.ui.theme.rememberAmbientWashColor
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
+/**
+ * Single unified PlayerScreen used by Archive.org, IPTV-org live TV, offline downloads,
+ * local device files, direct HTTPS links, series, and anime.
+ *
+ * Uses a single `movableContentOf` ExoPlayer surface so Portrait, Fullscreen Landscape,
+ * Floating Mini-Player, rotation, and Picture-in-Picture never restart playback.
+ */
 @OptIn(UnstableApi::class)
 @Composable
 fun PlayerScreen(
     viewModel: PlayerViewModel,
+    presentationMode: WatchPresentationMode,
     isInPipMode: Boolean,
+    pendingWatchPartyCode: String? = null,
+    onConsumePendingWatchPartyCode: () -> Unit = {},
     onPlayerPlayingStateChanged: (Boolean) -> Unit,
-    onBack: () -> Unit,
+    onModeChanged: (WatchPresentationMode) -> Unit,
+    onSelectUpNextItem: (MediaItem) -> Unit = {},
+    onCloseSession: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val exoPlayer by viewModel.playerFlow.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
-    val lifecycleOwner = LocalLifecycleOwner.current
+    val activity = remember(context) { context.findHostActivity() }
     val haptics = LocalHapticFeedback.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+
+    val effectiveMode = if (isInPipMode) WatchPresentationMode.FULLSCREEN else presentationMode
 
     var controlsVisible by remember { mutableStateOf(true) }
     var isScreenLocked by remember { mutableStateOf(false) }
     var unlockButtonVisible by remember { mutableStateOf(false) }
     var seekFeedbackText by remember { mutableStateOf<String?>(null) }
-    var showSpeedDialog by remember { mutableStateOf(false) }
+
     var showQualityDialog by remember { mutableStateOf(false) }
-    var showAudioSubtitleDialog by remember { mutableStateOf(false) }
-    var showSwitchServerDialog by remember { mutableStateOf(false) }
-    var awaitingServerSwitch by remember { mutableStateOf(false) }
-    var showEpisodesDrawer by remember { mutableStateOf(false) }
-    var isLandscapeLocked by remember { mutableStateOf(false) }
+    var showSpeedDialog by remember { mutableStateOf(false) }
+    var showAudioSubtitleSheet by remember { mutableStateOf(false) }
+    var showMoreOptionsSheet by remember { mutableStateOf(false) }
+    var showSwitchServerSheet by remember { mutableStateOf(false) }
+    var showWatchPartySheet by remember { mutableStateOf(false) }
+    var showFullscreenSideDrawer by remember { mutableStateOf(false) }
+    var showFullscreenPartyChat by remember { mutableStateOf(false) }
+    var pendingJoinCodeInput by remember { mutableStateOf("") }
     var dismissedNextEpKey by remember { mutableStateOf<String?>(null) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+
+    val ambientGlowColor = rememberAmbientWashColor(
+        imageUrl = state.posterUrl,
+        fallback = MaterialTheme.colorScheme.secondary,
+    )
+
+    LaunchedEffect(pendingWatchPartyCode) {
+        if (!pendingWatchPartyCode.isNullOrBlank()) {
+            pendingJoinCodeInput = pendingWatchPartyCode
+            showWatchPartySheet = true
+            onConsumePendingWatchPartyCode()
+        }
+    }
+
+    LaunchedEffect(state.snackbarMessage) {
+        if (state.snackbarMessage != null) {
+            delay(2_600L)
+            viewModel.clearSnackbarMessage()
+        }
+    }
 
     LaunchedEffect(state.isPlaying) { onPlayerPlayingStateChanged(state.isPlaying) }
     DisposableEffect(Unit) { onDispose { onPlayerPlayingStateChanged(false) } }
+
+    DisposableEffect(activity, effectiveMode) {
+        if (effectiveMode != WatchPresentationMode.MINI_PLAYER) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    DisposableEffect(activity, effectiveMode, isInPipMode) {
+        val act = activity
+        if (act != null) {
+            val controller = WindowCompat.getInsetsController(act.window, act.window.decorView)
+            if (effectiveMode == WatchPresentationMode.FULLSCREEN && !isInPipMode) {
+                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        onDispose {
+            val a = activity ?: return@onDispose
+            if (effectiveMode == WatchPresentationMode.FULLSCREEN) {
+                a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                WindowCompat.getInsetsController(a.window, a.window.decorView)
+                    .show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
 
     DisposableEffect(lifecycleOwner, isInPipMode) {
         val observer = LifecycleEventObserver { _, event ->
@@ -120,10 +198,10 @@ fun PlayerScreen(
                     isInPipMode = isInPipMode,
                     isChangingConfigurations = activity?.isChangingConfigurations == true,
                 )
+                Lifecycle.Event.ON_START -> viewModel.onHostStart()
                 Lifecycle.Event.ON_DESTROY -> viewModel.onHostDestroy(
                     isChangingConfigurations = activity?.isChangingConfigurations == true,
                 )
-                Lifecycle.Event.ON_START -> viewModel.onHostStart()
                 else -> Unit
             }
         }
@@ -131,34 +209,10 @@ fun PlayerScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(activity) {
-        val window = activity?.window
-        if (window != null) {
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        }
-        onDispose {
-            if (window != null) {
-                WindowCompat.getInsetsController(window, window.decorView)
-                    .show(WindowInsetsCompat.Type.systemBars())
-            }
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
-    }
-
-    LaunchedEffect(controlsVisible, state.isPlaying, isScreenLocked) {
-        if (controlsVisible && state.isPlaying && !isScreenLocked) {
+    LaunchedEffect(controlsVisible, state.isPlaying, isScreenLocked, effectiveMode) {
+        if (controlsVisible && state.isPlaying && !isScreenLocked && effectiveMode != WatchPresentationMode.MINI_PLAYER) {
             delay(3_500L)
             controlsVisible = false
-        }
-    }
-
-    LaunchedEffect(unlockButtonVisible, isScreenLocked) {
-        if (unlockButtonVisible && isScreenLocked) {
-            delay(3_000L)
-            unlockButtonVisible = false
         }
     }
 
@@ -169,12 +223,15 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(awaitingServerSwitch, state.isResolving, state.connectingServerName, state.error) {
-        if (awaitingServerSwitch && !state.isResolving && state.connectingServerName == null) {
-            awaitingServerSwitch = false
-            if (state.error == null) {
-                showSwitchServerDialog = false
+    BackHandler(enabled = effectiveMode != WatchPresentationMode.MINI_PLAYER) {
+        when (effectiveMode) {
+            WatchPresentationMode.FULLSCREEN -> {
+                showFullscreenSideDrawer = false
+                showFullscreenPartyChat = false
+                onModeChanged(WatchPresentationMode.PORTRAIT)
             }
+            WatchPresentationMode.PORTRAIT -> onModeChanged(WatchPresentationMode.MINI_PLAYER)
+            WatchPresentationMode.MINI_PLAYER -> Unit
         }
     }
 
@@ -182,294 +239,747 @@ fun PlayerScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            val name = queryFileName(context, uri) ?: "External Subtitles"
+            val name = queryFileName(context, uri)?.ifBlank { null } ?: "Local Subtitle"
             viewModel.attachLocalSubtitle(uri, name)
         }
     }
 
-    fun triggerPip() {
+    val triggerPip: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, 9))
-                .build()
-            activity.enterPictureInPictureMode(params)
+            runCatching {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                activity.enterPictureInPictureMode(params)
+            }
         }
     }
 
-    fun toggleFullscreenOrientation() {
-        if (activity == null) return
-        isLandscapeLocked = !isLandscapeLocked
-        activity.requestedOrientation = if (isLandscapeLocked) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    val captureScreenshot: () -> Unit = {
+        val pv = playerViewRef
+        if (pv == null) {
+            viewModel.showTransientMessage("Video surface not ready")
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            FrameScreenshotCapturer.captureFrameBitmap(pv) { bmp ->
+                if (bmp == null) {
+                    viewModel.showTransientMessage("Unable to capture frame")
+                } else {
+                    scope.launch {
+                        when (val res = FrameScreenshotCapturer.saveBitmapToPictures(context, bmp, state.title)) {
+                            is ScreenshotResult.Saved ->
+                                viewModel.showTransientMessage("Saved to Pictures/OmniStream/${res.displayName}")
+                            is ScreenshotResult.Failed ->
+                                viewModel.showTransientMessage("Screenshot failed")
+                        }
+                    }
+                }
+            }
         }
     }
 
-    val currentEpisodeKey = "${state.seasonNumber}_${state.episodeNumber}"
-    val remainingMs = (state.durationMs - state.currentPositionMs).coerceAtLeast(0L)
-    val showNextEpCountdown = !state.isLive &&
-        !isInPipMode &&
-        state.error == null &&
-        state.hasNextEpisode &&
-        state.durationMs > 20_000L &&
-        remainingMs in 1_000L..15_000L &&
-        dismissedNextEpKey != currentEpisodeKey
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .testTag("player_root"),
-    ) {
-        // In-App Official Trailer / HTML Embed OR ExoPlayer Video Surface
-        if ((state.isPlayingTrailer && state.fallbackTrailerYoutubeId != null) || state.isPlayingEmbed) {
-            OttOfficialTrailerPlayer(
-                youtubeVideoId = state.fallbackTrailerYoutubeId.orEmpty(),
-                title = state.title,
-                onBack = onBack,
-                onOpenSwitchServer = {
-                    viewModel.refreshServerStatuses()
-                    showSwitchServerDialog = true
-                },
-                embedUrlOverride = state.embedWebUrl,
-                isTrailerMode = state.isPlayingTrailer,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else if (exoPlayer != null && state.error == null) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = false
-                        keepScreenOn = true
-                        resizeMode = state.aspectRatioMode.resizeMode
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        player = exoPlayer
-                        SubtitleStyleApplier.applyToPlayerView(this, state.subtitleStyle)
-                    }
-                },
-                update = { view ->
-                    if (view.player !== exoPlayer) view.player = exoPlayer
-                    if (view.resizeMode != state.aspectRatioMode.resizeMode) {
-                        view.resizeMode = state.aspectRatioMode.resizeMode
-                    }
-                    SubtitleStyleApplier.applyToPlayerView(view, state.subtitleStyle)
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        // JioHotstar-grade Gesture Layer (brightness, volume, double-tap seek, long-press 2x speed)
-        if (state.error == null && !state.isPlayingTrailer) {
-            OttPlayerGestureLayer(
-                activity = activity,
-                isLocked = isScreenLocked,
-                isLive = state.isLive,
-                isInPipMode = isInPipMode,
-                onSingleTap = {
-                    if (isScreenLocked) {
-                        unlockButtonVisible = !unlockButtonVisible
-                    } else {
-                        controlsVisible = !controlsVisible
-                    }
-                },
-                onDoubleTapSeek = { deltaMs, label ->
-                    viewModel.seekBy(deltaMs)
-                    seekFeedbackText = label
-                },
-                onBoostSpeedChanged = viewModel::setTemporarySpeedBoost,
-            )
-        }
-
-        // Resolving / Buffering / Recovering Spinner
-        if (state.isResolving || state.isBuffering || state.isRecoveringStream) {
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+    val sharedVideoSurface = remember {
+        movableContentOf<Modifier> { slotModifier ->
+            Box(
+                modifier = slotModifier.background(Color.Black),
+                contentAlignment = Alignment.Center,
             ) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                if (!state.connectingServerName.isNullOrBlank()) {
-                    Text(
-                        text = stringResource(R.string.player_connecting_to_server, state.connectingServerName!!),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White,
-                        modifier = Modifier.testTag("player_connecting_status_text"),
+                val aspectMod = state.aspectRatioMode.forcedAspectRatio?.let { ratio ->
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(ratio)
+                } ?: Modifier.fillMaxSize()
+
+                val trailerId = state.fallbackTrailerYoutubeId
+                if (state.isPlayingTrailer && !trailerId.isNullOrBlank()) {
+                    OttOfficialTrailerPlayer(
+                        youtubeVideoId = trailerId,
+                        title = state.title.ifBlank { state.baseTitle },
+                        onBack = {
+                            if (effectiveMode == WatchPresentationMode.FULLSCREEN) {
+                                onModeChanged(WatchPresentationMode.PORTRAIT)
+                            } else {
+                                onCloseSession()
+                            }
+                        },
+                        onOpenSwitchServer = {
+                            viewModel.refreshServerStatuses()
+                            showSwitchServerSheet = true
+                        },
+                        applyTopSafePadding = effectiveMode == WatchPresentationMode.FULLSCREEN,
+                        modifier = Modifier.fillMaxSize(),
                     )
-                } else if (state.isRecoveringStream) {
-                    Text(
-                        text = stringResource(R.string.player_recovering_stream),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White,
+                } else if (exoPlayer != null) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                layoutParams = FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                useController = false
+                                keepScreenOn = true
+                                resizeMode = state.aspectRatioMode.resizeMode
+                                player = exoPlayer
+                                SubtitleStyleApplier.applyToPlayerView(this, state.subtitleStyle)
+                                state.videoCalibration.applyToViewIfSupported(this)
+                                playerViewRef = this
+                            }
+                        },
+                        update = { view ->
+                            if (view.player !== exoPlayer) view.player = exoPlayer
+                            if (view.resizeMode != state.aspectRatioMode.resizeMode) {
+                                view.resizeMode = state.aspectRatioMode.resizeMode
+                            }
+                            SubtitleStyleApplier.applyToPlayerView(view, state.subtitleStyle)
+                            state.videoCalibration.applyToViewIfSupported(view)
+                            playerViewRef = view
+                        },
+                        modifier = aspectMod,
                     )
-                } else if (state.isResolving) {
-                    Text(
-                        text = stringResource(R.string.player_verifying),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White,
+                }
+
+                if (state.videoCalibration.nightWarmth > 0.01f && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFFFF9800).copy(alpha = state.videoCalibration.nightWarmth * 0.24f)),
+                    )
+                }
+
+                if (state.isAudioOnlyBackground) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xCC090B10))
+                            .padding(16.dp),
+                    ) {
+                        Spacer(modifier = Modifier.weight(1f))
+                        Icon(
+                            imageVector = OmniIcons.Headphones,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.player_audio_only_bg),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+
+                if (effectiveMode != WatchPresentationMode.MINI_PLAYER &&
+                    (!state.primaryOverlayCueText.isNullOrBlank() || !state.secondaryOverlayCueText.isNullOrBlank())
+                ) {
+                    DualSubtitleOverlay(
+                        primaryText = state.primaryOverlayCueText,
+                        secondaryText = state.secondaryOverlayCueText,
+                        style = state.subtitleStyle,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                    )
+                }
+
+                if (state.watchParty.emojiBursts.isNotEmpty() && effectiveMode != WatchPresentationMode.MINI_PLAYER) {
+                    WatchPartyEmojiBurstOverlay(
+                        bursts = state.watchParty.emojiBursts,
+                        modifier = Modifier.align(Alignment.TopEnd),
                     )
                 }
             }
         }
+    }
 
-        // Double-tap seek feedback indicator
-        AnimatedVisibility(
-            visible = seekFeedbackText != null && !isInPipMode,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.Center),
-        ) {
-            Surface(
-                color = Color(0xBB090B10),
-                shape = RoundedCornerShape(16.dp),
+    val currentEpisodeKey = "${state.seasonNumber}_${state.episodeNumber}"
+    val remainingMs = if (state.durationMs > 0L) (state.durationMs - state.currentPositionMs).coerceAtLeast(0L) else Long.MAX_VALUE
+    val showNextEpCountdown = effectiveMode == WatchPresentationMode.FULLSCREEN &&
+        !isInPipMode &&
+        !state.isLive &&
+        state.hasNextEpisode &&
+        state.error == null &&
+        remainingMs in 1_000L..10_000L &&
+        dismissedNextEpKey != currentEpisodeKey
+
+    when (effectiveMode) {
+        WatchPresentationMode.MINI_PLAYER -> {
+            FloatingMiniPlayerBar(
+                title = state.title.ifBlank { state.baseTitle },
+                subtitle = state.activeServerDisplayName ?: state.selectedQualityLabel,
+                isPlaying = state.isPlaying,
+                positionMs = state.currentPositionMs,
+                durationMs = state.durationMs,
+                videoPreviewContent = { mod -> sharedVideoSurface(mod) },
+                onExpand = { onModeChanged(WatchPresentationMode.PORTRAIT) },
+                onTogglePlayPause = viewModel::togglePlayPause,
+                onClose = onCloseSession,
+                modifier = modifier,
+            )
+        }
+
+        WatchPresentationMode.PORTRAIT -> {
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+                    .statusBarsPadding()
+                    .testTag("watch_screen_portrait_root"),
             ) {
-                Text(
-                    text = seekFeedbackText.orEmpty(),
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .background(Color.Black),
+                ) {
+                    sharedVideoSurface(Modifier.fillMaxSize())
+
+                    if (state.error == null && !state.isPlayingTrailer) {
+                        OttPlayerGestureLayer(
+                            activity = activity,
+                            isLocked = false,
+                            isLive = state.isLive,
+                            isInPipMode = false,
+                            isPortraitMode = true,
+                            currentPositionMs = state.currentPositionMs,
+                            durationMs = state.durationMs,
+                            currentVolumeBoostPercent = state.audioDsp.volumeBoostPercent,
+                            onSingleTap = { controlsVisible = !controlsVisible },
+                            onDoubleTapSeek = { deltaMs, label ->
+                                viewModel.seekBy(deltaMs)
+                                seekFeedbackText = label
+                            },
+                            onCenterDoubleTap = viewModel::togglePlayPause,
+                            onBoostSpeedChanged = viewModel::setTemporarySpeedBoost,
+                            onSwipeDownMinimize = { onModeChanged(WatchPresentationMode.MINI_PLAYER) },
+                        )
+                    }
+
+                    if (state.isResolving || state.isBuffering || state.isRecoveringStream) {
+                        CircularProgressIndicator(
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
+
+                    if (state.error != null) {
+                        OttStreamUnavailableCard(
+                            onRetry = { viewModel.resolveAndPrepare(forceRefresh = true) },
+                            onSwitchServer = {
+                                viewModel.refreshServerStatuses()
+                                showSwitchServerSheet = true
+                            },
+                            onBack = onCloseSession,
+                            showSwitchServer = state.supportsServerSwitch && !state.isOfflineError,
+                            isOffline = state.isOfflineError,
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = controlsVisible && state.error == null && !state.isPlayingTrailer,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        CompactPortraitPlayerHud(
+                            state = state,
+                            onMinimize = { onModeChanged(WatchPresentationMode.MINI_PLAYER) },
+                            onTogglePlayPause = viewModel::togglePlayPause,
+                            onRewind = {
+                                viewModel.seekBy(-10_000L)
+                                seekFeedbackText = "-10s"
+                            },
+                            onForward = {
+                                viewModel.seekBy(10_000L)
+                                seekFeedbackText = "+10s"
+                            },
+                            onSeekTo = viewModel::seekTo,
+                            onOpenQuality = { showQualityDialog = true },
+                            onOpenSpeed = { showSpeedDialog = true },
+                            onOpenMoreOptions = { showMoreOptionsSheet = true },
+                            onEnterFullscreen = { onModeChanged(WatchPresentationMode.FULLSCREEN) },
+                        )
+                    }
+
+                    if (seekFeedbackText != null) {
+                        Surface(
+                            color = Color(0xBB090B10),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.align(Alignment.Center),
+                        ) {
+                            Text(
+                                text = seekFeedbackText.orEmpty(),
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f)) {
+                    PortraitWatchMetadataContent(
+                        state = state,
+                        ambientGlowColor = ambientGlowColor,
+                        onToggleMyList = viewModel::toggleMyList,
+                        onDownload = viewModel::enqueueCurrentDownload,
+                        onOpenAudioSubtitles = {
+                            viewModel.searchOnlineSubtitles(state.baseTitle.ifBlank { state.title })
+                            showAudioSubtitleSheet = true
+                        },
+                        onOpenWatchParty = { showWatchPartySheet = true },
+                        onOpenMoreOptions = { showMoreOptionsSheet = true },
+                        onOpenSwitchServer = {
+                            viewModel.refreshServerStatuses()
+                            showSwitchServerSheet = true
+                        },
+                        onSelectSeason = viewModel::selectDrawerSeason,
+                        onSelectSeriesEpisode = viewModel::jumpToEpisode,
+                        onSelectAnimeEpisode = viewModel::jumpToAnimeEpisode,
+                        onSelectUpNextItem = onSelectUpNextItem,
+                    )
+
+                    if (!state.snackbarMessage.isNullOrBlank()) {
+                        Surface(
+                            color = Color(0xE6141824),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 20.dp, start = 20.dp, end = 20.dp),
+                        ) {
+                            Text(
+                                text = state.snackbarMessage.orEmpty(),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        // Clean In-App Offline / Unavailable Card (Retry / Switch Server Bottom Sheet)
-        if (state.error != null) {
-            OttStreamUnavailableCard(
-                onRetry = { viewModel.resolveAndPrepare(forceRefresh = true) },
-                onSwitchServer = {
-                    viewModel.refreshServerStatuses()
-                    showSwitchServerDialog = true
-                },
-                onBack = onBack,
-                showSwitchServer = state.supportsServerSwitch && !state.isOfflineError,
-                isOffline = state.isOfflineError,
-                modifier = Modifier.align(Alignment.Center),
-            )
-        }
-
-        // Screen Lock Floating Unlock Pill
-        AnimatedVisibility(
-            visible = isScreenLocked && unlockButtonVisible && !isInPipMode && state.error == null && !state.isPlayingTrailer,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .safeDrawingPadding()
-                .padding(bottom = 28.dp),
-        ) {
-            OutlinedButton(
-                onClick = {
-                    isScreenLocked = false
-                    unlockButtonVisible = false
-                    controlsVisible = true
-                },
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("player_unlock_screen_button"),
+        WatchPresentationMode.FULLSCREEN -> {
+            Box(
+                modifier = modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .testTag("watch_screen_fullscreen_root"),
             ) {
-                Icon(Icons.Filled.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.player_unlock_screen), color = Color.White)
+                sharedVideoSurface(Modifier.fillMaxSize())
+
+                if (state.error == null && !state.isPlayingTrailer) {
+                    OttPlayerGestureLayer(
+                        activity = activity,
+                        isLocked = isScreenLocked,
+                        isLive = state.isLive,
+                        isInPipMode = isInPipMode,
+                        isPortraitMode = false,
+                        currentPositionMs = state.currentPositionMs,
+                        durationMs = state.durationMs,
+                        currentVolumeBoostPercent = state.audioDsp.volumeBoostPercent,
+                        onSingleTap = {
+                            if (isScreenLocked) {
+                                unlockButtonVisible = !unlockButtonVisible
+                            } else {
+                                controlsVisible = !controlsVisible
+                            }
+                        },
+                        onDoubleTapSeek = { deltaMs, label ->
+                            viewModel.seekBy(deltaMs)
+                            seekFeedbackText = label
+                        },
+                        onCenterDoubleTap = viewModel::togglePlayPause,
+                        onHorizontalScrubCommit = viewModel::seekTo,
+                        onVolumeBoostPercentChanged = viewModel::setVolumeBoostPercent,
+                        onBoostSpeedChanged = viewModel::setTemporarySpeedBoost,
+                    )
+                }
+
+                if (state.isResolving || state.isBuffering || state.isRecoveringStream) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.align(Alignment.Center),
+                    )
+                }
+
+                if (seekFeedbackText != null && !isInPipMode && !state.isPlayingTrailer) {
+                    Surface(
+                        color = Color(0xBB090B10),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.align(Alignment.Center),
+                    ) {
+                        Text(
+                            text = seekFeedbackText.orEmpty(),
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+                        )
+                    }
+                }
+
+                if (state.error != null) {
+                    OttStreamUnavailableCard(
+                        onRetry = { viewModel.resolveAndPrepare(forceRefresh = true) },
+                        onSwitchServer = {
+                            viewModel.refreshServerStatuses()
+                            showSwitchServerSheet = true
+                        },
+                        onBack = { onModeChanged(WatchPresentationMode.PORTRAIT) },
+                        showSwitchServer = state.supportsServerSwitch && !state.isOfflineError,
+                        isOffline = state.isOfflineError,
+                        modifier = Modifier.align(Alignment.Center),
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = isScreenLocked && unlockButtonVisible && !isInPipMode && state.error == null && !state.isPlayingTrailer,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .safeDrawingPadding()
+                        .padding(bottom = 28.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            isScreenLocked = false
+                            unlockButtonVisible = false
+                            controlsVisible = true
+                        },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("player_unlock_screen_button"),
+                    ) {
+                        Icon(Icons.Filled.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.player_unlock_screen), color = Color.White)
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = controlsVisible && !isScreenLocked && !isInPipMode && state.error == null && !state.isResolving && !state.isPlayingTrailer,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        PlayerControlsOverlay(
+                            state = state,
+                            canUsePip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O,
+                            onBack = { onModeChanged(WatchPresentationMode.PORTRAIT) },
+                            onTogglePlayPause = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                viewModel.togglePlayPause()
+                            },
+                            onRewind = {
+                                viewModel.seekBy(-10_000L)
+                                seekFeedbackText = "-10s"
+                            },
+                            onForward = {
+                                viewModel.seekBy(10_000L)
+                                seekFeedbackText = "+10s"
+                            },
+                            onSeekTo = viewModel::seekTo,
+                            onSkipIntro = {
+                                viewModel.skipIntro()
+                                seekFeedbackText = "+85s"
+                            },
+                            onNextEpisode = viewModel::playNextEpisode,
+                            onOpenSwitchServer = {
+                                viewModel.refreshServerStatuses()
+                                showSwitchServerSheet = true
+                            },
+                            onOpenEpisodesDrawer = { showFullscreenSideDrawer = true },
+                            onOpenQuality = { showQualityDialog = true },
+                            onOpenSpeed = { showSpeedDialog = true },
+                            onOpenAudioSubtitles = {
+                                viewModel.searchOnlineSubtitles(state.baseTitle.ifBlank { state.title })
+                                showAudioSubtitleSheet = true
+                            },
+                            onCycleAspectRatio = viewModel::cycleAspectRatio,
+                            onLockScreen = {
+                                isScreenLocked = true
+                                controlsVisible = false
+                                unlockButtonVisible = true
+                            },
+                            onEnterPip = triggerPip,
+                            onToggleFullscreen = { onModeChanged(WatchPresentationMode.PORTRAIT) },
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .safeDrawingPadding()
+                                .padding(top = 60.dp, end = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                color = Color(0xAA090B10),
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .clickable { showMoreOptionsSheet = true }
+                                    .testTag("fullscreen_more_options_button"),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.player_more_options_title), tint = Color.White, modifier = Modifier.size(20.dp))
+                                }
+                            }
+                            Surface(
+                                color = if (state.watchParty.isActive) MaterialTheme.colorScheme.primary else Color(0xAA090B10),
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        if (state.watchParty.isActive) {
+                                            showFullscreenPartyChat = !showFullscreenPartyChat
+                                        } else {
+                                            showWatchPartySheet = true
+                                        }
+                                    }
+                                    .testTag("fullscreen_watch_party_button"),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(OmniIcons.Chat, contentDescription = stringResource(R.string.watch_party_title), tint = Color.White, modifier = Modifier.size(20.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = state.autoSkipUndoToast != null && !isInPipMode,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .safeDrawingPadding()
+                        .padding(start = 20.dp, bottom = 76.dp),
+                ) {
+                    state.autoSkipUndoToast?.let { toast ->
+                        OttAutoSkipUndoToast(
+                            segmentLabel = toast.segmentLabel,
+                            onUndo = viewModel::undoLastAutoSkip,
+                        )
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = showNextEpCountdown,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .safeDrawingPadding()
+                        .padding(end = 20.dp, bottom = 76.dp),
+                ) {
+                    OttNextEpisodeCountdownCard(
+                        nextEpisodeTitle = state.nextEpisodeLabel ?: stringResource(R.string.player_next_episode),
+                        onPlayNow = {
+                            dismissedNextEpKey = currentEpisodeKey
+                            viewModel.playNextEpisode()
+                        },
+                        onCancel = { dismissedNextEpKey = currentEpisodeKey },
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = showFullscreenSideDrawer && !isInPipMode,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                ) {
+                    FullscreenRightSideDrawer(
+                        state = state,
+                        onSelectSeason = viewModel::selectDrawerSeason,
+                        onSelectSeriesEpisode = {
+                            viewModel.jumpToEpisode(it)
+                            showFullscreenSideDrawer = false
+                        },
+                        onSelectAnimeEpisode = {
+                            viewModel.jumpToAnimeEpisode(it)
+                            showFullscreenSideDrawer = false
+                        },
+                        onSelectUpNextItem = {
+                            showFullscreenSideDrawer = false
+                            onSelectUpNextItem(it)
+                        },
+                        onSwitchServer = { id, name ->
+                            viewModel.switchServer(targetProviderId = id, displayName = name)
+                            showFullscreenSideDrawer = false
+                        },
+                        onClose = { showFullscreenSideDrawer = false },
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = showFullscreenPartyChat && state.watchParty.isActive && !isInPipMode,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                ) {
+                    WatchPartySideChatDrawer(
+                        partyState = state.watchParty,
+                        onSendChat = viewModel::sendWatchPartyChat,
+                        onSendEmoji = viewModel::sendWatchPartyEmoji,
+                        onClose = { showFullscreenPartyChat = false },
+                    )
+                }
+
+                if (!state.snackbarMessage.isNullOrBlank() && !isInPipMode) {
+                    Surface(
+                        color = Color(0xE6141824),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .safeDrawingPadding()
+                            .padding(top = 18.dp),
+                    ) {
+                        Text(
+                            text = state.snackbarMessage.orEmpty(),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+                }
             }
-        }
-
-        // Controls Overlay
-        AnimatedVisibility(
-            visible = controlsVisible && !isScreenLocked && !isInPipMode && state.error == null && !state.isResolving && !state.isPlayingTrailer,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            PlayerControlsOverlay(
-                state = state,
-                canUsePip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O,
-                onBack = onBack,
-                onTogglePlayPause = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    viewModel.togglePlayPause()
-                },
-                onRewind = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    viewModel.seekBy(-10_000L)
-                    seekFeedbackText = "-10s"
-                },
-                onForward = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    viewModel.seekBy(10_000L)
-                    seekFeedbackText = "+10s"
-                },
-                onSeekTo = viewModel::seekTo,
-                onSkipIntro = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    viewModel.skipIntro()
-                    seekFeedbackText = "+85s"
-                },
-                onNextEpisode = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    viewModel.playNextEpisode()
-                },
-                onOpenSwitchServer = {
-                    viewModel.refreshServerStatuses()
-                    showSwitchServerDialog = true
-                },
-                onOpenEpisodesDrawer = { showEpisodesDrawer = true },
-                onOpenQuality = { showQualityDialog = true },
-                onOpenSpeed = { showSpeedDialog = true },
-                onOpenAudioSubtitles = { showAudioSubtitleDialog = true },
-                onCycleAspectRatio = viewModel::cycleAspectRatio,
-                onLockScreen = {
-                    isScreenLocked = true
-                    controlsVisible = false
-                    unlockButtonVisible = true
-                },
-                onEnterPip = ::triggerPip,
-                onToggleFullscreen = ::toggleFullscreenOrientation,
-            )
-        }
-
-        // 3-Second AniSkip / IntroDB Auto-Skip Undo Toast
-        AnimatedVisibility(
-            visible = state.autoSkipUndoToast != null && !isInPipMode,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .safeDrawingPadding()
-                .padding(start = 20.dp, bottom = 76.dp),
-        ) {
-            state.autoSkipUndoToast?.let { toast ->
-                OttAutoSkipUndoToast(
-                    segmentLabel = toast.segmentLabel,
-                    onUndo = viewModel::undoLastAutoSkip,
-                )
-            }
-        }
-
-        // Auto "Next Episode in 10s" Overlay during final 15s
-        AnimatedVisibility(
-            visible = showNextEpCountdown,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .safeDrawingPadding()
-                .padding(end = 20.dp, bottom = 76.dp),
-        ) {
-            OttNextEpisodeCountdownCard(
-                nextEpisodeTitle = state.nextEpisodeLabel ?: stringResource(R.string.player_next_episode),
-                onPlayNow = {
-                    dismissedNextEpKey = currentEpisodeKey
-                    viewModel.playNextEpisode()
-                },
-                onCancel = { dismissedNextEpKey = currentEpisodeKey },
-            )
         }
     }
 
-    // Unified Video Quality Dialog (Auto + real HLS/DASH tracks + Provider direct stream variants)
+    if (showMoreOptionsSheet) {
+        PlayerMoreOptionsSheet(
+            state = state,
+            onSelectAspectRatio = viewModel::selectAspectRatio,
+            onSetDspEnabled = viewModel::setAudioDspEnabled,
+            onSelectDspPreset = viewModel::selectAudioDspPreset,
+            onSetDspBand = viewModel::setAudioDspBandLevel,
+            onSetBassBoost = viewModel::setBassBoostStrength,
+            onSetVolumeBoost = viewModel::setVolumeBoostPercent,
+            onUpdateCalibration = viewModel::updateVideoCalibration,
+            onResetCalibration = viewModel::resetVideoCalibration,
+            onToggleAbRepeat = viewModel::toggleAbRepeatStep,
+            onClearAbRepeat = viewModel::clearAbRepeat,
+            onSelectSleepTimer = viewModel::selectSleepTimer,
+            onToggleAudioOnly = viewModel::toggleAudioOnlyBackground,
+            onCaptureScreenshot = captureScreenshot,
+            onLaunchExternalPlayer = {
+                val url = viewModel.getActivePlayableUrl()
+                if (url.isNullOrBlank()) {
+                    viewModel.showTransientMessage("No active video stream")
+                } else {
+                    val launched = CastAndExternalPlayerBridge.launchExternalPlayer(
+                        context = context,
+                        streamUrl = url,
+                        title = state.title,
+                        positionMs = state.currentPositionMs,
+                        chooserTitle = context.getString(R.string.player_external_handoff),
+                    )
+                    if (!launched) viewModel.showTransientMessage("No external video player found")
+                }
+            },
+            onOpenCastSettings = {
+                if (!CastAndExternalPlayerBridge.openCastSettings(context)) {
+                    viewModel.showTransientMessage("Cast settings unavailable")
+                }
+            },
+            onToggleLanCastBridge = {
+                if (state.lanCastUrl != null) {
+                    viewModel.stopLanCastBridge()
+                } else {
+                    viewModel.startLanCastBridge()
+                }
+            },
+            onNotify = viewModel::showTransientMessage,
+            onDismiss = { showMoreOptionsSheet = false },
+        )
+    }
+
+    if (showAudioSubtitleSheet) {
+        val audioChoices = remember(
+            state.isAnime,
+            state.animeAudioTrack,
+            state.audioVariants,
+            state.activeAudioVariantId,
+            state.embeddedAudioTracks,
+        ) {
+            buildList<OttAudioChoice> {
+                if (state.isAnime) {
+                    add(OttAudioChoice.AnimeMode(AnimeAudioTrack.SUB, "Japanese (SUB)", state.animeAudioTrack == AnimeAudioTrack.SUB))
+                    add(OttAudioChoice.AnimeMode(AnimeAudioTrack.DUB, "English (DUB)", state.animeAudioTrack == AnimeAudioTrack.DUB))
+                }
+                state.audioVariants.forEach { variant ->
+                    add(OttAudioChoice.ProviderVariant(variant, state.activeAudioVariantId == variant.id))
+                }
+                state.embeddedAudioTracks.forEach { track ->
+                    add(OttAudioChoice.Embedded(track))
+                }
+            }
+        }
+        UpgradedAudioSubtitlesSheet(
+            state = state,
+            audioChoices = audioChoices,
+            onSelectAudio = { choice ->
+                when (choice) {
+                    is OttAudioChoice.ProviderVariant -> viewModel.selectAudioVariant(choice.variant)
+                    is OttAudioChoice.Embedded -> viewModel.selectEmbeddedAudioTrack(choice.option)
+                    is OttAudioChoice.AnimeMode -> viewModel.switchAnimeAudioTrack(choice.track)
+                }
+            },
+            onDisableSubtitles = viewModel::disableSubtitles,
+            onSelectEmbeddedSubtitle = viewModel::selectEmbeddedSubtitle,
+            onSearchOnlineSubtitles = { q -> viewModel.searchOnlineSubtitles(q) },
+            onBindOnlineSubtitle = { track, isSecondary ->
+                viewModel.bindOnlineSubtitleZeroRestart(track, isSecondary = isSecondary)
+            },
+            onClearSecondarySubtitle = viewModel::clearSecondarySubtitle,
+            onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
+            onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
+            onResetSubtitleOffset = viewModel::resetSubtitleOffset,
+            onSelectSubtitleSize = viewModel::updateSubtitleSize,
+            onSelectSubtitleColor = viewModel::updateSubtitleColor,
+            onSelectSubtitleBgOpacity = viewModel::updateSubtitleBgOpacity,
+            onDismiss = { showAudioSubtitleSheet = false },
+        )
+    }
+
+    if (showWatchPartySheet) {
+        WatchPartyModalSheet(
+            partyState = state.watchParty,
+            initialJoinCode = pendingJoinCodeInput,
+            onHostRoom = viewModel::hostWatchParty,
+            onJoinRoom = { code, endpoint -> viewModel.joinWatchParty(code, endpoint) },
+            onSendChat = viewModel::sendWatchPartyChat,
+            onSendEmoji = viewModel::sendWatchPartyEmoji,
+            onLeaveRoom = viewModel::leaveWatchParty,
+            onNotify = viewModel::showTransientMessage,
+            onDismiss = { showWatchPartySheet = false },
+        )
+    }
+
+    if (showSwitchServerSheet) {
+        OttSwitchServerBottomSheet(
+            activeProviderId = state.providerId,
+            serverStatuses = state.serverStatuses,
+            availableServers = state.availableServers,
+            connectingServerName = state.connectingServerName,
+            onSelectServer = { serverId, displayName ->
+                viewModel.switchServer(targetProviderId = serverId, displayName = displayName)
+                showSwitchServerSheet = false
+            },
+            onDismiss = { showSwitchServerSheet = false },
+        )
+    }
+
     if (showQualityDialog) {
         OttQualityDialog(
             selectedQuality = state.selectedQuality,
@@ -485,7 +995,6 @@ fun PlayerScreen(
         )
     }
 
-    // Playback Speed Dialog
     if (showSpeedDialog) {
         val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
         AlertDialog(
@@ -524,492 +1033,38 @@ fun PlayerScreen(
             },
         )
     }
-
-    // Unified Audio (SUB/DUB, Provider Variants, Embedded Multi-Audio) & Subtitles + Sync Dialog
-    if (showAudioSubtitleDialog) {
-        val audioChoices = remember(
-            state.isAnime,
-            state.animeAudioTrack,
-            state.audioVariants,
-            state.activeAudioVariantId,
-            state.embeddedAudioTracks,
-        ) {
-            buildList<OttAudioChoice> {
-                if (state.isAnime) {
-                    add(
-                        OttAudioChoice.AnimeMode(
-                            track = AnimeAudioTrack.SUB,
-                            label = "Japanese (SUB)",
-                            selected = state.animeAudioTrack == AnimeAudioTrack.SUB,
-                        ),
-                    )
-                    add(
-                        OttAudioChoice.AnimeMode(
-                            track = AnimeAudioTrack.DUB,
-                            label = "English (DUB)",
-                            selected = state.animeAudioTrack == AnimeAudioTrack.DUB,
-                        ),
-                    )
-                }
-                state.audioVariants.forEach { variant ->
-                    add(
-                        OttAudioChoice.ProviderVariant(
-                            variant = variant,
-                            selected = state.activeAudioVariantId == variant.id,
-                        ),
-                    )
-                }
-                state.embeddedAudioTracks.forEach { track ->
-                    add(OttAudioChoice.Embedded(track))
-                }
-            }
-        }
-        OttAudioSubtitleDialog(
-            audioChoices = audioChoices,
-            embeddedSubtitles = state.embeddedSubtitles,
-            selectedSubtitleLabel = state.selectedSubtitleLabel,
-            subtitleStyle = state.subtitleStyle,
-            subtitleOffsetMs = state.subtitleOffsetMs,
-            isFetchingFallbackSubtitles = state.isFetchingFallbackSubtitles,
-            onSelectAudio = { choice ->
-                when (choice) {
-                    is OttAudioChoice.ProviderVariant -> viewModel.selectAudioVariant(choice.variant)
-                    is OttAudioChoice.Embedded -> viewModel.selectEmbeddedAudioTrack(choice.option)
-                    is OttAudioChoice.AnimeMode -> viewModel.switchAnimeAudioTrack(choice.track)
-                }
-            },
-            onDisableSubtitles = viewModel::disableSubtitles,
-            onSelectSubtitle = viewModel::selectEmbeddedSubtitle,
-            onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
-            onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
-            onResetSubtitleOffset = viewModel::resetSubtitleOffset,
-            onSelectSubtitleSize = viewModel::updateSubtitleSize,
-            onSelectSubtitleColor = viewModel::updateSubtitleColor,
-            onSelectSubtitleBgOpacity = viewModel::updateSubtitleBgOpacity,
-            onDismiss = { showAudioSubtitleDialog = false },
-        )
-    }
-
-    // Clean, Zero-Manual Switch Server ModalBottomSheet
-    if (showSwitchServerDialog) {
-        OttSwitchServerBottomSheet(
-            activeProviderId = state.providerId,
-            serverStatuses = state.serverStatuses,
-            availableServers = state.availableServers,
-            connectingServerName = state.connectingServerName,
-            onSelectServer = { serverId, displayName ->
-                awaitingServerSwitch = true
-                viewModel.switchServer(targetProviderId = serverId, displayName = displayName)
-            },
-            onDismiss = {
-                awaitingServerSwitch = false
-                showSwitchServerDialog = false
-            },
-        )
-    }
-
-    // Unified In-Player Episodes Drawer (supports both TV Series and Anime)
-    if (showEpisodesDrawer && state.hasEpisodesDrawer) {
-        if (state.isAnime) {
-            val animeItems = remember(state.animeEpisodes, state.episodeNumber) {
-                state.animeEpisodes.map { ep ->
-                    OttEpisodeDrawerItem(
-                        id = ep.episodeId,
-                        numberLabel = "Ep ${ep.number}",
-                        title = ep.title,
-                        isCurrent = ep.number == state.episodeNumber,
-                    )
-                }
-            }
-            OttEpisodesDrawerDialog(
-                episodes = animeItems,
-                onSelectEpisode = { clicked ->
-                    val ep = state.animeEpisodes.firstOrNull { it.episodeId == clicked.id }
-                    if (ep != null) viewModel.jumpToAnimeEpisode(ep)
-                },
-                onDismiss = { showEpisodesDrawer = false },
-            )
-        } else {
-            val drawerItems = remember(state.seasonEpisodes, state.seasonNumber, state.episodeNumber) {
-                state.seasonEpisodes.map { ep ->
-                    OttEpisodeDrawerItem(
-                        id = "s${ep.seasonNumber}_e${ep.episodeNumber}",
-                        numberLabel = "E${ep.episodeNumber}",
-                        title = ep.title,
-                        isCurrent = ep.seasonNumber == state.seasonNumber && ep.episodeNumber == state.episodeNumber,
-                    )
-                }
-            }
-            OttEpisodesDrawerDialog(
-                seasons = state.availableSeasons,
-                selectedSeason = state.seasonNumber,
-                episodes = drawerItems,
-                onSelectSeason = viewModel::selectDrawerSeason,
-                onSelectEpisode = { clicked ->
-                    val ep = state.seasonEpisodes.firstOrNull {
-                        "s${it.seasonNumber}_e${it.episodeNumber}" == clicked.id
-                    }
-                    if (ep != null) viewModel.jumpToEpisode(ep)
-                },
-                onDismiss = { showEpisodesDrawer = false },
-            )
-        }
-    }
 }
 
+/**
+ * Convenience overload for standalone NavHost routes; delegates directly to the single PlayerScreen.
+ */
 @Composable
-internal fun PlayerControlsOverlay(
-    state: PlayerUiState,
-    canUsePip: Boolean,
+fun PlayerScreen(
+    viewModel: PlayerViewModel,
+    isInPipMode: Boolean,
+    onPlayerPlayingStateChanged: (Boolean) -> Unit,
     onBack: () -> Unit,
-    onTogglePlayPause: () -> Unit,
-    onRewind: () -> Unit,
-    onForward: () -> Unit,
-    onSeekTo: (Long) -> Unit,
-    onSkipIntro: () -> Unit,
-    onNextEpisode: () -> Unit,
-    onOpenSwitchServer: () -> Unit,
-    onOpenEpisodesDrawer: () -> Unit,
-    onOpenQuality: () -> Unit,
-    onOpenSpeed: () -> Unit,
-    onOpenAudioSubtitles: () -> Unit,
-    onCycleAspectRatio: () -> Unit,
-    onLockScreen: () -> Unit,
-    onEnterPip: () -> Unit,
-    onToggleFullscreen: () -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xB3000000),
-                        Color(0x22000000),
-                        Color(0xCC000000),
-                    ),
-                ),
-            )
-            .safeDrawingPadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-    ) {
-        // Top bar: Back, Title + S1 E3, Switch Server, Episodes Drawer, Lock, PiP
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.TopCenter),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("player_back_button"),
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = stringResource(R.string.details_back_cd),
-                    tint = Color.White,
-                )
+    var mode by remember { mutableStateOf(WatchPresentationMode.PORTRAIT) }
+    PlayerScreen(
+        viewModel = viewModel,
+        presentationMode = mode,
+        isInPipMode = isInPipMode,
+        onPlayerPlayingStateChanged = onPlayerPlayingStateChanged,
+        onModeChanged = { next ->
+            if (next == WatchPresentationMode.MINI_PLAYER) {
+                onBack()
+            } else {
+                mode = next
             }
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = state.title,
-                style = MaterialTheme.typography.titleMedium,
-                color = Color.White,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (state.supportsServerSwitch) {
-                Surface(
-                    onClick = onOpenSwitchServer,
-                    color = Color(0x99141A26),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp)
-                        .testTag("player_switch_server_button"),
-                ) {
-                    Text(
-                        text = state.activeServerDisplayName ?: stringResource(R.string.player_switch_server),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
-                }
-            }
-            if (state.hasEpisodesDrawer) {
-                TextButton(
-                    onClick = onOpenEpisodesDrawer,
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("player_episodes_drawer_button"),
-                ) {
-                    Text(
-                        text = stringResource(R.string.player_episodes_drawer_title),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White,
-                    )
-                }
-            }
-            if (state.isLive) {
-                Surface(
-                    color = MaterialTheme.colorScheme.tertiary,
-                    shape = RoundedCornerShape(6.dp),
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.player_live_badge),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onTertiary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
-                }
-            }
-            IconButton(
-                onClick = onLockScreen,
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("player_lock_screen_button"),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Lock,
-                    contentDescription = stringResource(R.string.player_lock_screen_cd),
-                    tint = Color.White,
-                )
-            }
-            if (canUsePip) {
-                IconButton(
-                    onClick = onEnterPip,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("player_pip_button"),
-                ) {
-                    Icon(
-                        imageVector = OmniIcons.PictureInPicture,
-                        contentDescription = stringResource(R.string.player_pip_cd),
-                        tint = Color.White,
-                    )
-                }
-            }
-        }
-
-        // Center playback buttons
-        Row(
-            modifier = Modifier.align(Alignment.Center),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(28.dp),
-        ) {
-            if (!state.isLive) {
-                IconButton(
-                    onClick = onRewind,
-                    modifier = Modifier
-                        .size(56.dp)
-                        .testTag("player_rewind_button"),
-                ) {
-                    Icon(
-                        imageVector = OmniIcons.Replay10,
-                        contentDescription = stringResource(R.string.player_rewind_cd),
-                        tint = Color.White,
-                        modifier = Modifier.size(34.dp),
-                    )
-                }
-            }
-
-            Surface(
-                color = MaterialTheme.colorScheme.primary,
-                shape = CircleShape,
-                modifier = Modifier.size(64.dp),
-            ) {
-                IconButton(
-                    onClick = onTogglePlayPause,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag("player_play_pause_button"),
-                ) {
-                    Icon(
-                        imageVector = if (state.isPlaying) OmniIcons.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = stringResource(
-                            if (state.isPlaying) R.string.player_pause_cd else R.string.player_play_cd,
-                        ),
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(36.dp),
-                    )
-                }
-            }
-
-            if (!state.isLive) {
-                IconButton(
-                    onClick = onForward,
-                    modifier = Modifier
-                        .size(56.dp)
-                        .testTag("player_forward_button"),
-                ) {
-                    Icon(
-                        imageVector = OmniIcons.Forward10,
-                        contentDescription = stringResource(R.string.player_forward_cd),
-                        tint = Color.White,
-                        modifier = Modifier.size(34.dp),
-                    )
-                }
-            }
-        }
-
-        // Bottom Controls: Skip Intro + Buffered ScrubBar + Quality + Speed + Audio/Subtitles + Aspect Ratio + Fullscreen
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.BottomCenter),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (!state.isLive) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedButton(
-                        onClick = onSkipIntro,
-                        modifier = Modifier
-                            .height(40.dp)
-                            .testTag("player_skip_intro_button"),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.player_skip_intro),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                        )
-                    }
-                    if (state.hasNextEpisode) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        OutlinedButton(
-                            onClick = onNextEpisode,
-                            modifier = Modifier
-                                .height(40.dp)
-                                .testTag("player_next_episode_button"),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.player_next_episode),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (!state.isLive && state.durationMs > 0L) {
-                OttScrubBar(
-                    positionMs = state.currentPositionMs,
-                    bufferedPositionMs = state.bufferedPositionMs,
-                    durationMs = state.durationMs,
-                    onSeekTo = onSeekTo,
-                    skipSegments = state.skipSegments,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                if (!state.isLive) {
-                    Text(
-                        text = "${DurationUtils.formatDurationMs(state.currentPositionMs)} / ${
-                            DurationUtils.formatDurationMs(state.durationMs)
-                        }",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White,
-                    )
-                } else {
-                    Text(
-                        text = "Live Stream",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (!state.isLive) {
-                        TextButton(
-                            onClick = onOpenQuality,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("player_quality_button"),
-                        ) {
-                            Text(
-                                text = state.selectedQualityLabel,
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
-                        TextButton(
-                            onClick = onOpenSpeed,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("player_speed_button"),
-                        ) {
-                            Text(
-                                text = "${state.playbackSpeed}x",
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
-                    }
-
-                    TextButton(
-                        onClick = onCycleAspectRatio,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("player_aspect_ratio_button"),
-                    ) {
-                        Text(
-                            text = state.aspectRatioMode.label,
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onOpenAudioSubtitles,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("player_subtitles_button"),
-                    ) {
-                        Icon(
-                            imageVector = OmniIcons.Subtitles,
-                            contentDescription = stringResource(R.string.player_audio_subtitles_title),
-                            tint = if (state.selectedSubtitleLabel != null || state.activeAudioVariantId != null) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                Color.White
-                            },
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onToggleFullscreen,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("player_fullscreen_button"),
-                    ) {
-                        Icon(
-                            imageVector = OmniIcons.Fullscreen,
-                            contentDescription = stringResource(R.string.player_fullscreen_cd),
-                            tint = Color.White,
-                        )
-                    }
-                }
-            }
-        }
-    }
+        },
+        onCloseSession = onBack,
+    )
 }
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
     is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
+    is ContextWrapper -> baseContext.findHostActivity()
     else -> null
 }
 

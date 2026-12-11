@@ -31,6 +31,7 @@ data class AnimeSectionUiState(
     val items: List<AnimeItem> = emptyList(),
     val isLoading: Boolean = false,
     val error: AnimeErrorReason? = null,
+    val rateLimitRetryAfterSeconds: Int? = null,
 )
 
 data class AnimeSearchUiState(
@@ -45,15 +46,19 @@ data class AnimeSearchUiState(
 
 data class AnimeScheduleUiState(
     val entries: List<AnimeAiringScheduleEntry> = emptyList(),
-    val selectedDayIndex: Int = ScheduleTimeFormatter.istDayOfWeekIndex(System.currentTimeMillis()),
+    val selectedDayIndex: Int = ScheduleTimeFormatter.localDayOfWeekIndex(System.currentTimeMillis()),
     val isLoading: Boolean = false,
+    val error: AnimeErrorReason? = null,
+    val rateLimitRetryAfterSeconds: Int? = null,
 )
 
 data class AnimeCatalogUiState(
     val trending: AnimeSectionUiState = AnimeSectionUiState(isLoading = true),
     val topRated: AnimeSectionUiState = AnimeSectionUiState(isLoading = true),
     val airing: AnimeSectionUiState = AnimeSectionUiState(isLoading = true),
+    val popularThisSeason: AnimeSectionUiState = AnimeSectionUiState(isLoading = true),
     val isRefreshing: Boolean = false,
+    val rateLimitNoticeSeconds: Int? = null,
     val search: AnimeSearchUiState = AnimeSearchUiState(),
     val collection: List<AnimeCollectionEntry> = emptyList(),
     val schedule: AnimeScheduleUiState = AnimeScheduleUiState(),
@@ -62,6 +67,16 @@ data class AnimeCatalogUiState(
 private data class FeedLoadStatus(
     val isLoading: Boolean = false,
     val error: AnimeErrorReason? = null,
+    val rateLimitRetryAfterSeconds: Int? = null,
+)
+
+private data class FourFeedSections(
+    val trending: AnimeSectionUiState,
+    val topRated: AnimeSectionUiState,
+    val airing: AnimeSectionUiState,
+    val popularThisSeason: AnimeSectionUiState,
+    val isRefreshing: Boolean,
+    val rateLimitNoticeSeconds: Int?,
 )
 
 class AnimeCatalogViewModel(
@@ -77,26 +92,55 @@ class AnimeCatalogViewModel(
     private val scheduleStateFlow = MutableStateFlow(AnimeScheduleUiState())
     private var searchJob: Job? = null
 
-    private val feedsFlow = combine(
+    private val observedFeedsFlow = combine(
         animeRepository.observeFeed(AnimeFeedSection.TRENDING),
         animeRepository.observeFeed(AnimeFeedSection.TOP_RATED),
         animeRepository.observeFeed(AnimeFeedSection.CURRENTLY_AIRING),
+        animeRepository.observeFeed(AnimeFeedSection.POPULAR_THIS_SEASON),
+    ) { trending, topRated, airing, popularSeason ->
+        mapOf(
+            AnimeFeedSection.TRENDING to trending,
+            AnimeFeedSection.TOP_RATED to topRated,
+            AnimeFeedSection.CURRENTLY_AIRING to airing,
+            AnimeFeedSection.POPULAR_THIS_SEASON to popularSeason,
+        )
+    }
+
+    private val feedsFlow = combine(
+        observedFeedsFlow,
         feedStatus,
         isRefreshingFlow,
-    ) { trending, topRated, airing, statusMap, refreshing ->
-        fun sectionState(section: AnimeFeedSection, items: List<AnimeItem>): AnimeSectionUiState {
+    ) { itemsBySection, statusMap, refreshing ->
+        fun sectionState(section: AnimeFeedSection): AnimeSectionUiState {
+            val items = itemsBySection[section].orEmpty()
             val status = statusMap[section] ?: FeedLoadStatus()
             return AnimeSectionUiState(
                 items = items,
                 isLoading = status.isLoading && items.isEmpty(),
                 error = status.error,
+                rateLimitRetryAfterSeconds = status.rateLimitRetryAfterSeconds,
             )
         }
-        Triple(
-            sectionState(AnimeFeedSection.TRENDING, trending),
-            sectionState(AnimeFeedSection.TOP_RATED, topRated),
-            sectionState(AnimeFeedSection.CURRENTLY_AIRING, airing),
-        ) to refreshing
+
+        val trendingState = sectionState(AnimeFeedSection.TRENDING)
+        val topRatedState = sectionState(AnimeFeedSection.TOP_RATED)
+        val airingState = sectionState(AnimeFeedSection.CURRENTLY_AIRING)
+        val seasonState = sectionState(AnimeFeedSection.POPULAR_THIS_SEASON)
+        val maxRetryAfter = listOfNotNull(
+            trendingState.rateLimitRetryAfterSeconds,
+            topRatedState.rateLimitRetryAfterSeconds,
+            airingState.rateLimitRetryAfterSeconds,
+            seasonState.rateLimitRetryAfterSeconds,
+        ).maxOrNull()
+
+        FourFeedSections(
+            trending = trendingState,
+            topRated = topRatedState,
+            airing = airingState,
+            popularThisSeason = seasonState,
+            isRefreshing = refreshing,
+            rateLimitNoticeSeconds = maxRetryAfter,
+        )
     }
 
     val uiState: StateFlow<AnimeCatalogUiState> = combine(
@@ -104,12 +148,14 @@ class AnimeCatalogViewModel(
         searchStateFlow,
         animeRepository.observeCollection(),
         scheduleStateFlow,
-    ) { (sections, refreshing), searchState, collection, scheduleState ->
+    ) { sections, searchState, collection, scheduleState ->
         AnimeCatalogUiState(
-            trending = sections.first,
-            topRated = sections.second,
-            airing = sections.third,
-            isRefreshing = refreshing,
+            trending = sections.trending,
+            topRated = sections.topRated,
+            airing = sections.airing,
+            popularThisSeason = sections.popularThisSeason,
+            isRefreshing = sections.isRefreshing,
+            rateLimitNoticeSeconds = sections.rateLimitNoticeSeconds,
             search = searchState,
             collection = collection,
             schedule = scheduleState,
@@ -133,13 +179,28 @@ class AnimeCatalogViewModel(
     fun loadSchedule(forceRefresh: Boolean = true) {
         val repo = airingScheduleRepository ?: return
         viewModelScope.launch {
-            scheduleStateFlow.update { it.copy(isLoading = true) }
-            val entries = repo.getAnime7DaySchedule(forceRefresh = forceRefresh)
-            scheduleStateFlow.update {
-                it.copy(
-                    entries = entries,
-                    isLoading = false,
-                )
+            scheduleStateFlow.update { it.copy(isLoading = true, error = null) }
+            when (val result = repo.getAnime7DayScheduleResult(forceRefresh = forceRefresh)) {
+                is AnimeServiceResult.Success -> {
+                    scheduleStateFlow.update {
+                        it.copy(
+                            entries = result.data,
+                            isLoading = false,
+                            error = null,
+                            rateLimitRetryAfterSeconds = result.rateLimitedRetryAfterSeconds,
+                        )
+                    }
+                }
+
+                is AnimeServiceResult.Failure -> {
+                    scheduleStateFlow.update {
+                        it.copy(
+                            isLoading = false,
+                            error = result.reason,
+                            rateLimitRetryAfterSeconds = result.retryAfterSeconds,
+                        )
+                    }
+                }
             }
         }
     }
@@ -164,8 +225,20 @@ class AnimeCatalogViewModel(
         feedStatus.update { it + (section to FeedLoadStatus(isLoading = true)) }
         val result = animeRepository.loadFeed(section, forceRefresh = forceRefresh)
         val next = when (result) {
-            is AnimeServiceResult.Success -> FeedLoadStatus(isLoading = false)
-            is AnimeServiceResult.Failure -> FeedLoadStatus(isLoading = false, error = result.reason)
+            is AnimeServiceResult.Success -> FeedLoadStatus(
+                isLoading = false,
+                rateLimitRetryAfterSeconds = result.rateLimitedRetryAfterSeconds,
+            )
+
+            is AnimeServiceResult.Failure -> FeedLoadStatus(
+                isLoading = false,
+                error = result.reason,
+                rateLimitRetryAfterSeconds = if (result.reason == AnimeErrorReason.RATE_LIMITED) {
+                    result.retryAfterSeconds
+                } else {
+                    null
+                },
+            )
         }
         feedStatus.update { it + (section to next) }
     }

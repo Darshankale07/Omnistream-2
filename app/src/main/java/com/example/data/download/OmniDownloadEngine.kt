@@ -159,6 +159,8 @@ class OmniDownloadEngine(
         }
     }
 
+    fun isWifiOnlyEnabled(): Boolean = wifiOnlyEnabled
+
     fun setWifiOnlyDownloads(enabled: Boolean) {
         wifiOnlyEnabled = enabled
         runCatching {
@@ -279,6 +281,10 @@ class OmniDownloadEngine(
                 ensureProgressPollerRunning()
             }
         }
+    }
+
+    suspend fun cancelDownload(downloadId: String) {
+        deleteDownload(downloadId)
     }
 
     suspend fun deleteDownload(downloadId: String) {

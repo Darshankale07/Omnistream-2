@@ -54,14 +54,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.DurationUtils
+import com.example.core.UrlSecurity
 import com.example.data.download.DownloadStatus
 import com.example.data.download.OfflineDownloadItem
 import com.example.domain.model.AudioLanguagePreference
@@ -91,8 +97,10 @@ fun DetailsScreen(
     onOpenSimilar: (MediaItem) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val haptics = LocalHapticFeedback.current
+    val linkErrorMessage = stringResource(R.string.error_open_link_failed)
     var showCollectionDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
 
@@ -150,20 +158,14 @@ fun DetailsScreen(
                         onPlay = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             val item = loadState.details.item
-                            if (item.source.isSeries) {
-                                val targetSeason = state.collectionEntry?.lastWatchedSeason?.coerceAtLeast(1) ?: 1
-                                val targetEpisode = state.collectionEntry?.lastWatchedEpisode?.coerceAtLeast(1) ?: 1
-                                val epObj = state.seasonState.episodes.firstOrNull {
-                                    it.seasonNumber == targetSeason && it.episodeNumber == targetEpisode
-                                } ?: state.seasonState.episodes.firstOrNull()
-                                    ?: TvEpisode(
-                                        seasonNumber = targetSeason,
-                                        episodeNumber = targetEpisode,
-                                        title = "Episode $targetEpisode",
-                                    )
-                                onPlayEpisode(item, epObj)
-                            } else {
+                            if (item.source.isPlayableInApp) {
                                 onPlay(item)
+                            }
+                        },
+                        onWatchTrailer = { trailerUrl ->
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            if (!openSafeTrailerUrl(context, trailerUrl)) {
+                                viewModel.showMessage(linkErrorMessage)
                             }
                         },
                         onDownloadMovie = {
@@ -173,7 +175,9 @@ fun DetailsScreen(
                         onSelectSeason = viewModel::selectSeason,
                         onPlayEpisode = { ep ->
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onPlayEpisode(loadState.details.item, ep)
+                            if (loadState.details.item.source.isPlayableInApp) {
+                                onPlayEpisode(loadState.details.item, ep)
+                            }
                         },
                         onDownloadEpisode = { ep ->
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -255,6 +259,7 @@ private fun DetailsContent(
     onOpenCollectionPicker: () -> Unit,
     onOpenLanguagePicker: () -> Unit,
     onPlay: () -> Unit,
+    onWatchTrailer: (String) -> Unit,
     onDownloadMovie: () -> Unit,
     onSelectSeason: (Int) -> Unit,
     onPlayEpisode: (TvEpisode) -> Unit,
@@ -263,6 +268,10 @@ private fun DetailsContent(
     onOpenSimilar: (MediaItem) -> Unit,
 ) {
     val item = details.item
+    val hasInAppSource = item.source.isPlayableInApp
+    val trailerUrl = remember(details.trailerYoutubeId) {
+        UrlSecurity.buildAnimeTrailerUrlOrNull(details.trailerYoutubeId, "youtube")
+    }
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -390,106 +399,249 @@ private fun DetailsContent(
             }
         }
 
-        // Primary In-App Watch Now / Resume CTA + Categorized Collection + Audio/Subtitle Preview Pill
+        // Primary Actions: Play ONLY for in-app sources (Archive.org, IPTV-org); Trailer & My List for all
         item(key = "details_actions") {
+            val savedStatus = collectionEntry?.status
+            val watchlistLabel = savedStatus?.displayLabel ?: if (isInWatchlist) {
+                stringResource(R.string.details_watchlist_added)
+            } else {
+                stringResource(R.string.anime_add_to_list)
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    val playLabel = when {
-                        item.source.isLive -> stringResource(R.string.details_play_live)
-                        item.source.isSeries && collectionEntry != null ->
-                            "Resume S${collectionEntry.lastWatchedSeason.coerceAtLeast(1)} E${collectionEntry.lastWatchedEpisode.coerceAtLeast(1)}"
-                        item.source.isSeries -> "Watch S1 E1"
-                        resumePositionMs > 0L -> stringResource(
-                            R.string.details_resume,
-                            DurationUtils.formatDurationMs(resumePositionMs),
-                        )
-                        else -> stringResource(R.string.details_watch_now)
-                    }
-                    Button(
-                        onClick = onPlay,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp)
-                            .testTag("details_play_button"),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                        ),
+                if (hasInAppSource) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = playLabel,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-
-                    // MovieBox-style Download CTA right next to Watch Now on Movie Details
-                    if (item.source.isMovie) {
-                        val movieDownload = downloads.firstOrNull { it.season == null && it.episode == null }
-                        val isDownloaded = movieDownload?.status == DownloadStatus.COMPLETED
-                        val isDownloading = movieDownload?.status?.isActive == true
-                        OutlinedButton(
-                            onClick = onDownloadMovie,
+                        val playLabel = when {
+                            item.source.isLive -> stringResource(R.string.details_play_live)
+                            resumePositionMs > 0L -> stringResource(
+                                R.string.details_resume,
+                                DurationUtils.formatDurationMs(resumePositionMs),
+                            )
+                            else -> stringResource(R.string.details_play)
+                        }
+                        Button(
+                            onClick = onPlay,
                             modifier = Modifier
+                                .weight(1f)
                                 .height(50.dp)
-                                .testTag("details_download_button"),
+                                .testTag("details_play_button"),
                             shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (isDownloaded) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
                             ),
                         ) {
-                            when {
-                                isDownloaded -> Icon(
-                                    imageVector = OmniIcons.DownloadDone,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-
-                                isDownloading -> CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-
-                                else -> Icon(
-                                    imageVector = OmniIcons.Download,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp),
+                            )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = when {
-                                    isDownloaded -> stringResource(R.string.download_downloaded)
-                                    isDownloading -> stringResource(R.string.download_downloading)
-                                    else -> stringResource(R.string.download_action)
-                                },
-                                color = if (isDownloaded) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                text = playLabel,
+                                style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                    } else {
-                        val savedStatus = collectionEntry?.status
+
+                        if (item.source == MediaSource.ARCHIVE_MOVIE) {
+                            val movieDownload = downloads.firstOrNull { it.season == null && it.episode == null }
+                            val isDownloaded = movieDownload?.status == DownloadStatus.COMPLETED
+                            val isDownloading = movieDownload?.status?.isActive == true
+                            OutlinedButton(
+                                onClick = onDownloadMovie,
+                                modifier = Modifier
+                                    .height(50.dp)
+                                    .testTag("details_download_button"),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isDownloaded) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                ),
+                            ) {
+                                when {
+                                    isDownloaded -> Icon(
+                                        imageVector = OmniIcons.DownloadDone,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+
+                                    isDownloading -> CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+
+                                    else -> Icon(
+                                        imageVector = OmniIcons.Download,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = when {
+                                        isDownloaded -> stringResource(R.string.download_downloaded)
+                                        isDownloading -> stringResource(R.string.download_downloading)
+                                        else -> stringResource(R.string.download_action)
+                                    },
+                                    color = if (isDownloaded) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onOpenCollectionPicker,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp)
+                                    .testTag("details_watchlist_button"),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                ),
+                            ) {
+                                Icon(
+                                    imageVector = if (isInWatchlist || savedStatus != null) OmniIcons.BookmarkFilled else OmniIcons.BookmarkOutline,
+                                    contentDescription = null,
+                                    tint = if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = watchlistLabel,
+                                    color = if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    if (item.source == MediaSource.ARCHIVE_MOVIE) {
+                        OutlinedButton(
+                            onClick = onOpenCollectionPicker,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("details_watchlist_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = if (isInWatchlist || savedStatus != null) OmniIcons.BookmarkFilled else OmniIcons.BookmarkOutline,
+                                contentDescription = null,
+                                tint = if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = watchlistLabel,
+                                color = if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        // Inline Audio & Subtitle Preview Pill for Archive.org in-app movies
+                        Surface(
+                            onClick = onOpenLanguagePicker,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("details_audio_subtitle_pill"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = OmniIcons.Subtitles,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            R.string.details_audio_subtitle_pill,
+                                            preferredAudioLanguage.label,
+                                            preferredSubtitleLanguage.label,
+                                        ),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = "Change",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // Metadata-only Movie / TV Series (TMDB / Cinemeta / TVmaze): Trailer + My List only
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        if (trailerUrl != null) {
+                            Button(
+                                onClick = { onWatchTrailer(trailerUrl) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp)
+                                    .testTag("details_trailer_button"),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.onSurface,
+                                    contentColor = MaterialTheme.colorScheme.background,
+                                ),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.anime_watch_trailer),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
                         OutlinedButton(
                             onClick = onOpenCollectionPicker,
                             modifier = Modifier
@@ -510,99 +662,10 @@ private fun DetailsContent(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = savedStatus?.displayLabel ?: if (isInWatchlist) {
-                                    stringResource(R.string.details_watchlist_added)
-                                } else {
-                                    stringResource(R.string.anime_add_to_list)
-                                },
+                                text = watchlistLabel,
                                 color = if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-
-                // Collection / Watchlist button row for Movies (so Download sits cleanly right next to Watch Now)
-                if (item.source.isMovie) {
-                    val savedStatus = collectionEntry?.status
-                    OutlinedButton(
-                        onClick = onOpenCollectionPicker,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .testTag("details_watchlist_button"),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                        ),
-                    ) {
-                        Icon(
-                            imageVector = if (isInWatchlist || savedStatus != null) OmniIcons.BookmarkFilled else OmniIcons.BookmarkOutline,
-                            contentDescription = null,
-                            tint = if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = savedStatus?.displayLabel ?: if (isInWatchlist) {
-                                stringResource(R.string.details_watchlist_added)
-                            } else {
-                                stringResource(R.string.anime_add_to_list)
-                            },
-                            color = if (isInWatchlist || savedStatus != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                // Inline Audio Language (Dub) & Subtitle Preview Pill
-                if (!item.source.isLive) {
-                    Surface(
-                        onClick = onOpenLanguagePicker,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("details_audio_subtitle_pill"),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(
-                                    imageVector = OmniIcons.Subtitles,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = stringResource(
-                                        R.string.details_audio_subtitle_pill,
-                                        preferredAudioLanguage.label,
-                                        preferredSubtitleLanguage.label,
-                                    ),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Text(
-                                text = "Change",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
@@ -678,20 +741,20 @@ private fun DetailsContent(
             }
         }
 
-        // TV Series Season Selector & Expandable Episode List (Always playable & downloadable in-app)
+        // TV Series Season Selector & Expandable Episode List (Play shown only when in-app source exists)
         if (item.source.isSeries && details.seasons.isNotEmpty()) {
             item(key = "details_tv_seasons") {
                 TvSeasonsAndEpisodesSection(
                     seasons = details.seasons,
                     seasonState = seasonState,
                     episodeProgress = episodeProgress,
-                    canPlayInApp = true,
+                    canPlayInApp = hasInAppSource,
                     isTvMazeFallback = details.isTvMazeFallback,
                     onSelectSeason = onSelectSeason,
                     onPlayEpisode = onPlayEpisode,
                     onToggleEpisodeWatched = onToggleEpisodeWatched,
                     downloads = downloads,
-                    onDownloadEpisode = onDownloadEpisode,
+                    onDownloadEpisode = if (hasInAppSource) onDownloadEpisode else null,
                 )
             }
         }
@@ -881,4 +944,15 @@ private fun DetailsSkeleton() {
             ShimmerBox(modifier = Modifier.fillMaxWidth().height(90.dp), cornerRadius = 12.dp)
         }
     }
+}
+
+private fun openSafeTrailerUrl(context: Context, rawUrl: String): Boolean {
+    val safeUrl = UrlSecurity.sanitizeAnimeStreamingUrlOrNull(rawUrl) ?: return false
+    return runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
 }

@@ -76,11 +76,17 @@ object PlaybackMediaRouter {
 
     /**
      * Builds hardened full-bleed HTML for a YouTube no-cookie iframe trailer embed with
-     * `referrerpolicy="strict-origin-when-cross-origin"` to prevent YouTube Error 153.
+     * `origin=https://<applicationId>` and `referrerpolicy="strict-origin-when-cross-origin"`
+     * to prevent YouTube Error 153.
      */
-    fun buildYoutubeEmbedHtml(youtubeVideoId: String): String? {
+    fun buildYoutubeEmbedHtml(
+        youtubeVideoId: String,
+        originUrl: String = embedOriginBaseUrl(),
+    ): String? {
         val safeId = UrlSecurity.sanitizeYoutubeVideoIdOrNull(youtubeVideoId) ?: return null
-        val src = "https://www.youtube-nocookie.com/embed/$safeId?autoplay=1&playsinline=1&rel=0&modestbranding=1&enablejsapi=1"
+        val safeOrigin = UrlSecurity.sanitizeHttpsUrlOrNull(originUrl) ?: embedOriginBaseUrl()
+        val encodedOrigin = java.net.URLEncoder.encode(safeOrigin, "UTF-8")
+        val src = "https://www.youtube-nocookie.com/embed/$safeId?autoplay=1&playsinline=1&rel=0&modestbranding=1&enablejsapi=1&origin=$encodedOrigin"
         return buildIframeHtmlDocument(src)
     }
 

@@ -25,22 +25,22 @@ android {
     buildConfigField(
       "String",
       "PROVIDERS_CONFIG_URL",
-      "\"https://omnistream-config.pages.dev/providers.json\"",
+      "\"https://raw.githubusercontent.com/Darshankale07/omnistream-config/main/providers.json\"",
     )
     buildConfigField(
       "String",
       "ANIME_CONFIG_URL",
-      "\"https://omnistream-config.pages.dev/providers.json\"",
+      "\"https://raw.githubusercontent.com/Darshankale07/omnistream-config/main/providers.json\"",
     )
     buildConfigField(
       "String",
       "ANIVEXA_DEFAULT_URL",
-      "\"https://anivexa-api.vercel.app\"",
+      "\"https://anivexa-api-wd1r.onrender.com\"",
     )
     buildConfigField(
       "String",
       "MIRURO_DEFAULT_URL",
-      "\"https://miruro-api.vercel.app\"",
+      "\"\"",
     )
     buildConfigField(
       "String",

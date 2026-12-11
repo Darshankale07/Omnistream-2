@@ -18,6 +18,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.cache.Cache
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.example.anime.data.repository.AnimeRepository
@@ -58,6 +59,7 @@ import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackRequest
 import com.example.domain.model.PlaybackResolutionResult
+import com.example.domain.model.PlaybackType
 import com.example.domain.model.ResolvedPlayback
 import com.example.domain.model.StreamAudioVariant
 import com.example.domain.model.StreamQualityOption
@@ -74,8 +76,11 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 data class EmbeddedSubtitleOption(
     val id: String,
@@ -252,7 +257,6 @@ class PlayerViewModel(
     private val _playerFlow = MutableStateFlow<ExoPlayer?>(null)
     val playerFlow: StateFlow<ExoPlayer?> = _playerFlow.asStateFlow()
 
-    private val codecSessionId: String = "player_${System.identityHashCode(this)}"
     private val autoSkippedSegmentIds = mutableSetOf<String>()
     private var skipSegmentsJob: Job? = null
     private var undoToastJob: Job? = null
@@ -262,8 +266,10 @@ class PlayerViewModel(
     @Volatile
     private var activeRequestHeaders: Map<String, String> = emptyMap()
 
+    @Volatile
     internal var lastPreparedStartPositionMs: Long = 0L
         private set
+    @Volatile
     internal var lastPreparedHeaders: Map<String, String> = emptyMap()
         private set
 
@@ -284,6 +290,9 @@ class PlayerViewModel(
 
     private var uiTickerJob: Job? = null
     private var saveProgressJob: Job? = null
+    private var persistProgressJob: Job? = null
+    private val progressPersistMutex = Mutex()
+    private val progressPersistSeq = AtomicLong(0L)
     private var fallbackSubtitleJob: Job? = null
     private var playerReleasedByStop: Boolean = false
 
@@ -433,51 +442,87 @@ class PlayerViewModel(
                 )
             }
 
-            val directUri = request.directMediaUri?.trim()?.takeIf { it.isNotBlank() }
+            val directUri = request.effectiveStreamUrl?.trim()?.takeIf { it.isNotBlank() }
             if (directUri != null) {
-                val isLocalContent = directUri.startsWith("content://", ignoreCase = true) ||
-                    directUri.startsWith("file://", ignoreCase = true)
+                val isLocalContent = directUri.startsWith("content://", ignoreCase = true)
                 val safeDirect = if (isLocalContent) directUri else UrlSecurity.sanitizeHttpsUrlOrNull(directUri)
-                if (safeDirect != null) {
-                    val mime = when {
-                        safeDirect.contains(".m3u8", ignoreCase = true) -> MimeTypes.APPLICATION_M3U8
-                        safeDirect.contains(".mpd", ignoreCase = true) -> MimeTypes.APPLICATION_MPD
-                        safeDirect.contains(".mp3", ignoreCase = true) -> MimeTypes.AUDIO_MPEG
-                        safeDirect.contains(".aac", ignoreCase = true) -> MimeTypes.AUDIO_AAC
-                        else -> MimeTypes.VIDEO_MP4
-                    }
-                    val localSubs = request.localSubtitleUri?.takeIf { it.isNotBlank() }?.let { subUri ->
-                        listOf(
-                            ExternalSubtitleTrack(
-                                label = "Local Subtitles",
-                                url = subUri,
-                                mimeType = if (subUri.endsWith(".vtt", ignoreCase = true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP,
-                                language = "en",
-                            ),
+                if (safeDirect == null) {
+                    _uiState.update {
+                        it.copy(
+                            isResolving = false,
+                            isRecoveringStream = false,
+                            isBuffering = false,
+                            connectingServerName = null,
+                            fallbackTrailerYoutubeId = null,
+                            embedWebUrl = null,
+                            isOfflineError = false,
+                            error = FriendlyError.STREAM_NOT_HTTPS,
                         )
-                    }.orEmpty()
-                    val directPlayback = ResolvedPlayback(
-                        exactId = exactId,
-                        source = source,
-                        title = initialTitle.ifBlank { exactId },
-                        streamUrl = safeDirect,
-                        mimeType = mime,
-                        durationSeconds = expectedDurationSec,
-                        isLive = source.isLive && !isLocalContent,
-                        externalSubtitles = localSubs,
-                        providerId = if (isLocalContent) "local_device" else "live_stream",
-                        isOfflinePlayback = isLocalContent,
-                    )
-                    if (!request.posterUrl.isNullOrBlank()) {
-                        _uiState.update { it.copy(posterUrl = request.posterUrl) }
                     }
-                    applyResolvedPlayback(
-                        playback = directPlayback,
-                        startPositionMs = explicitStartPosMs ?: 0L,
-                        playWhenReady = playWhenReady,
-                    )
                     return@launch
                 }
+                val mime = when {
+                    safeDirect.contains(".m3u8", ignoreCase = true) -> MimeTypes.APPLICATION_M3U8
+                    safeDirect.contains(".mpd", ignoreCase = true) -> MimeTypes.APPLICATION_MPD
+                    safeDirect.contains(".mp3", ignoreCase = true) -> MimeTypes.AUDIO_MPEG
+                    safeDirect.contains(".aac", ignoreCase = true) -> MimeTypes.AUDIO_AAC
+                    else -> MimeTypes.VIDEO_MP4
+                }
+                val localSubs = request.localSubtitleUri?.takeIf { it.isNotBlank() }?.let { subUri ->
+                    listOf(
+                        ExternalSubtitleTrack(
+                            label = "Local Subtitles",
+                            url = subUri,
+                            mimeType = if (subUri.endsWith(".vtt", ignoreCase = true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP,
+                            language = "en",
+                        ),
+                    )
+                }.orEmpty()
+                val combinedSubs = (request.subtitles + localSubs).distinctBy { it.url }
+                val isOfflineOrLocal = isLocalContent || request.type == PlaybackType.OFFLINE_DOWNLOAD
+                val isLiveDirect = (source.isLive || request.type == PlaybackType.LIVE_TV) && !isOfflineOrLocal
+                if (!source.isAnime && mediaItemForLibrary == null) {
+                    mediaItemForLibrary = MediaItem(
+                        source = source,
+                        exactId = exactId,
+                        title = initialTitle.ifBlank { exactId },
+                        posterUrl = request.posterUrl,
+                        durationSeconds = expectedDurationSec,
+                    )
+                }
+                val resumePos = when {
+                    isLiveDirect -> 0L
+                    explicitStartPosMs != null -> explicitStartPosMs.coerceAtLeast(0L)
+                    lastKnownPositionMs > 0L -> lastKnownPositionMs
+                    else -> libraryRepository?.getSavedPositionMs(source, exactId) ?: 0L
+                }
+                val directPlayback = ResolvedPlayback(
+                    exactId = exactId,
+                    source = source,
+                    title = initialTitle.ifBlank { exactId },
+                    streamUrl = safeDirect,
+                    mimeType = mime,
+                    durationSeconds = expectedDurationSec,
+                    isLive = isLiveDirect,
+                    externalSubtitles = combinedSubs,
+                    requestHeaders = request.headers,
+                    providerId = when (request.type) {
+                        PlaybackType.LOCAL_FILE -> "local_device"
+                        PlaybackType.OFFLINE_DOWNLOAD -> "offline_download"
+                        PlaybackType.LIVE_TV -> "live_stream"
+                        else -> "direct_https"
+                    },
+                    isOfflinePlayback = isOfflineOrLocal,
+                )
+                if (!request.posterUrl.isNullOrBlank()) {
+                    _uiState.update { it.copy(posterUrl = request.posterUrl) }
+                }
+                applyResolvedPlayback(
+                    playback = directPlayback,
+                    startPositionMs = resumePos,
+                    playWhenReady = playWhenReady,
+                )
+                return@launch
             }
 
             if (source.isAnime) {
@@ -652,10 +697,18 @@ class PlayerViewModel(
             return
         }
 
+        val streamLookupId = if (source.supportsStreamAdapter && !exactId.startsWith("tt", ignoreCase = true)) {
+            resolvedImdbId
+                ?: resolveImdbIdForSubtitles()?.also { resolvedImdbId = it }
+                ?: exactId
+        } else {
+            exactId
+        }
+
         when (
             val result = resolver.resolve(
                 source = source,
-                exactId = exactId,
+                exactId = streamLookupId,
                 expectedDurationSeconds = expectedDurationSec,
                 seasonNumber = currentSeasonNumber,
                 episodeNumber = currentEpisodeNumber,
@@ -680,47 +733,37 @@ class PlayerViewModel(
 
             is PlaybackResolutionResult.Success -> {
                 lastStreamWasFromCache = result.playback.fromCache
+                val normalizedPlayback = if (result.playback.exactId.equals(streamLookupId, ignoreCase = true)) {
+                    result.playback.copy(exactId = exactId)
+                } else {
+                    result.playback
+                }
                 applyResolvedPlayback(
-                    playback = result.playback,
+                    playback = normalizedPlayback,
                     startPositionMs = lastKnownPositionMs,
                     playWhenReady = playWhenReady,
                 )
                 refreshServerStatuses()
-                fetchFallbackSubtitlesIfNeeded(result.playback)
+                fetchFallbackSubtitlesIfNeeded(normalizedPlayback)
             }
         }
     }
 
     /**
-     * Zero-dead-end fallback: when no direct .m3u8/.mpd/.mp4 stream server responds for a
-     * Movie, TV Series, or Anime, automatically play its official YouTube trailer in-app
-     * with a subtle "Playing Official Trailer" pill. Only surface an error card if the
-     * device has no internet connection or neither a direct stream nor a trailer exists.
+     * Only falls back to the official YouTube trailer when online, [allowTrailerFallback] is true
+     * (Movies / TV Series / Anime), and every configured stream server returned zero playable URLs.
+     * Never substitutes a different title, and always shows "Stream unavailable" when offline or no trailer exists.
      */
     private suspend fun handleUnavailableDirectStream(
         defaultError: FriendlyError,
         allowTrailerFallback: Boolean,
     ) {
-        if (!isNetworkAvailableProvider()) {
-            _uiState.update {
-                it.copy(
-                    isResolving = false,
-                    isRecoveringStream = false,
-                    isBuffering = false,
-                    connectingServerName = null,
-                    fallbackTrailerYoutubeId = null,
-                    isOfflineError = true,
-                    error = FriendlyError.NETWORK,
-                )
-            }
-            refreshServerStatuses()
-            return
-        }
+        val offline = !isNetworkAvailableProvider()
+        _playerFlow.value?.pause()
 
-        if (allowTrailerFallback) {
-            val trailerYoutubeId = resolveOfficialTrailerYoutubeId()
-            if (!trailerYoutubeId.isNullOrBlank()) {
-                _playerFlow.value?.pause()
+        if (!offline && allowTrailerFallback) {
+            val trailerId = resolveOfficialTrailerYoutubeId()
+            if (!trailerId.isNullOrBlank()) {
                 _uiState.update {
                     it.copy(
                         isResolving = false,
@@ -728,7 +771,8 @@ class PlayerViewModel(
                         isBuffering = false,
                         isPlaying = false,
                         connectingServerName = null,
-                        fallbackTrailerYoutubeId = trailerYoutubeId,
+                        fallbackTrailerYoutubeId = trailerId,
+                        embedWebUrl = null,
                         isOfflineError = false,
                         error = null,
                     )
@@ -743,10 +787,12 @@ class PlayerViewModel(
                 isResolving = false,
                 isRecoveringStream = false,
                 isBuffering = false,
+                isPlaying = false,
                 connectingServerName = null,
                 fallbackTrailerYoutubeId = null,
-                isOfflineError = false,
-                error = defaultError,
+                embedWebUrl = null,
+                isOfflineError = offline,
+                error = if (offline) FriendlyError.NETWORK else defaultError,
             )
         }
         refreshServerStatuses()
@@ -837,6 +883,41 @@ class PlayerViewModel(
         startPositionMs: Long,
         playWhenReady: Boolean = true,
     ) {
+        // Strict exact-ID enforcement: never play a stream resolved for a different title.
+        if (playback.exactId.isNotBlank() && !playback.exactId.equals(exactId, ignoreCase = true)) {
+            _uiState.update {
+                it.copy(
+                    isResolving = false,
+                    isRecoveringStream = false,
+                    isBuffering = false,
+                    isPlaying = false,
+                    fallbackTrailerYoutubeId = null,
+                    embedWebUrl = null,
+                    error = FriendlyError.STREAM_UNVERIFIED,
+                )
+            }
+            return
+        }
+
+        // Strict URL scheme enforcement: allow only content:// (user-picked local) or verified https://.
+        val rawUrl = playback.streamUrl.trim()
+        val isAllowedScheme = rawUrl.startsWith("content://", ignoreCase = true) ||
+            UrlSecurity.sanitizeHttpsUrlOrNull(rawUrl) != null
+        if (!isAllowedScheme) {
+            _uiState.update {
+                it.copy(
+                    isResolving = false,
+                    isRecoveringStream = false,
+                    isBuffering = false,
+                    isPlaying = false,
+                    fallbackTrailerYoutubeId = null,
+                    embedWebUrl = null,
+                    error = FriendlyError.STREAM_NOT_HTTPS,
+                )
+            }
+            return
+        }
+
         resolvedPlayback = playback
         val displayTitle = if (source.isAnime) {
             animeItemForCollection.title.ifBlank { initialTitle }
@@ -846,7 +927,12 @@ class PlayerViewModel(
                 ?: playback.title
         }
         if (!source.isAnime) {
-            mediaItemForLibrary = mediaItemForLibrary?.copy(
+            mediaItemForLibrary = (mediaItemForLibrary ?: MediaItem(
+                source = source,
+                exactId = exactId,
+                title = displayTitle,
+                posterUrl = request.posterUrl,
+            )).copy(
                 title = displayTitle,
                 durationSeconds = playback.durationSeconds ?: expectedDurationSec,
             )
@@ -882,13 +968,14 @@ class PlayerViewModel(
                 ?: "Server 1 • Auto"
         }
 
-        val playbackTarget = PlaybackMediaRouter.route(
-            streamUrl = playback.streamUrl,
-            mimeType = playback.mimeType,
-        )
-        val routedEmbedUrl = playback.streamUrl.takeIf { playbackTarget == PlaybackMediaRoute.EMBED_WEBVIEW }
         skipSegmentsJob?.cancel()
         autoSkippedSegmentIds.clear()
+
+        prepareSingleExoPlayer(
+            playback = playback,
+            startPositionMs = startPositionMs,
+            playWhenReady = playWhenReady,
+        )
 
         _uiState.update {
             it.copy(
@@ -911,7 +998,7 @@ class PlayerViewModel(
                 isRecoveringStream = false,
                 connectingServerName = null,
                 fallbackTrailerYoutubeId = null,
-                embedWebUrl = routedEmbedUrl,
+                embedWebUrl = null,
                 skipSegments = emptyList(),
                 autoSkipUndoToast = null,
                 isOfflineError = false,
@@ -926,16 +1013,6 @@ class PlayerViewModel(
         } else if (source.isSeries) {
             updateNextEpisodeState()
         }
-        if (routedEmbedUrl != null) {
-            _playerFlow.value?.playWhenReady = false
-            _playerFlow.value?.pause()
-            return
-        }
-        prepareSingleExoPlayer(
-            playback = playback,
-            startPositionMs = startPositionMs,
-            playWhenReady = playWhenReady,
-        )
         loadSkipSegmentsForActiveEpisode()
     }
 
@@ -1064,9 +1141,16 @@ class PlayerViewModel(
                     }
                 }
             } else if (playbackResolver != null) {
+                val streamLookupId = if (source.supportsStreamAdapter && !exactId.startsWith("tt", ignoreCase = true)) {
+                    resolvedImdbId
+                        ?: resolveImdbIdForSubtitles()?.also { resolvedImdbId = it }
+                        ?: exactId
+                } else {
+                    exactId
+                }
                 val recovered = playbackResolver.recoverAfterHttpError(
                     source = source,
-                    exactId = exactId,
+                    exactId = streamLookupId,
                     seasonNumber = currentSeasonNumber,
                     episodeNumber = currentEpisodeNumber,
                     failedProviderId = failedProvider,
@@ -1078,7 +1162,12 @@ class PlayerViewModel(
                 when (recovered) {
                     is PlaybackResolutionResult.Success -> {
                         lastStreamWasFromCache = recovered.playback.fromCache
-                        applyResolvedPlayback(recovered.playback, startPositionMs = resumePos, playWhenReady = true)
+                        val normalized = if (recovered.playback.exactId.equals(streamLookupId, ignoreCase = true)) {
+                            recovered.playback.copy(exactId = exactId)
+                        } else {
+                            recovered.playback
+                        }
+                        applyResolvedPlayback(normalized, startPositionMs = resumePos, playWhenReady = true)
                     }
                     is PlaybackResolutionResult.Failure -> {
                         _uiState.update {
@@ -1097,7 +1186,8 @@ class PlayerViewModel(
 
     fun refreshServerStatuses() {
         viewModelScope.launch {
-            val activeId = resolvedPlayback?.providerId ?: _uiState.value.providerId
+            val activePlayback = resolvedPlayback
+            val activeId = activePlayback?.providerId ?: _uiState.value.providerId
             val statuses = when (source) {
                 MediaSource.ARCHIVE_MOVIE -> listOf(
                     ServerStatusItem(
@@ -1117,9 +1207,46 @@ class PlayerViewModel(
                     ),
                 )
 
-                MediaSource.ANIME -> animeRepository?.getServerStatuses(activeProviderId = activeId).orEmpty()
-
-                else -> playbackResolver?.getServerStatuses(activeProviderId = activeId).orEmpty()
+                else -> {
+                    val configuredProviders = if (source.isAnime) {
+                        animeRepository?.getServerStatuses(activeProviderId = activeId).orEmpty()
+                    } else {
+                        playbackResolver?.getServerStatuses(activeProviderId = activeId).orEmpty()
+                    }
+                    val resolvedMirrors = activePlayback?.availableQualities.orEmpty()
+                    if (resolvedMirrors.isNotEmpty()) {
+                        buildList {
+                            resolvedMirrors.forEachIndexed { idx, mirror ->
+                                val qualityTag = mirror.resolutionHeight?.let {
+                                    if (it >= 2160) "4K" else "${it}p"
+                                } ?: mirror.label.ifBlank { "HD" }
+                                val isSelectedMirror = mirror.streamUrl == activePlayback?.streamUrl
+                                add(
+                                    ServerStatusItem(
+                                        id = "$MIRROR_SERVER_PREFIX${mirror.streamUrl}",
+                                        displayName = "Server ${idx + 1} • $qualityTag",
+                                        health = if (isSelectedMirror) ServerHealthBadge.ACTIVE else ServerHealthBadge.AVAILABLE,
+                                        isActive = isSelectedMirror,
+                                    ),
+                                )
+                            }
+                            val backupProviders = configuredProviders.filterNot {
+                                !activeId.isNullOrBlank() && it.id.equals(activeId, ignoreCase = true)
+                            }
+                            backupProviders.forEach { backup ->
+                                val nextIndex = size + 1
+                                add(
+                                    backup.copy(
+                                        displayName = "Server $nextIndex • Backup",
+                                        isActive = false,
+                                    ),
+                                )
+                            }
+                        }
+                    } else {
+                        configuredProviders
+                    }
+                }
             }
             val activeLabel = statuses.firstOrNull { it.isActive }?.displayName
                 ?: when (source) {
@@ -1138,10 +1265,23 @@ class PlayerViewModel(
     }
 
     /**
-     * Seamless server switch: picks a specific server (bypassing cooldown so it connects immediately)
-     * or routes to the next available mirror with a smooth loading indicator.
+     * Seamless server switch: switches directly to a live resolved mirror URL (preserving exact position)
+     * or routes to another configured provider server with a smooth loading indicator.
      */
     fun switchServer(targetProviderId: String? = null, displayName: String? = null) {
+        if (targetProviderId != null && targetProviderId.startsWith(MIRROR_SERVER_PREFIX)) {
+            val targetUrl = targetProviderId.removePrefix(MIRROR_SERVER_PREFIX)
+            val mirrorOption = resolvedPlayback?.availableQualities?.firstOrNull { it.streamUrl == targetUrl }
+            if (mirrorOption != null) {
+                selectProviderQuality(mirrorOption)
+                if (!displayName.isNullOrBlank()) {
+                    _uiState.update { it.copy(activeServerDisplayName = displayName) }
+                }
+                refreshServerStatuses()
+                return
+            }
+        }
+
         val resumePos = _playerFlow.value?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
         lastKnownPositionMs = resumePos
         val isDirectBuiltin = source == MediaSource.ARCHIVE_MOVIE || source == MediaSource.IPTV_CHANNEL
@@ -1427,9 +1567,8 @@ class PlayerViewModel(
         lastPreparedStartPositionMs = startPositionMs
         lastPreparedHeaders = sanitizedHeadersMap
 
-        val player = _playerFlow.value ?: createExoPlayer(sanitizedHeadersMap).also { created ->
-            _playerFlow.value = created
-        }
+        val existingPlayer = _playerFlow.value
+        val player = existingPlayer ?: createExoPlayer(sanitizedHeadersMap)
 
         if (player == null) {
             persistCurrentProgress(explicitPosMs = startPositionMs)
@@ -1473,30 +1612,16 @@ class PlayerViewModel(
         player.playWhenReady = playWhenReady
         playerReleasedByStop = false
 
-        persistCurrentProgress(explicitPosMs = startPositionMs)
+        persistCurrentProgress(explicitPosMs = startPositionMs, playerOverride = player)
+        if (existingPlayer == null) {
+            _playerFlow.value = player
+        }
         startTickers()
     }
 
     private fun createExoPlayer(initialHeaders: Map<String, String>): ExoPlayer? {
         if (exoPlayerCreator != null) {
             return exoPlayerCreator.invoke(initialHeaders)
-        }
-        val priority = if (source.isLive) {
-            CodecSessionPriority.SHORTS_OR_LIVE_TV
-        } else {
-            CodecSessionPriority.MAIN_PLAYER
-        }
-        val loadProfile = if (source.isLive) {
-            OmniPlaybackLoadProfile.LIVE_TV
-        } else {
-            OmniPlaybackLoadProfile.VOD
-        }
-        // Detach/release any lower-priority previews with 160ms handoff before binding hardware MediaCodec
-        kotlinx.coroutines.runBlocking {
-            OmniCodecResourceCoordinator.acquireSession(
-                sessionId = codecSessionId,
-                priority = priority,
-            )
         }
         val dataSourceFactory = AnimeHttpDataSourceBuilder.createUnifiedMediaDataSourceFactory(
             appContext = appContext,
@@ -1505,25 +1630,16 @@ class PlayerViewModel(
             subtitleOffsetMsProvider = { _uiState.value.subtitleOffsetMs },
         )
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
-        val renderersFactory = OmniCodecResourceCoordinator.buildRenderersFactory(appContext, priority)
-        val loadControl = buildOmniLoadControl(appContext, loadProfile)
-        val bandwidthMeter = buildOmniBandwidthMeter(appContext)
 
-        return ExoPlayer.Builder(appContext, renderersFactory)
+        return ExoPlayer.Builder(appContext)
             .setMediaSourceFactory(mediaSourceFactory)
-            .setLoadControl(loadControl)
-            .setBandwidthMeter(bandwidthMeter)
+            .setLoadControl(DefaultLoadControl())
             .build()
             .apply {
                 addListener(playerListener)
                 trackSelectionParameters = trackSelectionParameters.buildUpon()
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                     .build()
-                OmniCodecResourceCoordinator.registerPlayer(
-                    sessionId = codecSessionId,
-                    priority = priority,
-                    player = this,
-                )
                 OmniAudioSessionBridge.activePlayer = this
                 val sessionId = audioSessionId
                 if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
@@ -2595,26 +2711,36 @@ class PlayerViewModel(
         }
     }
 
-    private fun persistCurrentProgress(explicitPosMs: Long? = null) {
-        val player = _playerFlow.value
+    private fun persistCurrentProgress(
+        explicitPosMs: Long? = null,
+        playerOverride: ExoPlayer? = null,
+    ) {
+        val player = playerOverride ?: _playerFlow.value
         val pos = explicitPosMs ?: player?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
         val dur = player?.duration?.takeIf { it != C.TIME_UNSET && it > 0L }
             ?: lastKnownDurationMs.takeIf { it > 0L }
             ?: (mediaItemForLibrary?.durationSeconds?.times(1000L) ?: 0L)
         lastKnownPositionMs = pos
         lastKnownDurationMs = dur
+        val seq = progressPersistSeq.incrementAndGet()
 
         if (source.isAnime) {
             val repo = animeRepository ?: return
             val epNum = (currentEpisodeNumber ?: 1).coerceAtLeast(1)
-            viewModelScope.launch {
-                repo.recordEpisodeProgress(
-                    item = animeItemForCollection,
-                    episodeNumber = epNum,
-                    episodeId = currentAnimeEpisodeId,
-                    positionMs = pos,
-                    durationMs = dur,
-                )
+            val epId = currentAnimeEpisodeId
+            val itemSnapshot = animeItemForCollection
+            persistProgressJob?.cancel()
+            persistProgressJob = viewModelScope.launch {
+                progressPersistMutex.withLock {
+                    if (seq != progressPersistSeq.get()) return@withLock
+                    repo.recordEpisodeProgress(
+                        item = itemSnapshot,
+                        episodeNumber = epNum,
+                        episodeId = epId,
+                        positionMs = pos,
+                        durationMs = dur,
+                    )
+                }
             }
             return
         }
@@ -2622,16 +2748,23 @@ class PlayerViewModel(
         val item = mediaItemForLibrary ?: return
         val libRepo = libraryRepository ?: return
         val isFinalEpisode = source.isSeries && findNextEpisodeTarget() == null && seasonEpisodes.isNotEmpty()
-        viewModelScope.launch {
-            libRepo.savePlaybackProgress(
-                item = item,
-                positionMs = pos,
-                durationMs = dur,
-                seasonNumber = currentSeasonNumber,
-                episodeNumber = currentEpisodeNumber,
-                episodeTitle = currentEpisodeTitle,
-                isFinalEpisode = isFinalEpisode,
-            )
+        val seasonSnap = currentSeasonNumber
+        val episodeSnap = currentEpisodeNumber
+        val episodeTitleSnap = currentEpisodeTitle
+        persistProgressJob?.cancel()
+        persistProgressJob = viewModelScope.launch {
+            progressPersistMutex.withLock {
+                if (seq != progressPersistSeq.get()) return@withLock
+                libRepo.savePlaybackProgress(
+                    item = item,
+                    positionMs = pos,
+                    durationMs = dur,
+                    seasonNumber = seasonSnap,
+                    episodeNumber = episodeSnap,
+                    episodeTitle = episodeTitleSnap,
+                    isFinalEpisode = isFinalEpisode,
+                )
+            }
         }
     }
 
@@ -2647,7 +2780,7 @@ class PlayerViewModel(
             OmniAudioSessionBridge.activePlayer = null
         }
         player?.removeListener(playerListener)
-        OmniCodecResourceCoordinator.releaseSession(codecSessionId, player)
+        player?.release()
         _playerFlow.value = null
     }
 
@@ -2697,6 +2830,7 @@ class PlayerViewModel(
     companion object {
         const val SKIP_INTRO_DELTA_MS = 85_000L
         const val AUTO_SKIP_UNDO_TOAST_MS = 3_000L
+        const val MIRROR_SERVER_PREFIX = "mirror:"
 
         @Suppress("DEPRECATION")
         fun isDeviceOnline(context: Context): Boolean {

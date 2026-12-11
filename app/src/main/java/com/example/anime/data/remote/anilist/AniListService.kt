@@ -6,25 +6,49 @@ import com.example.anime.domain.model.AnimeItem
 import com.example.anime.domain.model.AnimeSearchFilter
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.AnimeStatus
+import com.example.anime.domain.model.AnimeStreamingLink
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
 import com.example.domain.model.AnimeAiringScheduleEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import retrofit2.HttpException
+import java.util.Calendar
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
 
 /**
- * Primary metadata & discovery service backed by the public AniList GraphQL API.
- * Strictly enforces isAdult = false and HTTPS-only image URLs.
+ * Primary metadata & discovery service backed solely by the public AniList GraphQL API.
+ * Strictly enforces isAdult = false, HTTPS-only image/streaming URLs, spoiler stripping,
+ * and HTTP 429 Retry-After cooldown handling.
  */
 class AniListService(
     private val api: AniListGraphQlApi,
+    private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val rateLimitUntilMs = AtomicLong(0L)
+
+    fun remainingRateLimitSeconds(): Int? {
+        val remainingMs = rateLimitUntilMs.get() - clock()
+        return if (remainingMs > 0L) {
+            ceil(remainingMs / 1000.0).toInt().coerceAtLeast(1)
+        } else {
+            null
+        }
+    }
+
     suspend fun fetchFeed(
         section: AnimeFeedSection,
         page: Int = 1,
         perPage: Int = 24,
     ): AnimeServiceResult<List<AnimeItem>> = withContext(Dispatchers.IO) {
+        remainingRateLimitSeconds()?.let { waitSec ->
+            return@withContext AnimeServiceResult.Failure(
+                reason = AnimeErrorReason.RATE_LIMITED,
+                retryAfterSeconds = waitSec,
+            )
+        }
         val variables = mutableMapOf<String, Any?>(
             "page" to page.coerceAtLeast(1),
             "perPage" to perPage.coerceIn(1, 50),
@@ -43,6 +67,13 @@ class AniListService(
                 variables["status"] = AnimeStatus.RELEASING.apiValue
                 variables["sort"] = listOf("POPULARITY_DESC", "TRENDING_DESC")
             }
+
+            AnimeFeedSection.POPULAR_THIS_SEASON -> {
+                val (season, year) = currentSeasonAndYear(clock())
+                variables["season"] = season
+                variables["seasonYear"] = year
+                variables["sort"] = listOf("POPULARITY_DESC", "TRENDING_DESC")
+            }
         }
         executePageQuery(variables)
     }
@@ -50,6 +81,12 @@ class AniListService(
     suspend fun searchAnime(
         filter: AnimeSearchFilter,
     ): AnimeServiceResult<List<AnimeItem>> = withContext(Dispatchers.IO) {
+        remainingRateLimitSeconds()?.let { waitSec ->
+            return@withContext AnimeServiceResult.Failure(
+                reason = AnimeErrorReason.RATE_LIMITED,
+                retryAfterSeconds = waitSec,
+            )
+        }
         val variables = mutableMapOf<String, Any?>(
             "page" to filter.page.coerceAtLeast(1),
             "perPage" to filter.perPage.coerceIn(1, 50),
@@ -73,6 +110,12 @@ class AniListService(
         if (anilistId <= 0) {
             return@withContext AnimeServiceResult.Failure(AnimeErrorReason.NOT_FOUND)
         }
+        remainingRateLimitSeconds()?.let { waitSec ->
+            return@withContext AnimeServiceResult.Failure(
+                reason = AnimeErrorReason.RATE_LIMITED,
+                retryAfterSeconds = waitSec,
+            )
+        }
         try {
             val response = api.queryDetail(
                 AniListGraphQlRequest(
@@ -85,9 +128,11 @@ class AniListService(
             )
             if (!response.errors.isNullOrEmpty() && response.data?.media == null) {
                 val status = response.errors.firstOrNull()?.status
+                if (status == 429) {
+                    return@withContext recordRateLimit(retryAfterSeconds = null)
+                }
                 val reason = when (status) {
                     404 -> AnimeErrorReason.NOT_FOUND
-                    429 -> AnimeErrorReason.RATE_LIMITED
                     else -> AnimeErrorReason.INVALID_RESPONSE
                 }
                 return@withContext AnimeServiceResult.Failure(reason)
@@ -111,6 +156,12 @@ class AniListService(
         endEpochSeconds: Long,
         perPage: Int = 50,
     ): AnimeServiceResult<List<AnimeAiringScheduleEntry>> = withContext(Dispatchers.IO) {
+        remainingRateLimitSeconds()?.let { waitSec ->
+            return@withContext AnimeServiceResult.Failure(
+                reason = AnimeErrorReason.RATE_LIMITED,
+                retryAfterSeconds = waitSec,
+            )
+        }
         try {
             val allEntries = mutableListOf<AnimeAiringScheduleEntry>()
             val safePerPage = perPage.coerceIn(1, 50)
@@ -130,12 +181,10 @@ class AniListService(
                 if (!response.errors.isNullOrEmpty() && response.data?.page == null) {
                     if (allEntries.isNotEmpty()) break
                     val status = response.errors.firstOrNull()?.status
-                    val reason = if (status == 429) {
-                        AnimeErrorReason.RATE_LIMITED
-                    } else {
-                        AnimeErrorReason.INVALID_RESPONSE
+                    if (status == 429) {
+                        return@withContext recordRateLimit(retryAfterSeconds = null)
                     }
-                    return@withContext AnimeServiceResult.Failure(reason)
+                    return@withContext AnimeServiceResult.Failure(AnimeErrorReason.INVALID_RESPONSE)
                 }
                 val batch = response.data?.page?.airingSchedules.orEmpty()
                 batch.forEach { item ->
@@ -186,12 +235,10 @@ class AniListService(
             )
             if (!response.errors.isNullOrEmpty() && response.data?.page == null) {
                 val status = response.errors.firstOrNull()?.status
-                val reason = if (status == 429) {
-                    AnimeErrorReason.RATE_LIMITED
-                } else {
-                    AnimeErrorReason.INVALID_RESPONSE
+                if (status == 429) {
+                    return recordRateLimit(retryAfterSeconds = null)
                 }
-                return AnimeServiceResult.Failure(reason)
+                return AnimeServiceResult.Failure(AnimeErrorReason.INVALID_RESPONSE)
             }
             val items = response.data?.page?.media.orEmpty()
                 .filter { it.isAdult != true }
@@ -209,16 +256,23 @@ class AniListService(
         AppLogger.w("AniListService", "AniList HTTP ${e.code()}")
         return when (e.code()) {
             429 -> {
-                val retryAfter = e.response()?.headers()?.get("Retry-After")?.toIntOrNull()
-                AnimeServiceResult.Failure(
-                    reason = AnimeErrorReason.RATE_LIMITED,
-                    retryAfterSeconds = retryAfter,
-                )
+                val retryAfter = e.response()?.headers()?.get("Retry-After")?.trim()?.toIntOrNull()
+                recordRateLimit(retryAfterSeconds = retryAfter)
             }
 
             404 -> AnimeServiceResult.Failure(AnimeErrorReason.NOT_FOUND)
             else -> AnimeServiceResult.Failure(AnimeErrorReason.NETWORK_ERROR)
         }
+    }
+
+    private fun recordRateLimit(retryAfterSeconds: Int?): AnimeServiceResult.Failure {
+        val clampedSeconds = (retryAfterSeconds ?: DEFAULT_RETRY_AFTER_SECONDS)
+            .coerceIn(1, MAX_RETRY_AFTER_SECONDS)
+        rateLimitUntilMs.set(clock() + clampedSeconds * 1000L)
+        return AnimeServiceResult.Failure(
+            reason = AnimeErrorReason.RATE_LIMITED,
+            retryAfterSeconds = retryAfterSeconds ?: clampedSeconds,
+        )
     }
 
     private fun AniListMediaDto.toDomain(): AnimeItem {
@@ -238,10 +292,30 @@ class AniListService(
             .filter { it.isNotEmpty() }
             .take(10)
 
-        val trailerYtId = trailer
-            ?.takeIf { it.site.equals("youtube", ignoreCase = true) }
-            ?.id
-            ?.let(UrlSecurity::sanitizeYoutubeVideoIdOrNull)
+        val mainStudio = studios?.nodes
+            ?.firstOrNull { !it.name.isNullOrBlank() }
+            ?.name
+            ?.trim()
+
+        val rawTrailerSite = trailer?.site?.trim()?.lowercase()
+        val trailerId = when (rawTrailerSite) {
+            "youtube" -> trailer?.id?.let(UrlSecurity::sanitizeYoutubeVideoIdOrNull)
+            "dailymotion" -> trailer?.id?.trim()?.takeIf {
+                UrlSecurity.buildAnimeTrailerUrlOrNull(it, "dailymotion") != null
+            }
+            else -> null
+        }
+
+        val safeStreamingLinks = externalLinks
+            .asSequence()
+            .filter { it.type.equals("STREAMING", ignoreCase = true) }
+            .mapNotNull { link ->
+                val safeUrl = UrlSecurity.sanitizeAnimeStreamingUrlOrNull(link.url) ?: return@mapNotNull null
+                val siteName = link.site?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                AnimeStreamingLink(site = siteName, url = safeUrl)
+            }
+            .distinctBy { it.url }
+            .toList()
 
         return AnimeItem(
             anilistId = id,
@@ -249,7 +323,7 @@ class AniListService(
             nativeTitle = title?.native?.takeIf { it.isNotBlank() },
             coverImageUrl = coverUrl,
             bannerImageUrl = bannerUrl,
-            synopsis = stripHtml(description.orEmpty()),
+            synopsis = stripHtmlAndSpoilers(description.orEmpty()),
             genres = genres,
             tags = cleanTags,
             averageScore = averageScore,
@@ -257,21 +331,52 @@ class AniListService(
             status = AnimeStatus.fromApiOrNull(status),
             seasonYear = seasonYear,
             format = format,
-            trailerYoutubeId = trailerYtId,
+            studio = mainStudio,
+            trailerYoutubeId = trailerId,
+            trailerSite = if (trailerId != null) rawTrailerSite else null,
+            streamingLinks = safeStreamingLinks,
             malId = idMal,
         )
     }
 
-    private fun stripHtml(raw: String): String =
-        raw.replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
-            .replace(Regex("<[^>]*>"), "")
-            .replace("&quot;", "\"")
-            .replace("&amp;", "&")
-            .replace("&#039;", "'")
-            .replace(Regex("\n{3,}"), "\n\n")
-            .trim()
-
     companion object {
+        private const val DEFAULT_RETRY_AFTER_SECONDS = 60
+        private const val MAX_RETRY_AFTER_SECONDS = 300
+
+        internal fun currentSeasonAndYear(nowMillis: Long): Pair<String, Int> {
+            val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                timeInMillis = nowMillis
+            }
+            val year = cal.get(Calendar.YEAR)
+            val season = when (cal.get(Calendar.MONTH)) {
+                Calendar.JANUARY, Calendar.FEBRUARY, Calendar.MARCH -> "WINTER"
+                Calendar.APRIL, Calendar.MAY, Calendar.JUNE -> "SPRING"
+                Calendar.JULY, Calendar.AUGUST, Calendar.SEPTEMBER -> "SUMMER"
+                else -> "FALL"
+            }
+            return season to year
+        }
+
+        /**
+         * Strips HTML tags, AniList spoiler wrappers (~! ... !~ and <span class="spoiler">...</span>),
+         * and decodes common HTML entities for clean consumer presentation.
+         */
+        internal fun stripHtmlAndSpoilers(raw: String): String =
+            raw.replace(Regex("""<span[^>]*class=["'][^"']*spoiler[^"']*["'][^>]*>.*?</span>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+                .replace(Regex("""~!.*?!~""", setOf(RegexOption.DOT_MATCHES_ALL)), "")
+                .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+                .replace(Regex("<[^>]*>"), "")
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&")
+                .replace("&#039;", "'")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&nbsp;", " ")
+                .replace(Regex("[ \\t]{2,}"), " ")
+                .replace(Regex("\n{3,}"), "\n\n")
+                .trim()
+
         private const val MEDIA_FIELDS = """
             id
             idMal
@@ -288,6 +393,8 @@ class AniListService(
             format
             isAdult
             trailer { id site }
+            studios(isMain: true) { nodes { name } }
+            externalLinks { id url site type }
         """
 
         private const val PAGE_QUERY = """
@@ -297,6 +404,8 @@ class AniListService(
               ${'$'}search: String,
               ${'$'}genre: String,
               ${'$'}status: MediaStatus,
+              ${'$'}season: MediaSeason,
+              ${'$'}seasonYear: Int,
               ${'$'}sort: [MediaSort],
               ${'$'}isAdult: Boolean
             ) {
@@ -306,6 +415,8 @@ class AniListService(
                   search: ${'$'}search,
                   genre: ${'$'}genre,
                   status: ${'$'}status,
+                  season: ${'$'}season,
+                  seasonYear: ${'$'}seasonYear,
                   sort: ${'$'}sort,
                   isAdult: ${'$'}isAdult
                 ) {

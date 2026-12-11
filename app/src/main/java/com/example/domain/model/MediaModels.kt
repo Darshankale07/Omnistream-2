@@ -47,7 +47,37 @@ enum class MediaSource {
 }
 
 /**
- * Unified playback request shared by Movies, TV Series, Anime, Archive.org, Live TV, and Offline downloads.
+ * Category of media played by the single unified PlayerScreen / PlayerViewModel.
+ */
+enum class PlaybackType {
+    ARCHIVE_VOD,
+    LIVE_TV,
+    OFFLINE_DOWNLOAD,
+    LOCAL_FILE,
+    DIRECT_URL,
+    SERIES,
+    ANIME,
+    ;
+
+    companion object {
+        fun infer(source: MediaSource, rawStreamUrl: String?): PlaybackType {
+            val trimmed = rawStreamUrl?.trim().orEmpty()
+            return when {
+                trimmed.startsWith("content://", ignoreCase = true) -> LOCAL_FILE
+                trimmed.startsWith("https://", ignoreCase = true) && source == MediaSource.ARCHIVE_MOVIE && rawStreamUrl != null -> DIRECT_URL
+                source == MediaSource.IPTV_CHANNEL -> LIVE_TV
+                source == MediaSource.ARCHIVE_MOVIE -> ARCHIVE_VOD
+                source == MediaSource.ANIME -> ANIME
+                source.isSeries -> SERIES
+                else -> ARCHIVE_VOD
+            }
+        }
+    }
+}
+
+/**
+ * Single unified playback request shared by Archive.org, IPTV-org live TV,
+ * downloaded files, local device files, direct HTTPS links, series, and anime.
  */
 data class PlaybackRequest(
     val source: MediaSource,
@@ -62,7 +92,17 @@ data class PlaybackRequest(
     val directMediaUri: String? = null,
     val localSubtitleUri: String? = null,
     val posterUrl: String? = null,
+    val streamUrl: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+    val subtitles: List<ExternalSubtitleTrack> = emptyList(),
+    val type: PlaybackType = PlaybackType.infer(source, streamUrl ?: directMediaUri),
 ) {
+    val id: String
+        get() = exactId
+
+    val effectiveStreamUrl: String?
+        get() = streamUrl?.takeIf { it.isNotBlank() } ?: directMediaUri?.takeIf { it.isNotBlank() }
+
     val anilistIdOrNull: Int?
         get() = if (source == MediaSource.ANIME) exactId.toIntOrNull() else null
 }

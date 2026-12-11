@@ -78,4 +78,71 @@ object ScheduleTimeFormatter {
             else -> "In ${minutes.coerceAtLeast(1L)}m • ${formatIstAirTime(targetEpochSeconds)}"
         }
     }
+
+    /**
+     * Returns 0 = Mon, 1 = Tue, ..., 6 = Sun in the specified (default: device local) timezone.
+     */
+    fun localDayOfWeekIndex(
+        epochMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault(),
+    ): Int {
+        val cal = Calendar.getInstance(timeZone).apply {
+            timeInMillis = epochMillis
+        }
+        return when (cal.get(Calendar.DAY_OF_WEEK)) {
+            Calendar.MONDAY -> 0
+            Calendar.TUESDAY -> 1
+            Calendar.WEDNESDAY -> 2
+            Calendar.THURSDAY -> 3
+            Calendar.FRIDAY -> 4
+            Calendar.SATURDAY -> 5
+            Calendar.SUNDAY -> 6
+            else -> 0
+        }
+    }
+
+    /**
+     * Formats an epoch timestamp (seconds) into device-local air time, e.g. "09:30 PM".
+     */
+    fun formatLocalAirTime(
+        epochSeconds: Long,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        val formatter = SimpleDateFormat("hh:mm a", locale).apply {
+            this.timeZone = timeZone
+        }
+        return formatter.format(Date(epochSeconds * 1000L))
+    }
+
+    /**
+     * Formats an epoch timestamp (seconds) into short device-local date, e.g. "Tue, 14 Oct".
+     */
+    fun formatLocalShortDate(
+        epochSeconds: Long,
+        timeZone: TimeZone = TimeZone.getDefault(),
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        val formatter = SimpleDateFormat("EEE, dd MMM", locale).apply {
+            this.timeZone = timeZone
+        }
+        return formatter.format(Date(epochSeconds * 1000L))
+    }
+
+    /**
+     * Returns epoch seconds for midnight (00:00:00) of today in the specified timezone.
+     */
+    fun localStartOfTodayEpochSeconds(
+        nowEpochMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault(),
+    ): Long {
+        val cal = Calendar.getInstance(timeZone).apply {
+            timeInMillis = nowEpochMillis
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis / 1000L
+    }
 }

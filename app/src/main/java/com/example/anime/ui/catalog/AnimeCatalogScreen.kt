@@ -122,12 +122,12 @@ fun AnimeCatalogScreen(
     ) {
         Column(modifier = Modifier.padding(horizontal = 20.dp)) {
             Text(
-                text = "Anime Collection",
+                text = stringResource(R.string.nav_anime),
                 style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.primary,
+                color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
-                text = "AniList Discovery • Sub/Dub HLS • Watchlist",
+                text = stringResource(R.string.anime_subtitle_header),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -193,11 +193,11 @@ private fun AnimeAiringScheduleTab(
 ) {
     val entriesByDay = remember(state.entries) {
         state.entries.groupBy { entry ->
-            ScheduleTimeFormatter.istDayOfWeekIndex(entry.airingAtEpochSeconds * 1000L)
+            ScheduleTimeFormatter.localDayOfWeekIndex(entry.airingAtEpochSeconds * 1000L)
         }
     }
     val todayIndex = remember {
-        ScheduleTimeFormatter.istDayOfWeekIndex(System.currentTimeMillis())
+        ScheduleTimeFormatter.localDayOfWeekIndex(System.currentTimeMillis())
     }
     val dayEntries = remember(entriesByDay, state.selectedDayIndex) {
         entriesByDay[state.selectedDayIndex].orEmpty()
@@ -265,7 +265,24 @@ private fun AnimeAiringScheduleTab(
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        if (state.rateLimitRetryAfterSeconds != null && state.entries.isNotEmpty()) {
+            RateLimitCachedBanner(
+                retryAfterSeconds = state.rateLimitRetryAfterSeconds,
+                onRetry = onRefresh,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+            )
+        }
+
         when {
+            state.error != null && state.entries.isEmpty() -> {
+                Box(modifier = Modifier.padding(20.dp)) {
+                    FriendlyErrorBanner(
+                        messageRes = mapAnimeErrorRes(state.error),
+                        onRetry = onRefresh,
+                    )
+                }
+            }
+
             state.isLoading && state.entries.isEmpty() -> {
                 LazyColumn(
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
@@ -328,11 +345,11 @@ private fun AnimeScheduleRowCard(
     entry: AnimeAiringScheduleEntry,
     onClick: () -> Unit,
 ) {
-    val airTimeIst = remember(entry.airingAtEpochSeconds) {
-        ScheduleTimeFormatter.formatIstAirTime(entry.airingAtEpochSeconds)
+    val airTimeLocal = remember(entry.airingAtEpochSeconds) {
+        ScheduleTimeFormatter.formatLocalAirTime(entry.airingAtEpochSeconds)
     }
-    val airDateIst = remember(entry.airingAtEpochSeconds) {
-        ScheduleTimeFormatter.formatIstShortDate(entry.airingAtEpochSeconds)
+    val airDateLocal = remember(entry.airingAtEpochSeconds) {
+        ScheduleTimeFormatter.formatLocalShortDate(entry.airingAtEpochSeconds)
     }
     Card(
         modifier = Modifier
@@ -368,7 +385,7 @@ private fun AnimeScheduleRowCard(
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
                     SourcePill(
-                        text = airTimeIst,
+                        text = airTimeLocal,
                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     )
@@ -381,7 +398,7 @@ private fun AnimeScheduleRowCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "$airDateIst • ${entry.source}",
+                    text = airDateLocal,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -412,6 +429,15 @@ private fun AnimeDiscoverTab(
             contentPadding = PaddingValues(top = 16.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
+            state.rateLimitNoticeSeconds?.let { retrySec ->
+                item(key = "anime_rate_limit_notice") {
+                    RateLimitCachedBanner(
+                        retryAfterSeconds = retrySec,
+                        onRetry = onRefresh,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                }
+            }
             item(key = "anime_trending") {
                 AnimeCarouselSection(
                     title = stringResource(R.string.anime_section_trending),
@@ -434,6 +460,57 @@ private fun AnimeDiscoverTab(
                     sectionState = state.topRated,
                     onItemClick = { onOpenAnimeDetail(it.anilistId) },
                     onRetry = { onRetrySection(AnimeFeedSection.TOP_RATED) },
+                )
+            }
+            item(key = "anime_popular_season") {
+                AnimeCarouselSection(
+                    title = stringResource(R.string.anime_section_popular_season),
+                    sectionState = state.popularThisSeason,
+                    onItemClick = { onOpenAnimeDetail(it.anilistId) },
+                    onRetry = { onRetrySection(AnimeFeedSection.POPULAR_THIS_SEASON) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RateLimitCachedBanner(
+    retryAfterSeconds: Int,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("anime_rate_limit_cached_banner"),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.anime_rate_limit_cached, retryAfterSeconds.coerceAtLeast(1)),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(
+                onClick = onRetry,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("anime_rate_limit_retry_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = stringResource(R.string.action_retry),
+                    tint = MaterialTheme.colorScheme.primary,
                 )
             }
         }

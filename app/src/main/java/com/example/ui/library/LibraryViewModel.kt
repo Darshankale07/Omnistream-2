@@ -385,9 +385,30 @@ class LibraryViewModel(
         viewModelScope.launch { repo.resumeDownload(downloadId) }
     }
 
+    fun cancelDownload(downloadId: String) {
+        val repo = offlineDownloadRepository ?: return
+        viewModelScope.launch { repo.cancelDownload(downloadId) }
+    }
+
     fun deleteDownload(downloadId: String) {
         val repo = offlineDownloadRepository ?: return
         viewModelScope.launch { repo.deleteDownload(downloadId) }
+    }
+
+    fun enqueueDirectUrlDownload(rawUrl: String, title: String, onResult: (Boolean) -> Unit = {}) {
+        val repo = offlineDownloadRepository ?: run {
+            onResult(false)
+            return
+        }
+        viewModelScope.launch {
+            val saved = repo.enqueueDirectUrlDownload(rawUrl = rawUrl, title = title)
+            if (saved != null) {
+                selectMySpaceSection(MySpaceSection.DOWNLOADS)
+                onResult(true)
+            } else {
+                onResult(false)
+            }
+        }
     }
 
     private data class MediaFlowsSnapshot(

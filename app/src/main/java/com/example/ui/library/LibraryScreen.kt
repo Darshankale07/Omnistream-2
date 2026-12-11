@@ -24,9 +24,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -39,8 +41,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -90,11 +94,13 @@ fun LibraryScreen(
     onResumeAnime: (AnimeCollectionEntry) -> Unit = { onOpenAnimeDetail(it.anilistId) },
     onPlayDownload: (OfflineDownloadItem) -> Unit = {},
     onPlayLocalVideo: (LocalVideoItem) -> Unit = {},
+    onPlayDirectUrl: (url: String, title: String) -> Unit = { _, _ -> },
     onOpenSettings: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var pendingSubVideoUri by remember { mutableStateOf<String?>(null) }
+    var showDirectLinkDialog by remember { mutableStateOf(false) }
 
     // Zero-permission Android Photo Picker for videos (Google Play compliant)
     val pickVideosLauncher = rememberLauncherForActivityResult(
@@ -110,6 +116,21 @@ fun LibraryScreen(
                 }
             }
             viewModel.importPickedVideos(uris)
+        }
+    }
+
+    // Zero-permission system file picker (SAF OpenDocument) for any local video file
+    val openSingleFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            viewModel.importPickedVideos(listOf(uri))
         }
     }
 
@@ -222,7 +243,9 @@ fun LibraryScreen(
                     onPlay = onPlayDownload,
                     onPause = viewModel::pauseDownload,
                     onResume = viewModel::resumeDownload,
+                    onCancel = viewModel::cancelDownload,
                     onDelete = viewModel::deleteDownload,
+                    onOpenDirectLink = { showDirectLinkDialog = true },
                 )
             }
 
@@ -235,7 +258,9 @@ fun LibraryScreen(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly),
                         )
                     },
+                    onOpenSingleFile = { openSingleFileLauncher.launch(arrayOf("video/*")) },
                     onPickFolder = { openFolderLauncher.launch(null) },
+                    onOpenDirectLink = { showDirectLinkDialog = true },
                     onPlayVideo = onPlayLocalVideo,
                     onAttachSubtitle = { video ->
                         pendingSubVideoUri = video.uriString
@@ -347,6 +372,113 @@ fun LibraryScreen(
             }
         }
     }
+    if (showDirectLinkDialog) {
+        OpenDirectLinkDialog(
+            onPlay = { safeUrl, title ->
+                showDirectLinkDialog = false
+                onPlayDirectUrl(safeUrl, title)
+            },
+            onDownload = { safeUrl, title ->
+                showDirectLinkDialog = false
+                viewModel.enqueueDirectUrlDownload(safeUrl, title)
+            },
+            onDismiss = { showDirectLinkDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun OpenDirectLinkDialog(
+    onPlay: (url: String, title: String) -> Unit,
+    onDownload: (url: String, title: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var urlInput by remember { mutableStateOf("") }
+    var titleInput by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val invalidHttpsError = stringResource(R.string.direct_link_https_error)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("open_direct_link_dialog"),
+        title = { Text(stringResource(R.string.direct_link_dialog_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = stringResource(R.string.direct_link_dialog_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = {
+                        urlInput = it
+                        errorMessage = null
+                    },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.direct_link_url_label)) },
+                    placeholder = { Text(stringResource(R.string.direct_link_url_hint)) },
+                    isError = errorMessage != null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("direct_link_url_input"),
+                )
+                OutlinedTextField(
+                    value = titleInput,
+                    onValueChange = { titleInput = it },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.direct_link_title_label)) },
+                    placeholder = { Text(stringResource(R.string.direct_link_title_hint)) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("direct_link_title_input"),
+                )
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("direct_link_error_text"),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        val safe = com.example.core.UrlSecurity.sanitizeHttpsUrlOrNull(urlInput)
+                        if (safe == null) {
+                            errorMessage = invalidHttpsError
+                        } else {
+                            onDownload(safe, titleInput)
+                        }
+                    },
+                    modifier = Modifier.testTag("direct_link_download_button"),
+                ) {
+                    Text(stringResource(R.string.direct_link_download))
+                }
+                Button(
+                    onClick = {
+                        val safe = com.example.core.UrlSecurity.sanitizeHttpsUrlOrNull(urlInput)
+                        if (safe == null) {
+                            errorMessage = invalidHttpsError
+                        } else {
+                            onPlay(safe, titleInput)
+                        }
+                    },
+                    modifier = Modifier.testTag("direct_link_play_button"),
+                ) {
+                    Text(stringResource(R.string.direct_link_play))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
 }
 
 @Composable
@@ -354,7 +486,9 @@ private fun LocalFilesTabContent(
     videos: List<LocalVideoItem>,
     isScanning: Boolean,
     onPickVideos: () -> Unit,
+    onOpenSingleFile: () -> Unit,
     onPickFolder: () -> Unit,
+    onOpenDirectLink: () -> Unit,
     onPlayVideo: (LocalVideoItem) -> Unit,
     onAttachSubtitle: (LocalVideoItem) -> Unit,
 ) {
@@ -365,11 +499,11 @@ private fun LocalFilesTabContent(
             .fillMaxSize()
             .testTag("my_space_local_files"),
     ) {
-        // Zero-permission Pick Videos + Scan Folder bar
+        // Zero-permission Pick Videos + System File Picker
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Button(
@@ -386,8 +520,29 @@ private fun LocalFilesTabContent(
             ) {
                 Icon(imageVector = Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(stringResource(R.string.local_files_pick_videos), fontWeight = FontWeight.Bold)
+                Text(stringResource(R.string.local_files_pick_videos), fontWeight = FontWeight.Bold, maxLines = 1)
             }
+            OutlinedButton(
+                onClick = onOpenSingleFile,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("local_open_file_button"),
+            ) {
+                Icon(imageVector = OmniIcons.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.local_files_open_file), maxLines = 1)
+            }
+        }
+
+        // Scan Folder + Open Direct HTTPS Video Link
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             OutlinedButton(
                 onClick = onPickFolder,
                 shape = RoundedCornerShape(10.dp),
@@ -398,7 +553,19 @@ private fun LocalFilesTabContent(
             ) {
                 Icon(imageVector = OmniIcons.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(stringResource(R.string.local_files_scan_folder))
+                Text(stringResource(R.string.local_files_scan_folder), maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onOpenDirectLink,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("local_open_link_button"),
+            ) {
+                Icon(imageVector = Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.local_files_open_link), maxLines = 1)
             }
         }
 
@@ -561,10 +728,34 @@ private fun DownloadsTabContent(
     onPlay: (OfflineDownloadItem) -> Unit,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
+    onCancel: (String) -> Unit,
     onDelete: (String) -> Unit,
+    onOpenDirectLink: () -> Unit,
 ) {
     if (downloads.isEmpty()) {
-        LibraryEmptyState(message = stringResource(R.string.library_empty_downloads))
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                OutlinedButton(
+                    onClick = onOpenDirectLink,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("downloads_open_link_button"),
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.local_files_open_link))
+                }
+            }
+            LibraryEmptyState(message = stringResource(R.string.library_empty_downloads))
+        }
         return
     }
 
@@ -581,24 +772,37 @@ private fun DownloadsTabContent(
                     .fillMaxWidth()
                     .padding(bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Icon(
-                    imageVector = OmniIcons.DownloadDone,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = stringResource(
-                        R.string.library_downloads_storage_summary,
-                        formatBytes(totalBytes),
-                        downloads.size,
-                    ),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.testTag("library_downloads_storage_summary"),
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = OmniIcons.DownloadDone,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = stringResource(
+                            R.string.library_downloads_storage_summary,
+                            formatBytes(totalBytes),
+                            downloads.size,
+                        ),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("library_downloads_storage_summary"),
+                    )
+                }
+                TextButton(
+                    onClick = onOpenDirectLink,
+                    modifier = Modifier
+                        .height(44.dp)
+                        .testTag("downloads_open_link_button"),
+                ) {
+                    Text(stringResource(R.string.local_files_open_link))
+                }
             }
         }
 
@@ -611,6 +815,7 @@ private fun DownloadsTabContent(
                 onPlay = { onPlay(dl) },
                 onPause = { onPause(dl.downloadId) },
                 onResume = { onResume(dl.downloadId) },
+                onCancel = { onCancel(dl.downloadId) },
                 onDelete = { onDelete(dl.downloadId) },
             )
         }
@@ -623,6 +828,7 @@ private fun OfflineDownloadCard(
     onPlay: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
+    onCancel: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val isCompleted = item.status == DownloadStatus.COMPLETED
@@ -793,15 +999,26 @@ private fun OfflineDownloadCard(
                 }
             }
 
+            val isActiveOrPaused = item.status == DownloadStatus.QUEUED ||
+                item.status == DownloadStatus.DOWNLOADING ||
+                item.status == DownloadStatus.PAUSED
             IconButton(
-                onClick = onDelete,
+                onClick = if (isActiveOrPaused) onCancel else onDelete,
                 modifier = Modifier
                     .size(48.dp)
-                    .testTag("download_delete_${item.downloadId}"),
+                    .testTag(
+                        if (isActiveOrPaused) {
+                            "download_cancel_${item.downloadId}"
+                        } else {
+                            "download_delete_${item.downloadId}"
+                        },
+                    ),
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Delete,
-                    contentDescription = stringResource(R.string.download_delete_cd),
+                    imageVector = if (isActiveOrPaused) Icons.Filled.Close else Icons.Filled.Delete,
+                    contentDescription = stringResource(
+                        if (isActiveOrPaused) R.string.download_cancel_cd else R.string.download_delete_cd,
+                    ),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

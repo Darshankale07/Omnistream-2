@@ -56,23 +56,26 @@ data class RemoteProviderEndpointDto(
     val type: String? = null,
     val baseUrl: String? = null,
     val manifestUrl: String? = null,
+    val url: String? = null,
 )
 
 data class RemoteMoviesAndTvConfigDto(
     val primary: RemoteProviderEndpointDto? = null,
     val fallback: RemoteProviderEndpointDto? = null,
-    val movieBoxProviders: List<RemoteProviderEndpointDto>? = null,
-    val stremioAddons: List<RemoteProviderEndpointDto>? = null,
+    val movieBoxProviders: List<Any>? = null,
+    val stremioAddons: List<Any>? = null,
 )
 
 data class RemoteProviderConfigDto(
     val primary: RemoteProviderEndpointDto? = null,
     val fallback: RemoteProviderEndpointDto? = null,
-    val animeProviders: List<RemoteProviderEndpointDto>? = null,
-    val movieTvProviders: List<RemoteProviderEndpointDto>? = null,
-    val movieBoxProviders: List<RemoteProviderEndpointDto>? = null,
-    val stremioAddons: List<RemoteProviderEndpointDto>? = null,
-    val subtitleProviders: List<RemoteProviderEndpointDto>? = null,
+    val anivexa: String? = null,
+    val anivexaUrl: String? = null,
+    val animeProviders: List<Any>? = null,
+    val movieTvProviders: List<Any>? = null,
+    val movieBoxProviders: List<Any>? = null,
+    val stremioAddons: List<Any>? = null,
+    val subtitleProviders: List<Any>? = null,
     val tmdbProxy: RemoteProviderEndpointDto? = null,
     val moviesAndTv: RemoteMoviesAndTvConfigDto? = null,
     val enrichmentProxy: RemoteProviderEndpointDto? = null,
@@ -247,25 +250,37 @@ class RemoteProviderConfigRepository(
             !prefs[KEY_STREMIO_ADDONS_JSON].isNullOrBlank()
 
     private suspend fun persistRemoteConfig(fetched: RemoteProviderConfigDto, now: Long) {
-        val sanitizedAnimeList = sanitizeEndpoints(fetched.animeProviders, defaultType = "anivexa")
-        val sanitizedMovieTvList = sanitizeEndpoints(fetched.movieTvProviders, defaultType = "media_hls")
+        val sanitizedAnimeList = sanitizeFlexibleEndpoints(fetched.animeProviders, defaultType = "anivexa")
+        val sanitizedMovieTvList = sanitizeFlexibleEndpoints(fetched.movieTvProviders, defaultType = "media_hls")
         val rawMovieBox = (fetched.moviesAndTv?.movieBoxProviders.orEmpty() + fetched.movieBoxProviders.orEmpty())
-        val sanitizedMovieBoxList = sanitizeEndpoints(rawMovieBox, defaultType = "moviebox")
+        val sanitizedMovieBoxList = sanitizeFlexibleEndpoints(rawMovieBox, defaultType = "moviebox")
         val rawStremio = (fetched.moviesAndTv?.stremioAddons.orEmpty() + fetched.stremioAddons.orEmpty())
-        val sanitizedStremioList = sanitizeEndpoints(rawStremio, defaultType = "stremio")
-        val sanitizedSubList = sanitizeEndpoints(fetched.subtitleProviders, defaultType = "subtitles")
+        val sanitizedStremioList = sanitizeFlexibleEndpoints(rawStremio, defaultType = "stremio")
+        val sanitizedSubList = sanitizeFlexibleEndpoints(fetched.subtitleProviders, defaultType = "subtitles")
 
         val safePrimary = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
-            fetched.primary?.baseUrl ?: sanitizedAnimeList.firstOrNull()?.baseUrl,
+            fetched.primary?.baseUrl
+                ?: fetched.primary?.url
+                ?: fetched.anivexa
+                ?: fetched.anivexaUrl
+                ?: sanitizedAnimeList.firstOrNull()?.baseUrl,
         )?.trimEnd('/')
         val safeFallback = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
-            fetched.fallback?.baseUrl ?: sanitizedAnimeList.getOrNull(1)?.baseUrl,
+            fetched.fallback?.baseUrl
+                ?: fetched.fallback?.url
+                ?: sanitizedAnimeList.getOrNull(1)?.baseUrl,
         )?.trimEnd('/')
-        val safeTmdbProxy = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(fetched.tmdbProxy?.baseUrl)?.trimEnd('/')
+        val safeTmdbProxy = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
+            fetched.tmdbProxy?.baseUrl ?: fetched.tmdbProxy?.url,
+        )?.trimEnd('/')
         val safeMoviesTv = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
-            fetched.moviesAndTv?.primary?.baseUrl ?: sanitizedMovieTvList.firstOrNull()?.baseUrl,
+            fetched.moviesAndTv?.primary?.baseUrl
+                ?: fetched.moviesAndTv?.primary?.url
+                ?: sanitizedMovieTvList.firstOrNull()?.baseUrl,
         )?.trimEnd('/')
-        val safeEnrichment = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(fetched.enrichmentProxy?.baseUrl)?.trimEnd('/')
+        val safeEnrichment = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
+            fetched.enrichmentProxy?.baseUrl ?: fetched.enrichmentProxy?.url,
+        )?.trimEnd('/')
 
         val anyValid = safePrimary != null ||
             safeFallback != null ||
@@ -338,9 +353,9 @@ class RemoteProviderConfigRepository(
         val cachedEnrichment = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(prefs[KEY_ENRICHMENT_PROXY_URL])?.trimEnd('/')
 
         val compiledPrimary = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(defaultAnivexaUrl)?.trimEnd('/')
-            ?: "https://anivexa-api.vercel.app"
+            ?: DEFAULT_ANIVEXA_BASE_URL
         val compiledFallback = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(defaultMiruroUrl)?.trimEnd('/')
-            ?: "https://miruro-api.vercel.app"
+            .orEmpty()
         val compiledTmdbProxy = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(defaultTmdbProxyUrl)?.trimEnd('/').orEmpty()
         val compiledMoviesTv = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(defaultMoviesAndTvUrl)?.trimEnd('/')
         val compiledEnrichment = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(defaultEnrichmentProxyUrl)?.trimEnd('/')
@@ -351,8 +366,12 @@ class RemoteProviderConfigRepository(
 
         val cachedAnimeList = parseCachedEndpoints(prefs[KEY_ANIME_PROVIDERS_JSON], defaultType = "anivexa")
         val animeEndpoints = buildList {
-            add(ResolvedProviderEndpoint(id = cachedPrimaryType, type = cachedPrimaryType, baseUrl = effectivePrimary))
-            add(ResolvedProviderEndpoint(id = cachedFallbackType, type = cachedFallbackType, baseUrl = effectiveFallback))
+            if (effectivePrimary.isNotBlank()) {
+                add(ResolvedProviderEndpoint(id = cachedPrimaryType, type = cachedPrimaryType, baseUrl = effectivePrimary))
+            }
+            if (effectiveFallback.isNotBlank()) {
+                add(ResolvedProviderEndpoint(id = cachedFallbackType, type = cachedFallbackType, baseUrl = effectiveFallback))
+            }
             cachedAnimeList.forEach { ep ->
                 if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
                     add(ep)
@@ -388,9 +407,11 @@ class RemoteProviderConfigRepository(
                         add(ep)
                     }
                 }
-            DEFAULT_STREMIO_ADDON_ENDPOINTS.forEach { ep ->
-                if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
-                    add(ep)
+            if (cachedStremioList.isEmpty() && cachedMovieTvList.none { it.type.equals("stremio", ignoreCase = true) }) {
+                DEFAULT_STREMIO_ADDON_ENDPOINTS.forEach { ep ->
+                    if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
+                        add(ep)
+                    }
                 }
             }
         }
@@ -461,16 +482,46 @@ class RemoteProviderConfigRepository(
         )
     }
 
-    private fun sanitizeEndpoints(
-        raw: List<RemoteProviderEndpointDto>?,
+    private fun sanitizeFlexibleEndpoints(
+        raw: List<Any>?,
         defaultType: String,
-    ): List<RemoteProviderEndpointDto> = raw.orEmpty().mapIndexedNotNull { idx, dto ->
-        val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(dto.manifestUrl ?: dto.baseUrl)?.trimEnd('/')
-            ?: return@mapIndexedNotNull null
-        val cleanType = dto.type?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: defaultType
-        val cleanId = dto.id?.trim()?.takeIf { it.isNotEmpty() } ?: "${cleanType}_${idx + 1}"
-        RemoteProviderEndpointDto(id = cleanId, type = cleanType, baseUrl = safeUrl)
-    }
+    ): List<RemoteProviderEndpointDto> = raw.orEmpty().mapIndexedNotNull { idx, entry ->
+        when (entry) {
+            is String -> {
+                val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(entry)?.trimEnd('/')
+                    ?: return@mapIndexedNotNull null
+                RemoteProviderEndpointDto(
+                    id = "${defaultType}_${idx + 1}",
+                    type = defaultType,
+                    baseUrl = safeUrl,
+                )
+            }
+
+            is RemoteProviderEndpointDto -> {
+                val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
+                    entry.manifestUrl ?: entry.baseUrl ?: entry.url,
+                )?.trimEnd('/') ?: return@mapIndexedNotNull null
+                val cleanType = entry.type?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: defaultType
+                val cleanId = entry.id?.trim()?.takeIf { it.isNotEmpty() } ?: "${cleanType}_${idx + 1}"
+                RemoteProviderEndpointDto(id = cleanId, type = cleanType, baseUrl = safeUrl)
+            }
+
+            is Map<*, *> -> {
+                val rawUrl = (entry["manifestUrl"] as? String)
+                    ?: (entry["baseUrl"] as? String)
+                    ?: (entry["url"] as? String)
+                val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(rawUrl)?.trimEnd('/')
+                    ?: return@mapIndexedNotNull null
+                val cleanType = (entry["type"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: defaultType
+                val cleanId = (entry["id"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "${cleanType}_${idx + 1}"
+                RemoteProviderEndpointDto(id = cleanId, type = cleanType, baseUrl = safeUrl)
+            }
+
+            else -> null
+        }
+    }.distinctBy { it.baseUrl?.lowercase() }
 
     private fun parseCachedEndpoints(
         rawJson: String?,
@@ -479,8 +530,9 @@ class RemoteProviderConfigRepository(
         if (rawJson.isNullOrBlank()) return emptyList()
         return runCatching {
             endpointListAdapter.fromJson(rawJson).orEmpty().mapIndexedNotNull { idx, dto ->
-                val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(dto.manifestUrl ?: dto.baseUrl)?.trimEnd('/')
-                    ?: return@mapIndexedNotNull null
+                val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
+                    dto.manifestUrl ?: dto.baseUrl ?: dto.url,
+                )?.trimEnd('/') ?: return@mapIndexedNotNull null
                 val cleanType = dto.type?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: defaultType
                 val cleanId = dto.id?.trim()?.takeIf { it.isNotEmpty() } ?: "${cleanType}_${idx + 1}"
                 ResolvedProviderEndpoint(id = cleanId, type = cleanType, baseUrl = safeUrl)
@@ -512,17 +564,18 @@ class RemoteProviderConfigRepository(
 
     companion object {
         const val DEFAULT_CACHE_TTL_MS: Long = 6L * 60L * 60L * 1000L
+        const val DEFAULT_ANIVEXA_BASE_URL: String = "https://anivexa-api-wd1r.onrender.com"
 
         val DEFAULT_STREMIO_ADDON_ENDPOINTS: List<ResolvedProviderEndpoint> = listOf(
             ResolvedProviderEndpoint(
-                id = "stremio_webstreamr",
+                id = "stremio_pengu",
                 type = "stremio",
-                baseUrl = "https://webstreamr.hayd.uk/manifest.json",
+                baseUrl = "https://pengu.uk/manifest.json",
             ),
             ResolvedProviderEndpoint(
-                id = "stremio_nuviostreams",
+                id = "stremio_notorrent2",
                 type = "stremio",
-                baseUrl = "https://nuviostreams.hayd.uk/manifest.json",
+                baseUrl = "https://addon.notorrent2.workers.dev/manifest.json",
             ),
         )
 

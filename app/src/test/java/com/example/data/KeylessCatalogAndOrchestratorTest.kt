@@ -438,6 +438,7 @@ class KeylessCatalogAndOrchestratorTest {
                 OmniDatabase.MIGRATION_5_6,
                 OmniDatabase.MIGRATION_6_7,
                 OmniDatabase.MIGRATION_7_8,
+                OmniDatabase.MIGRATION_8_9,
             )
             .allowMainThreadQueries()
             .build()

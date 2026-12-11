@@ -55,6 +55,23 @@ data class AniListMediaDto(
     val format: String? = null,
     val isAdult: Boolean? = false,
     val trailer: AniListTrailerDto? = null,
+    val studios: AniListStudioConnectionDto? = null,
+    val externalLinks: List<AniListExternalLinkDto> = emptyList(),
+)
+
+data class AniListStudioConnectionDto(
+    val nodes: List<AniListStudioNodeDto> = emptyList(),
+)
+
+data class AniListStudioNodeDto(
+    val name: String? = null,
+)
+
+data class AniListExternalLinkDto(
+    val id: Int? = null,
+    val url: String? = null,
+    val site: String? = null,
+    val type: String? = null,
 )
 
 data class AniListTitleDto(

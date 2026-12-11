@@ -57,7 +57,7 @@ import com.example.data.local.entity.WatchlistEntity
         OfflineDownloadEntity::class,
         TelemetryEventEntity::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class OmniDatabase : RoomDatabase() {
@@ -470,6 +470,23 @@ abstract class OmniDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `anime_detail_cache` ADD COLUMN `studio` TEXT",
+                )
+                db.execSQL(
+                    "ALTER TABLE `anime_detail_cache` ADD COLUMN `trailerYoutubeId` TEXT",
+                )
+                db.execSQL(
+                    "ALTER TABLE `anime_detail_cache` ADD COLUMN `trailerSite` TEXT",
+                )
+                db.execSQL(
+                    "ALTER TABLE `anime_detail_cache` ADD COLUMN `streamingLinksJson` TEXT NOT NULL DEFAULT '[]'",
+                )
+            }
+        }
+
         fun build(context: Context): OmniDatabase = Room.databaseBuilder(
             context.applicationContext,
             OmniDatabase::class.java,
@@ -483,6 +500,7 @@ abstract class OmniDatabase : RoomDatabase() {
                 MIGRATION_5_6,
                 MIGRATION_6_7,
                 MIGRATION_7_8,
+                MIGRATION_8_9,
             )
             .build()
     }

@@ -61,6 +61,7 @@ import com.example.domain.model.MediaCollectionEntry
 import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackRequest
+import com.example.domain.model.PlaybackType
 import com.example.ui.details.DetailsScreen
 import com.example.ui.details.DetailsViewModel
 import com.example.ui.home.HomeScreen
@@ -71,7 +72,6 @@ import com.example.ui.player.ActiveWatchSessionController
 import com.example.ui.player.PlayerScreen
 import com.example.ui.player.PlayerViewModel
 import com.example.ui.player.WatchPresentationMode
-import com.example.ui.player.WatchScreenHost
 import com.example.ui.search.SearchScreen
 import com.example.ui.search.SearchViewModel
 import com.example.ui.settings.SettingsScreen
@@ -148,9 +148,9 @@ private enum class TopTab(
 ) {
     HOME(OmniRoutes.HOME, R.string.nav_home, Icons.Filled.Home, "nav_tab_home"),
     SEARCH(OmniRoutes.SEARCH, R.string.nav_search, Icons.Filled.Search, "nav_tab_search"),
-    CLIPS(OmniRoutes.CLIPS, R.string.nav_clips, OmniIcons.Reels, "nav_tab_clips"),
-    LIVE_TV(OmniRoutes.LIVE_TV, R.string.nav_live_tv, OmniIcons.LiveTv, "nav_tab_live_tv"),
-    MY_SPACE(OmniRoutes.LIBRARY, R.string.nav_my_space, OmniIcons.Library, "nav_tab_library"),
+    ANIME(OmniRoutes.ANIME, R.string.nav_anime, OmniIcons.AnimeSpark, "nav_tab_anime"),
+    LIBRARY(OmniRoutes.LIBRARY, R.string.nav_library, OmniIcons.Library, "nav_tab_library"),
+    SETTINGS(OmniRoutes.SETTINGS, R.string.nav_settings, Icons.Filled.Settings, "nav_tab_settings"),
 }
 
 @Composable
@@ -195,9 +195,9 @@ private fun OmniMainAppShell(
     val showBottomBar = currentRoute in setOf(
         OmniRoutes.HOME,
         OmniRoutes.SEARCH,
-        OmniRoutes.CLIPS,
-        OmniRoutes.LIVE_TV,
+        OmniRoutes.ANIME,
         OmniRoutes.LIBRARY,
+        OmniRoutes.SETTINGS,
     ) && (!watchSession.isActive || watchSession.presentationMode == WatchPresentationMode.MINI_PLAYER)
 
     fun navigateToTab(route: String) {
@@ -311,38 +311,28 @@ private fun OmniMainAppShell(
     }
 
     fun playOfflineDownload(download: OfflineDownloadItem) {
-        if (download.mediaType == DownloadMediaType.ANIME) {
-            val anilistId = download.mediaId.toIntOrNull() ?: 0
-            val track = if (download.audioLanguage.contains("dub", ignoreCase = true)) {
-                AnimeAudioTrack.DUB
-            } else {
-                AnimeAudioTrack.SUB
-            }
-            openAnimePlayer(
-                anilistId = anilistId,
-                episodeNumber = download.episode ?: 1,
-                episodeId = download.episodeId.orEmpty(),
-                audioTrack = track,
-                title = download.title,
-            )
+        val track = if (download.audioLanguage.contains("dub", ignoreCase = true)) {
+            AnimeAudioTrack.DUB
         } else {
-            val item = MediaItem(
-                exactId = download.mediaId,
-                source = download.mediaSource,
-                title = download.title,
-                posterUrl = download.posterUrl,
-            )
-            if (download.season != null && download.episode != null) {
-                openEpisodePlayer(
-                    item = item,
-                    seasonNumber = download.season,
-                    episodeNumber = download.episode,
-                    episodeTitle = "",
-                )
-            } else {
-                openPlayer(item)
-            }
+            AnimeAudioTrack.SUB
         }
+        watchSession.launch(
+            request = PlaybackRequest(
+                source = download.mediaSource,
+                exactId = download.mediaId,
+                title = download.title,
+                seasonNumber = download.season,
+                episodeNumber = download.episode,
+                animeEpisodeId = download.episodeId,
+                animeAudioTrack = track,
+                posterUrl = download.posterUrl,
+                streamUrl = download.streamUrl,
+                headers = download.headers.toRequestProperties(),
+                subtitles = download.toExternalSubtitles(),
+                type = PlaybackType.OFFLINE_DOWNLOAD,
+            ),
+            initialMode = WatchPresentationMode.PORTRAIT,
+        )
     }
 
     fun playLocalVideo(video: LocalVideoItem) {
@@ -353,8 +343,26 @@ private fun OmniMainAppShell(
                 title = video.cleanTitle,
                 expectedDurationSec = (video.durationMs / 1000L).takeIf { it > 0L },
                 directMediaUri = video.uriString,
+                streamUrl = video.uriString,
                 localSubtitleUri = video.matchedSubtitleUri,
                 posterUrl = video.posterUrl,
+                type = PlaybackType.LOCAL_FILE,
+            ),
+            initialMode = WatchPresentationMode.PORTRAIT,
+        )
+    }
+
+    fun playDirectUrl(url: String, title: String) {
+        val safeTitle = title.trim().ifBlank {
+            Uri.parse(url).lastPathSegment?.substringBeforeLast('.')?.ifBlank { null } ?: "Direct Stream"
+        }
+        watchSession.launch(
+            request = PlaybackRequest(
+                source = MediaSource.ARCHIVE_MOVIE,
+                exactId = "direct_${url.hashCode()}",
+                title = safeTitle,
+                streamUrl = url,
+                type = PlaybackType.DIRECT_URL,
             ),
             initialMode = WatchPresentationMode.PORTRAIT,
         )
@@ -369,7 +377,9 @@ private fun OmniMainAppShell(
                     exactId = entry.mediaItem?.exactId ?: entry.id,
                     title = entry.name,
                     directMediaUri = direct,
+                    streamUrl = direct,
                     posterUrl = entry.logoUrl,
+                    type = PlaybackType.LIVE_TV,
                 ),
                 initialMode = WatchPresentationMode.FULLSCREEN,
             )
@@ -539,6 +549,7 @@ private fun OmniMainAppShell(
                         onResumeAnime = ::resumeAnimeOrOpenDetails,
                         onPlayDownload = ::playOfflineDownload,
                         onPlayLocalVideo = ::playLocalVideo,
+                        onPlayDirectUrl = ::playDirectUrl,
                         onOpenSettings = { navController.navigate(OmniRoutes.SETTINGS) },
                     )
                 }
@@ -549,7 +560,11 @@ private fun OmniMainAppShell(
                     )
                     SettingsScreen(
                         viewModel = vm,
-                        onBack = { navController.popBackStack() },
+                        onBack = {
+                            if (!navController.popBackStack()) {
+                                navigateToTab(OmniRoutes.HOME)
+                            }
+                        },
                     )
                 }
 
@@ -796,7 +811,7 @@ private fun OmniMainAppShell(
                         Modifier.fillMaxSize()
                     }
 
-                    WatchScreenHost(
+                    PlayerScreen(
                         viewModel = watchVm,
                         presentationMode = watchSession.presentationMode,
                         isInPipMode = isInPipMode,

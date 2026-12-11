@@ -70,8 +70,13 @@
 -keep class com.example.data.download.PendingSubtitleDownloadDto { *; }
 -keep class com.example.data.download.OmniDownloadService { *; }
 -keep class com.example.data.download.SubtitleDownloadWorker { *; }
+-keep class com.example.data.download.OfflineDownload* { *; }
+-keep class com.example.data.download.Download* { *; }
 -keep class com.example.data.remote.provider.MovieBox* { *; }
 -keep class com.example.ui.player.OmniAudioPlaybackService { *; }
+-keep class com.example.ui.player.PlayerUiState { *; }
+-keep class com.example.ui.player.WatchPresentationMode { *; }
+-keep class com.example.ui.player.SubtitleStylePreferences { *; }
 -keep class com.example.ui.player.WatchParty* { *; }
 -keep class com.example.ui.player.AudioDsp* { *; }
 -keep class com.example.ui.player.VideoCalibrationState { *; }

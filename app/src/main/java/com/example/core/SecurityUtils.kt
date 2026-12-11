@@ -124,6 +124,74 @@ object UrlSecurity {
         return if (isAllowedOttDeepLinkUrl(trimmed)) trimmed else null
     }
 
+    /**
+     * Strict HTTPS allow-list of official anime streaming hosts returned via AniList externalLinks.
+     * Explicitly rejects non-HTTPS schemes (http, javascript, file, data, intent) and unknown domains.
+     */
+    val ALLOWED_ANIME_STREAMING_DOMAINS: Set<String> = ALLOWED_OTT_DOMAINS + setOf(
+        "hidive.com",
+        "funimation.com",
+        "tubitv.com",
+        "pluto.tv",
+        "bilibili.tv",
+        "bilibili.com",
+        "vrv.co",
+        "retrocrush.tv",
+        "iq.com",
+        "wetv.vip",
+        "viu.com",
+        "viki.com",
+        "abema.tv",
+        "nicovideo.jp",
+        "amazon.co.jp",
+        "dailymotion.com",
+        "animationdigitalnetwork.fr",
+        "animationdigitalnetwork.com",
+        "wakanim.tv",
+        "aniplus-asia.com",
+        "muse.tw",
+        "peacocktv.com",
+        "adultswim.com",
+        "starplus.com",
+    )
+
+    fun isAllowedAnimeStreamingUrl(raw: String?): Boolean {
+        val safe = sanitizeHttpsUrlOrNull(raw) ?: return false
+        return try {
+            val uri = URI(safe)
+            if (!uri.userInfo.isNullOrEmpty()) return false
+            val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return false
+            ALLOWED_ANIME_STREAMING_DOMAINS.any { allowed ->
+                host == allowed || host.endsWith(".$allowed")
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun sanitizeAnimeStreamingUrlOrNull(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        return if (isAllowedAnimeStreamingUrl(trimmed)) trimmed else null
+    }
+
+    private val DAILYMOTION_ID_REGEX = Regex("^[A-Za-z0-9]{4,20}$")
+
+    fun buildAnimeTrailerUrlOrNull(id: String?, site: String?): String? {
+        val cleanId = id?.trim().orEmpty()
+        if (cleanId.isEmpty()) return null
+        return when (site?.trim()?.lowercase(Locale.US)) {
+            null, "", "youtube" -> {
+                val safeId = sanitizeYoutubeVideoIdOrNull(cleanId) ?: return null
+                "https://www.youtube.com/watch?v=$safeId"
+            }
+            "dailymotion" -> {
+                val safeId = cleanId.takeIf { DAILYMOTION_ID_REGEX.matches(it) } ?: return null
+                "https://www.dailymotion.com/video/$safeId"
+            }
+            else -> null
+        }
+    }
+
     private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{6,20}$")
 
     private val PLACEHOLDER_HOST_TOKENS = listOf(
@@ -208,7 +276,8 @@ object UrlSecurity {
             val uri = URI(safe)
             if (!uri.userInfo.isNullOrEmpty()) return false
             val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return false
-            ALLOWED_TRAILER_WEBVIEW_DOMAINS.any { allowed ->
+            val appOriginHost = com.example.BuildConfig.APPLICATION_ID.lowercase(Locale.US)
+            host == appOriginHost || ALLOWED_TRAILER_WEBVIEW_DOMAINS.any { allowed ->
                 host == allowed || host.endsWith(".$allowed")
             }
         } catch (_: Exception) {

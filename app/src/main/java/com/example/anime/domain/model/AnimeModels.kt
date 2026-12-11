@@ -6,6 +6,7 @@ enum class AnimeFeedSection {
     TRENDING,
     TOP_RATED,
     CURRENTLY_AIRING,
+    POPULAR_THIS_SEASON,
 }
 
 enum class AnimeStatus(val apiValue: String) {
@@ -62,6 +63,11 @@ data class AnimeSearchFilter(
     val perPage: Int = 24,
 )
 
+data class AnimeStreamingLink(
+    val site: String,
+    val url: String,
+)
+
 data class AnimeItem(
     val anilistId: Int,
     val title: String,
@@ -76,7 +82,10 @@ data class AnimeItem(
     val status: AnimeStatus? = null,
     val seasonYear: Int? = null,
     val format: String? = null,
+    val studio: String? = null,
     val trailerYoutubeId: String? = null,
+    val trailerSite: String? = null,
+    val streamingLinks: List<AnimeStreamingLink> = emptyList(),
     val malId: Int? = null,
 )
 
@@ -278,6 +287,7 @@ sealed interface AnimeServiceResult<out T> {
     data class Success<T>(
         val data: T,
         val fromCache: Boolean = false,
+        val rateLimitedRetryAfterSeconds: Int? = null,
     ) : AnimeServiceResult<T>
 
     data class Failure(
