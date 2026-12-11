@@ -1,0 +1,6 @@
+{
+  "name": "OmniStream",
+  "description": "Personal movie and TV discovery with free Archive.org films and public IPTV-org live TV streaming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

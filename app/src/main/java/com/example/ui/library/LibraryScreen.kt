@@ -1,0 +1,1086 @@
+package com.example.ui.library
+
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.anime.domain.model.AnimeCollectionEntry
+import com.example.core.DurationUtils
+import com.example.core.ScheduleTimeFormatter
+import com.example.data.download.DownloadMediaType
+import com.example.data.download.DownloadStatus
+import com.example.data.download.OfflineDownloadItem
+import com.example.data.download.formatBytes
+import com.example.data.local.LocalVideoItem
+import com.example.domain.model.MediaCollectionEntry
+import com.example.domain.model.MediaCollectionStatus
+import com.example.domain.model.MediaItem
+import com.example.domain.model.TvUpcomingEpisode
+import com.example.ui.components.PixelSizedImage
+import com.example.ui.components.SourcePill
+import com.example.ui.theme.CinemaCtaBg
+import com.example.ui.theme.CinemaCtaText
+import com.example.ui.theme.OmniIcons
+
+@Composable
+fun LibraryScreen(
+    viewModel: LibraryViewModel,
+    onOpenDetails: (MediaItem) -> Unit,
+    onResumePlayback: (MediaItem) -> Unit,
+    onResumeSeries: (MediaCollectionEntry) -> Unit = { onOpenDetails(it.toMediaItem()) },
+    onOpenAnimeDetail: (Int) -> Unit = {},
+    onResumeAnime: (AnimeCollectionEntry) -> Unit = { onOpenAnimeDetail(it.anilistId) },
+    onPlayDownload: (OfflineDownloadItem) -> Unit = {},
+    onPlayLocalVideo: (LocalVideoItem) -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var pendingSubVideoUri by remember { mutableStateOf<String?>(null) }
+
+    // Zero-permission Android Photo Picker for videos (Google Play compliant)
+    val pickVideosLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 25),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            viewModel.importPickedVideos(uris)
+        }
+    }
+
+    // SAF folder picker to scan a user-selected directory (videos + sibling .srt/.vtt)
+    val openFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            viewModel.importFolderTree(treeUri)
+        }
+    }
+
+    // SAF single subtitle picker for attaching local .srt/.vtt to a local video
+    val attachSubLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val target = pendingSubVideoUri
+        if (uri != null && !target.isNullOrBlank()) {
+            viewModel.attachSubtitleToLocalVideo(target, uri)
+        }
+        pendingSubVideoUri = null
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(top = 10.dp),
+    ) {
+        // My Space header with clean Settings gear icon
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = stringResource(R.string.nav_my_space),
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            IconButton(
+                onClick = onOpenSettings,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("my_space_settings_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = stringResource(R.string.nav_settings),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Clean 3-tab My Space segmented bar: Downloads | Watchlist | Local Files
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .testTag("my_space_primary_tabs"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            MySpaceSection.entries.forEach { section ->
+                val selected = state.activeSection == section
+                Surface(
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(role = Role.Tab) { viewModel.selectMySpaceSection(section) }
+                        .testTag("my_space_tab_${section.name.lowercase()}"),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = section.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        when (state.activeSection) {
+            MySpaceSection.DOWNLOADS -> {
+                DownloadsTabContent(
+                    downloads = state.downloads,
+                    totalBytes = state.totalDownloadBytes,
+                    onPlay = onPlayDownload,
+                    onPause = viewModel::pauseDownload,
+                    onResume = viewModel::resumeDownload,
+                    onDelete = viewModel::deleteDownload,
+                )
+            }
+
+            MySpaceSection.LOCAL_FILES -> {
+                LocalFilesTabContent(
+                    videos = state.localVideos,
+                    isScanning = state.isScanningLocal,
+                    onPickVideos = {
+                        pickVideosLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly),
+                        )
+                    },
+                    onPickFolder = { openFolderLauncher.launch(null) },
+                    onPlayVideo = onPlayLocalVideo,
+                    onAttachSubtitle = { video ->
+                        pendingSubVideoUri = video.uriString
+                        attachSubLauncher.launch(arrayOf("*/*"))
+                    },
+                )
+            }
+
+            MySpaceSection.WATCHLIST -> {
+                // Clean Watchlist category + status filter pills
+                val watchlistTabs = listOf(
+                    LibraryCategoryTab.ALL to R.string.library_tab_all,
+                    LibraryCategoryTab.MOVIES to R.string.library_tab_movies,
+                    LibraryCategoryTab.SERIES to R.string.library_tab_series,
+                    LibraryCategoryTab.ANIME to R.string.library_tab_anime,
+                )
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.testTag("library_status_filters"),
+                ) {
+                    items(watchlistTabs, key = { "wl_cat_${it.first.name}" }) { (tab, labelRes) ->
+                        FilterChip(
+                            selected = state.selectedTab == tab,
+                            onClick = { viewModel.selectTab(tab) },
+                            label = { Text(stringResource(labelRes)) },
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                            modifier = Modifier.testTag("library_tab_${tab.name.lowercase()}"),
+                        )
+                    }
+                    items(
+                        items = MediaCollectionStatus.entries,
+                        key = { "status_${it.name}" },
+                    ) { status ->
+                        FilterChip(
+                            selected = state.selectedStatusFilter == status,
+                            onClick = { viewModel.selectStatusFilter(status) },
+                            label = { Text(status.displayLabel) },
+                            border = null,
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                selectedContainerColor = MaterialTheme.colorScheme.secondary,
+                                selectedLabelColor = MaterialTheme.colorScheme.onSecondary,
+                            ),
+                            modifier = Modifier.testTag("library_status_${status.name.lowercase()}"),
+                        )
+                    }
+                }
+
+                if (state.entries.isEmpty()) {
+                    LibraryEmptyState(
+                        message = when (state.selectedTab) {
+                            LibraryCategoryTab.MOVIES -> stringResource(R.string.library_empty_movies)
+                            LibraryCategoryTab.SERIES -> stringResource(R.string.library_empty_series)
+                            LibraryCategoryTab.ANIME -> stringResource(R.string.anime_collection_empty)
+                            else -> stringResource(R.string.library_empty_all)
+                        },
+                    )
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("library_unified_list"),
+                    ) {
+                        items(
+                            items = state.entries,
+                            key = { it.stableKey },
+                        ) { unified ->
+                            when (unified) {
+                                is UnifiedLibraryEntry.Media -> MediaCollectionCard(
+                                    entry = unified.entry,
+                                    upcomingEpisode = if (unified.entry.source.isSeries) {
+                                        state.upcomingTvByTitle[LibraryViewModel.normalizeTitleKey(unified.entry.title)]
+                                    } else {
+                                        null
+                                    },
+                                    onOpen = { onOpenDetails(unified.entry.toMediaItem()) },
+                                    onResume = {
+                                        if (unified.entry.source.isSeries) {
+                                            onResumeSeries(unified.entry)
+                                        } else if (unified.entry.source.isPlayableInApp || unified.entry.source.supportsStreamAdapter) {
+                                            onResumePlayback(unified.entry.toMediaItem())
+                                        } else {
+                                            onOpenDetails(unified.entry.toMediaItem())
+                                        }
+                                    },
+                                    onRemove = { viewModel.removeMediaEntry(unified.entry) },
+                                )
+
+                                is UnifiedLibraryEntry.Anime -> AnimeCollectionLibraryCard(
+                                    entry = unified.entry,
+                                    onOpen = { onOpenAnimeDetail(unified.entry.anilistId) },
+                                    onResume = { onResumeAnime(unified.entry) },
+                                    onRemove = { viewModel.removeAnimeEntry(unified.entry.anilistId) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalFilesTabContent(
+    videos: List<LocalVideoItem>,
+    isScanning: Boolean,
+    onPickVideos: () -> Unit,
+    onPickFolder: () -> Unit,
+    onPlayVideo: (LocalVideoItem) -> Unit,
+    onAttachSubtitle: (LocalVideoItem) -> Unit,
+) {
+    val grouped = remember(videos) { videos.groupBy { it.folderName } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("my_space_local_files"),
+    ) {
+        // Zero-permission Pick Videos + Scan Folder bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Button(
+                onClick = onPickVideos,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CinemaCtaBg,
+                    contentColor = CinemaCtaText,
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("local_pick_videos_button"),
+            ) {
+                Icon(imageVector = Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.local_files_pick_videos), fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = onPickFolder,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("local_pick_folder_button"),
+            ) {
+                Icon(imageVector = OmniIcons.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.local_files_scan_folder))
+            }
+        }
+
+        if (isScanning) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Text(
+                    text = stringResource(R.string.local_files_scanning),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        if (videos.isEmpty() && !isScanning) {
+            LibraryEmptyState(message = stringResource(R.string.local_files_empty))
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                grouped.forEach { (folder, folderVideos) ->
+                    item(key = "folder_hdr_$folder") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = OmniIcons.Folder,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "$folder (${folderVideos.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                    items(folderVideos, key = { it.uriString }) { video ->
+                        LocalVideoCard(
+                            video = video,
+                            onPlay = { onPlayVideo(video) },
+                            onAttachSubtitle = { onAttachSubtitle(video) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalVideoCard(
+    video: LocalVideoItem,
+    onPlay: () -> Unit,
+    onAttachSubtitle: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onPlay)
+            .testTag("local_video_card_${video.rawFileName}"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            PixelSizedImage(
+                url = video.posterUrl,
+                contentDescription = null,
+                width = 62.dp,
+                height = 92.dp,
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = video.cleanTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val meta = listOfNotNull(
+                    video.year,
+                    video.sizeBytes.takeIf { it > 0L }?.let { formatBytes(it) },
+                    video.durationMs.takeIf { it > 0L }?.let { DurationUtils.formatDurationMs(it) },
+                ).joinToString(" • ")
+                if (meta.isNotBlank()) {
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onAttachSubtitle),
+                    ) {
+                        Text(
+                            text = if (video.matchedSubtitleName != null) {
+                                "CC: ${video.matchedSubtitleName}"
+                            } else {
+                                "+ Add Subtitles"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+            IconButton(
+                onClick = onPlay,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.PlayArrow,
+                    contentDescription = "Play ${video.cleanTitle}",
+                    tint = Color.White,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadsTabContent(
+    downloads: List<OfflineDownloadItem>,
+    totalBytes: Long,
+    onPlay: (OfflineDownloadItem) -> Unit,
+    onPause: (String) -> Unit,
+    onResume: (String) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    if (downloads.isEmpty()) {
+        LibraryEmptyState(message = stringResource(R.string.library_empty_downloads))
+        return
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("library_downloads_list"),
+    ) {
+        item(key = "downloads_storage_summary") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = OmniIcons.DownloadDone,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = stringResource(
+                        R.string.library_downloads_storage_summary,
+                        formatBytes(totalBytes),
+                        downloads.size,
+                    ),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("library_downloads_storage_summary"),
+                )
+            }
+        }
+
+        items(
+            items = downloads,
+            key = { "dl_${it.downloadId}" },
+        ) { dl ->
+            OfflineDownloadCard(
+                item = dl,
+                onPlay = { onPlay(dl) },
+                onPause = { onPause(dl.downloadId) },
+                onResume = { onResume(dl.downloadId) },
+                onDelete = { onDelete(dl.downloadId) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun OfflineDownloadCard(
+    item: OfflineDownloadItem,
+    onPlay: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val isCompleted = item.status == DownloadStatus.COMPLETED
+    val typeBadge = when (item.mediaType) {
+        DownloadMediaType.MOVIE -> "MOVIE"
+        DownloadMediaType.SERIES -> "SERIES"
+        DownloadMediaType.ANIME -> "ANIME"
+    }
+    val statusDetail = when (item.status) {
+        DownloadStatus.COMPLETED -> buildString {
+            append(formatBytes(item.bytesDownloaded.coerceAtLeast(item.totalBytes)))
+            if (item.localSubtitles.isNotEmpty()) {
+                append(" • ${item.localSubtitles.size} CC")
+            }
+        }
+        DownloadStatus.DOWNLOADING -> if (item.totalBytes > 0L) {
+            "Downloading • ${formatBytes(item.bytesDownloaded)} / ${formatBytes(item.totalBytes)}"
+        } else {
+            "Downloading • ${formatBytes(item.bytesDownloaded)}"
+        }
+        DownloadStatus.QUEUED -> "Queued • Waiting for connection"
+        DownloadStatus.PAUSED -> "Paused • ${formatBytes(item.bytesDownloaded)}"
+        DownloadStatus.FAILED -> "Failed • Tap resume to retry"
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = isCompleted, role = Role.Button, onClick = onPlay)
+            .semantics { contentDescription = "${item.title}, ${item.status.name}" }
+            .testTag("library_download_card_${item.downloadId}"),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PixelSizedImage(
+                url = item.posterUrl,
+                contentDescription = null,
+                width = 68.dp,
+                height = 98.dp,
+                modifier = Modifier.clip(RoundedCornerShape(10.dp)),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SourcePill(
+                        text = item.episodeBadge ?: typeBadge,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    if (isCompleted) {
+                        SourcePill(
+                            text = stringResource(R.string.download_offline_badge),
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    } else {
+                        SourcePill(
+                            text = item.qualityLabel,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${item.qualityLabel} • ${item.audioLanguage}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = statusDetail,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = when (item.status) {
+                        DownloadStatus.COMPLETED -> MaterialTheme.colorScheme.secondary
+                        DownloadStatus.FAILED -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.primary
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!isCompleted && item.status != DownloadStatus.FAILED) {
+                    if (item.totalBytes > 0L) {
+                        LinearProgressIndicator(
+                            progress = { item.progressFraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        )
+                    } else if (item.status == DownloadStatus.DOWNLOADING) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        )
+                    }
+                }
+            }
+
+            when (item.status) {
+                DownloadStatus.COMPLETED -> {
+                    IconButton(
+                        onClick = onPlay,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("download_play_${item.downloadId}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(R.string.download_play_offline_cd),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+
+                DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
+                    IconButton(
+                        onClick = onPause,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("download_pause_${item.downloadId}"),
+                    ) {
+                        Icon(
+                            imageVector = OmniIcons.Pause,
+                            contentDescription = stringResource(R.string.download_pause_cd),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+
+                DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
+                    IconButton(
+                        onClick = onResume,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("download_resume_${item.downloadId}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(R.string.download_resume_cd),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("download_delete_${item.downloadId}"),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = stringResource(R.string.download_delete_cd),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaCollectionCard(
+    entry: MediaCollectionEntry,
+    upcomingEpisode: TvUpcomingEpisode? = null,
+    onOpen: () -> Unit,
+    onResume: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val isSeries = entry.source.isSeries
+    val categoryLabel = if (isSeries) "SERIES" else "MOVIE"
+    val progressSubtitle = when {
+        isSeries && entry.lastPositionMs > 0L ->
+            "S${entry.lastWatchedSeason} • E${entry.lastWatchedEpisode} • ${DurationUtils.formatDurationMs(entry.lastPositionMs)}"
+
+        isSeries && entry.status == MediaCollectionStatus.WATCHING ->
+            "Season ${entry.lastWatchedSeason} • Episode ${entry.lastWatchedEpisode}"
+
+        entry.lastPositionMs > 0L ->
+            stringResource(R.string.library_resume_at, DurationUtils.formatDurationMs(entry.lastPositionMs))
+
+        else -> entry.subtitle.ifBlank { entry.year.orEmpty() }
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(role = Role.Button, onClick = onOpen)
+            .semantics { contentDescription = "${entry.title}, ${entry.status.displayLabel}" }
+            .testTag("library_media_card_${entry.mediaKey}"),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PixelSizedImage(
+                url = entry.posterUrl,
+                contentDescription = null,
+                width = 72.dp,
+                height = 104.dp,
+                modifier = Modifier.clip(RoundedCornerShape(10.dp)),
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SourcePill(
+                        text = categoryLabel,
+                        containerColor = if (isSeries) {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        contentColor = if (isSeries) {
+                            MaterialTheme.colorScheme.onTertiaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        },
+                    )
+                    SourcePill(
+                        text = entry.status.displayLabel,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    text = entry.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (progressSubtitle.isNotBlank()) {
+                    Text(
+                        text = progressSubtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (entry.lastPositionMs > 0L || entry.status == MediaCollectionStatus.WATCHING) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (upcomingEpisode != null) {
+                    val countdown = ScheduleTimeFormatter.formatCountdown(
+                        targetEpochSeconds = upcomingEpisode.airEpochSeconds,
+                        fallbackAirDate = upcomingEpisode.airDate,
+                    )
+                    Text(
+                        text = "Next S${upcomingEpisode.seasonNumber} E${upcomingEpisode.episodeNumber} • $countdown",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (entry.progressFraction > 0f) {
+                    LinearProgressIndicator(
+                        progress = { entry.progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    )
+                }
+            }
+            if (entry.lastPositionMs > 0L || entry.status == MediaCollectionStatus.WATCHING) {
+                IconButton(
+                    onClick = onResume,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "Resume ${entry.title}",
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = "Remove ${entry.title} from library",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnimeCollectionLibraryCard(
+    entry: AnimeCollectionEntry,
+    onOpen: () -> Unit,
+    onResume: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val epSubtitle = buildString {
+        if (entry.lastWatchedEpisodeNumber > 0) {
+            append("Ep ${entry.lastWatchedEpisodeNumber}")
+            if (entry.totalEpisodes != null && entry.totalEpisodes > 0) {
+                append(" / ${entry.totalEpisodes}")
+            }
+            if (entry.lastPositionMs > 0L) {
+                append(" • ${DurationUtils.formatDurationMs(entry.lastPositionMs)}")
+            }
+        } else if (entry.totalEpisodes != null && entry.totalEpisodes > 0) {
+            append("${entry.totalEpisodes} episodes")
+        }
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(role = Role.Button, onClick = onOpen)
+            .semantics { contentDescription = "${entry.title}, ${entry.status.label}" }
+            .testTag("library_anime_card_${entry.anilistId}"),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PixelSizedImage(
+                url = entry.coverImageUrl,
+                contentDescription = null,
+                width = 72.dp,
+                height = 104.dp,
+                modifier = Modifier.clip(RoundedCornerShape(10.dp)),
+            )
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SourcePill(
+                        text = "ANIME",
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    SourcePill(
+                        text = entry.status.label,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    text = entry.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (epSubtitle.isNotBlank()) {
+                    Text(
+                        text = epSubtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (!entry.lastWatchedEpisodeId.isNullOrBlank()) {
+                IconButton(
+                    onClick = onResume,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "Resume ${entry.title}",
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = "Remove ${entry.title} from library",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryEmptyState(message: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = OmniIcons.History,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier.size(44.dp),
+            )
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}

@@ -1,0 +1,88 @@
+# OmniStream ProGuard / R8 Rules
+
+# Strip all android.util.Log and AppLogger calls in release builds
+-assumenosideeffects class android.util.Log {
+    public static boolean isLoggable(java.lang.String, int);
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+    public static int w(...);
+    public static int e(...);
+    public static int wtf(...);
+}
+-assumenosideeffects class com.example.core.AppLogger {
+    public void d(...);
+    public void w(...);
+    public void e(...);
+}
+
+# Preserve generic signatures and runtime annotations required by Retrofit & Moshi KotlinJsonAdapterFactory
+-keepattributes Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations, AnnotationDefault
+-keep class kotlin.Metadata { *; }
+
+# Keep Retrofit service interfaces (TMDB, Archive.org, IPTV-org, AniList)
+-keep interface com.example.data.remote.api.** { *; }
+-keep interface com.example.anime.data.remote.anilist.** { *; }
+
+# Keep all Moshi DTOs (Cinemeta, IMDb Suggestion, TMDB, TVmaze, Archive, IPTV), AniList GraphQL models, Anivexa/Miruro/RemoteConfig/StreamOrchestrator/Enrichment models, and cached domain models
+-keep class com.example.data.remote.dto.** { *; }
+-keep class com.example.data.remote.enrichment.** { *; }
+-keep class com.example.data.remote.provider.** { *; }
+-keep class com.example.data.remote.provider.Stremio* { *; }
+-keep class com.example.data.remote.subtitles.** { *; }
+-keep class com.example.data.remote.DohProviderOption { *; }
+-keep class com.example.core.DebridServiceType { *; }
+-keep class com.example.data.repository.Cached*Dto { *; }
+-keep class com.example.data.repository.*Dto { *; }
+-keep class com.example.anime.data.remote.** { *; }
+-keep class com.example.anime.data.remote.anilist.** { *; }
+-keep class com.example.anime.data.remote.config.** { *; }
+-keep class com.example.anime.data.remote.provider.** { *; }
+-keep class com.example.domain.model.** { *; }
+-keep class com.example.anime.domain.model.** { *; }
+-keep class com.example.ui.player.Subtitle*Option { *; }
+-keep class com.example.ui.player.Embedded*Option { *; }
+-keep class com.example.ui.player.OttAspectRatioMode { *; }
+-keepclassmembers enum com.example.domain.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keepclassmembers enum com.example.anime.domain.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Keep Moshi reflective & generated adapters and @Json / @JsonClass / @JsonQualifier / @FromJson / @ToJson annotated types
+-keep class * extends com.squareup.moshi.JsonAdapter { *; }
+-keep class com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory { *; }
+-keep @com.squareup.moshi.JsonClass class * { *; }
+-keep @com.squareup.moshi.JsonQualifier interface * { *; }
+-keepclassmembers class * {
+    @com.squareup.moshi.Json <fields>;
+    @com.squareup.moshi.Json <methods>;
+    @com.squareup.moshi.FromJson *;
+    @com.squareup.moshi.ToJson *;
+}
+
+# Keep Media3 player, download service, audio background service, WorkManager workers, and HTTP data source classes
+-keep class androidx.media3.** { *; }
+-keep class com.example.data.download.DownloadedSubtitleTrack { *; }
+-keep class com.example.data.download.PendingSubtitleDownloadDto { *; }
+-keep class com.example.data.download.OmniDownloadService { *; }
+-keep class com.example.data.download.SubtitleDownloadWorker { *; }
+-keep class com.example.data.remote.provider.MovieBox* { *; }
+-keep class com.example.ui.player.OmniAudioPlaybackService { *; }
+-keep class com.example.ui.player.WatchParty* { *; }
+-keep class com.example.ui.player.AudioDsp* { *; }
+-keep class com.example.ui.player.VideoCalibrationState { *; }
+-keep class com.example.ui.player.AbRepeatLoopState { *; }
+-keep class com.example.ui.player.SleepTimerOption { *; }
+-keep class com.example.data.remote.subtitles.OpenSubtitlesV1* { *; }
+
+# Keep Room database, entities, and DAOs
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep class com.example.data.local.OmniDatabase { *; }
+-keep class com.example.data.local.entity.** { *; }
+-keep class com.example.data.local.dao.** { *; }
+-keep class com.example.anime.data.local.entity.** { *; }
+-keep class com.example.anime.data.local.dao.** { *; }

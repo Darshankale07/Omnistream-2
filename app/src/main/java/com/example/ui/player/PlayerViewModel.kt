@@ -1,0 +1,2757 @@
+package com.example.ui.player
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
+import androidx.annotation.OptIn
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem as Media3Item
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.cache.Cache
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.example.anime.data.repository.AnimeRepository
+import com.example.anime.domain.model.AnimeAudioTrack
+import com.example.anime.domain.model.AnimeEpisode
+import com.example.anime.domain.model.AnimeItem
+import com.example.anime.domain.model.AnimeResolvedStream
+import com.example.anime.domain.model.AnimeServiceResult
+import com.example.anime.domain.model.AnimeStreamHeaders
+import com.example.anime.domain.model.AnimeSubtitleTrack
+import com.example.anime.domain.model.VideoQualityOption
+import com.example.anime.ui.player.AnimeHttpDataSourceBuilder
+import com.example.core.AppLogger
+import com.example.core.FriendlyError
+import com.example.core.SecureSettingsStore
+import com.example.core.UrlSecurity
+import com.example.data.download.DownloadMediaType
+import com.example.data.download.DownloadRequestSpec
+import com.example.data.download.OfflineDownloadRepository
+import com.example.data.remote.provider.ServerHealthBadge
+import com.example.data.remote.provider.ServerStatusItem
+import com.example.data.remote.provider.StremioAddonProvider
+import com.example.data.remote.subtitles.OnlineSubtitleSearchRepository
+import com.example.data.remote.subtitles.OpenSubtitlesV3Client
+import com.example.data.remote.subtitles.SkipSegment
+import com.example.data.remote.subtitles.SkipSegmentType
+import com.example.data.remote.subtitles.SkipSegmentsRepository
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import com.example.data.repository.CatalogRepository
+import com.example.data.repository.LibraryRepository
+import com.example.data.repository.RecommendationRepository
+import com.example.data.repository.RepoResult
+import com.example.domain.model.AudioLanguagePreference
+import com.example.domain.model.ExternalSubtitleTrack
+import com.example.domain.model.MediaItem
+import com.example.domain.model.MediaSource
+import com.example.domain.model.PlaybackErrorReason
+import com.example.domain.model.PlaybackRequest
+import com.example.domain.model.PlaybackResolutionResult
+import com.example.domain.model.ResolvedPlayback
+import com.example.domain.model.StreamAudioVariant
+import com.example.domain.model.StreamQualityOption
+import com.example.domain.model.SubtitleLanguagePreference
+import com.example.domain.model.TvEpisode
+import com.example.domain.resolver.PlaybackResolver
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import java.util.Locale
+
+data class EmbeddedSubtitleOption(
+    val id: String,
+    val label: String,
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val selected: Boolean,
+)
+
+data class SkipUndoToastState(
+    val segmentId: String,
+    val segmentLabel: String,
+    val previousPositionMs: Long,
+    val skippedToMs: Long,
+)
+
+data class PlayerUiState(
+    val title: String = "",
+    val isLive: Boolean = false,
+    val isSeries: Boolean = false,
+    val isAnime: Boolean = false,
+    val supportsServerSwitch: Boolean = false,
+    val isResolving: Boolean = true,
+    val isRecoveringStream: Boolean = false,
+    val isBuffering: Boolean = false,
+    val isPlaying: Boolean = false,
+    val currentPositionMs: Long = 0L,
+    val bufferedPositionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val selectedQuality: VideoQualityOption = VideoQualityOption.AUTO,
+    val selectedQualityLabel: String = "Auto",
+    val embeddedVideoTracks: List<EmbeddedVideoQualityOption> = emptyList(),
+    val providerQualities: List<StreamQualityOption> = emptyList(),
+    val activeProviderQualityUrl: String? = null,
+    val aspectRatioMode: OttAspectRatioMode = OttAspectRatioMode.FIT,
+    val providerId: String? = null,
+    val activeServerDisplayName: String? = null,
+    val availableServers: List<String> = emptyList(),
+    val serverStatuses: List<ServerStatusItem> = emptyList(),
+    val connectingServerName: String? = null,
+    val fallbackTrailerYoutubeId: String? = null,
+    val embedWebUrl: String? = null,
+    val isOfflineError: Boolean = false,
+    val skipSegments: List<SkipSegment> = emptyList(),
+    val autoSkipUndoToast: SkipUndoToastState? = null,
+    val seasonNumber: Int? = null,
+    val episodeNumber: Int? = null,
+    val availableSeasons: List<Int> = emptyList(),
+    val seasonEpisodes: List<TvEpisode> = emptyList(),
+    val animeAudioTrack: AnimeAudioTrack = AnimeAudioTrack.SUB,
+    val animeEpisodes: List<AnimeEpisode> = emptyList(),
+    val hasNextEpisode: Boolean = false,
+    val nextEpisodeNumber: Int? = null,
+    val nextEpisodeLabel: String? = null,
+    val error: FriendlyError? = null,
+    val embeddedAudioTracks: List<EmbeddedAudioOption> = emptyList(),
+    val audioVariants: List<StreamAudioVariant> = emptyList(),
+    val activeAudioVariantId: String? = null,
+    val embeddedSubtitles: List<EmbeddedSubtitleOption> = emptyList(),
+    val externalSubtitles: List<ExternalSubtitleTrack> = emptyList(),
+    val selectedSubtitleLabel: String? = null,
+    val localSubtitleName: String? = null,
+    val subtitleStyle: SubtitleStylePreferences = SubtitleStylePreferences(),
+    val subtitleOffsetMs: Long = 0L,
+    val isFetchingFallbackSubtitles: Boolean = false,
+    // Dual-Mode Watch Screen metadata & quick actions
+    val baseTitle: String = "",
+    val posterUrl: String? = null,
+    val overview: String = "",
+    val year: String? = null,
+    val rating: Double? = null,
+    val genres: List<String> = emptyList(),
+    val isInMyList: Boolean = false,
+    val isDownloadEnqueued: Boolean = false,
+    val upNextItems: List<MediaItem> = emptyList(),
+    // Pro Audio DSP, Video Calibration & Power Tools
+    val audioDsp: AudioDspState = AudioDspState(),
+    val videoCalibration: VideoCalibrationState = VideoCalibrationState(),
+    val abRepeat: AbRepeatLoopState = AbRepeatLoopState(),
+    val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
+    val sleepTimerRemainingMs: Long? = null,
+    val isAudioOnlyBackground: Boolean = false,
+    // Zero-restart live online subtitles & bilingual dual-subtitles
+    val primaryOverlayCueText: String? = null,
+    val secondarySubtitleLabel: String? = null,
+    val secondaryOverlayCueText: String? = null,
+    val onlineSubtitleResults: List<ExternalSubtitleTrack> = emptyList(),
+    val isSearchingOnlineSubtitles: Boolean = false,
+    // Cast LAN bridge, External player & Watch Party
+    val activeStreamUrl: String? = null,
+    val lanCastUrl: String? = null,
+    val watchParty: WatchPartyState = WatchPartyState(),
+    val snackbarMessage: String? = null,
+) {
+    val hasEpisodesDrawer: Boolean
+        get() = (isSeries && seasonEpisodes.isNotEmpty()) || (isAnime && animeEpisodes.isNotEmpty())
+
+    val isPlayingTrailer: Boolean
+        get() = !fallbackTrailerYoutubeId.isNullOrBlank() && error == null
+
+    val isPlayingEmbed: Boolean
+        get() = !embedWebUrl.isNullOrBlank() && error == null
+}
+
+/**
+ * Unified ExoPlayer ViewModel handling Movies, TV Series, Anime, Archive.org, Live TV,
+ * and Offline Downloads with a single PlaybackRequest model, dynamic per-stream HTTP header
+ * injection, live HLS/DASH + provider quality selection, multi-audio/dubbing selection,
+ * OpenSubtitles v3 + Stremio addon subtitle fallback, AniSkip/IntroDB auto-skip,
+ * OmniCodecResourceCoordinator hardware/software codec management, and real subtitle timing sync.
+ */
+@OptIn(UnstableApi::class)
+class PlayerViewModel(
+    private val appContext: Context,
+    private val mediaHttpClient: OkHttpClient,
+    private val playbackResolver: PlaybackResolver?,
+    private val catalogRepository: CatalogRepository?,
+    private val libraryRepository: LibraryRepository?,
+    private val request: PlaybackRequest,
+    private val settingsStore: SecureSettingsStore? = null,
+    private val animeRepository: AnimeRepository? = null,
+    private val offlineDownloadRepository: OfflineDownloadRepository? = null,
+    private val offlineCache: Cache? = null,
+    private val openSubtitlesClient: OpenSubtitlesV3Client? = null,
+    private val stremioAddonProvidersSupplier: (suspend () -> List<StremioAddonProvider>)? = null,
+    private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build(),
+    private val exoPlayerCreator: ((Map<String, String>) -> ExoPlayer?)? = null,
+    private val isNetworkAvailableProvider: () -> Boolean = { isDeviceOnline(appContext) },
+    private val skipSegmentsRepository: SkipSegmentsRepository? = null,
+    private val onlineSubtitleSearchRepository: OnlineSubtitleSearchRepository? = null,
+    private val recommendationRepository: RecommendationRepository? = null,
+) : ViewModel() {
+
+    private val source: MediaSource = request.source
+    private val exactId: String = request.exactId
+    private val initialTitle: String = request.title
+    private val expectedDurationSec: Long? = request.expectedDurationSec
+    private val anilistId: Int = request.anilistIdOrNull ?: 0
+
+    private var currentSeasonNumber: Int? = request.seasonNumber?.takeIf { it > 0 }
+    private var currentEpisodeNumber: Int? = request.episodeNumber?.takeIf { it > 0 }
+        ?: if (source.isAnime) 1 else null
+    private var currentEpisodeTitle: String? = request.episodeTitle?.takeIf { it.isNotBlank() }
+    private var currentAnimeEpisodeId: String = request.animeEpisodeId.orEmpty()
+
+    private var seasonEpisodes: List<TvEpisode> = emptyList()
+    private var totalSeasonsCount: Int? = null
+    private var animeEpisodesForTrack: List<AnimeEpisode> = emptyList()
+    private var animeItemForCollection: AnimeItem = AnimeItem(anilistId = anilistId, title = initialTitle)
+
+    private val _uiState = MutableStateFlow(
+        PlayerUiState(
+            title = formatPlayerTitle(
+                baseTitle = initialTitle,
+                isAnime = source.isAnime,
+                season = currentSeasonNumber,
+                episode = currentEpisodeNumber,
+                episodeTitle = currentEpisodeTitle,
+            ),
+            baseTitle = initialTitle,
+            isLive = source.isLive,
+            isSeries = source.isSeries,
+            isAnime = source.isAnime,
+            supportsServerSwitch = true,
+            isResolving = true,
+            seasonNumber = currentSeasonNumber,
+            episodeNumber = currentEpisodeNumber,
+            animeAudioTrack = request.animeAudioTrack,
+        ),
+    )
+    val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
+
+    private val _playerFlow = MutableStateFlow<ExoPlayer?>(null)
+    val playerFlow: StateFlow<ExoPlayer?> = _playerFlow.asStateFlow()
+
+    private val codecSessionId: String = "player_${System.identityHashCode(this)}"
+    private val autoSkippedSegmentIds = mutableSetOf<String>()
+    private var skipSegmentsJob: Job? = null
+    private var undoToastJob: Job? = null
+    private val effectiveSkipSegmentsRepo: SkipSegmentsRepository
+        get() = skipSegmentsRepository ?: SkipSegmentsRepository(mediaHttpClient, moshi)
+
+    @Volatile
+    private var activeRequestHeaders: Map<String, String> = emptyMap()
+
+    internal var lastPreparedStartPositionMs: Long = 0L
+        private set
+    internal var lastPreparedHeaders: Map<String, String> = emptyMap()
+        private set
+
+    private var resolvedPlayback: ResolvedPlayback? = null
+    private var mediaItemForLibrary: MediaItem? = null
+    private var activeSubtitleConfigs: List<Media3Item.SubtitleConfiguration> = emptyList()
+    private var lastKnownPositionMs: Long = 0L
+    private var lastKnownDurationMs: Long = 0L
+    private var lastStreamWasFromCache: Boolean = false
+    private var retriedExpiredStream: Boolean = false
+    private var attemptedFallbackRecovery: Boolean = false
+    private var preferredAudioPref: AudioLanguagePreference = AudioLanguagePreference.AUTO
+    private var preferredSubtitlePref: SubtitleLanguagePreference = SubtitleLanguagePreference.ENGLISH
+    private var excludedProvidersForSession: MutableSet<String> = mutableSetOf()
+    private var preferredProviderId: String? = null
+    private var appliedInitialAudioTrackPreference: Boolean = false
+    private var explicitVideoTrackSelected: Boolean = false
+
+    private var uiTickerJob: Job? = null
+    private var saveProgressJob: Job? = null
+    private var fallbackSubtitleJob: Job? = null
+    private var playerReleasedByStop: Boolean = false
+
+    // Modular Pro-Player Engines (DSP, Zero-Restart Cues, LAN Cast Bridge, Watch Party)
+    private val audioDspController = AudioDspController()
+    private val lanCastBridge = LanCastHttpBridge()
+    private val watchPartyEngine = WatchPartyEngine(httpClient = mediaHttpClient, moshi = moshi)
+    private var primaryOverlayCues: List<ParsedSubtitleCue> = emptyList()
+    private var secondaryOverlayCues: List<ParsedSubtitleCue> = emptyList()
+    private var sleepTimerDeadlineMs: Long? = null
+    private var watchPartySyncJob: Job? = null
+    private var onlineSubtitleSearchJob: Job? = null
+    private var resolvedImdbId: String? = exactId.takeIf { it.startsWith("tt", ignoreCase = true) }
+
+    private val effectiveOnlineSubtitleRepo: OnlineSubtitleSearchRepository?
+        get() = onlineSubtitleSearchRepository ?: openSubtitlesClient?.let {
+            OnlineSubtitleSearchRepository(
+                httpClient = mediaHttpClient,
+                openSubtitlesV3Client = it,
+                moshi = moshi,
+            )
+        }
+
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val player = _playerFlow.value ?: return
+            val buffering = playbackState == Player.STATE_BUFFERING
+            val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: lastKnownDurationMs
+            val buffered = player.bufferedPosition.coerceAtLeast(0L)
+            lastKnownDurationMs = duration
+            _uiState.update {
+                it.copy(
+                    isBuffering = buffering,
+                    durationMs = duration,
+                    bufferedPositionMs = buffered,
+                    isPlaying = player.isPlaying,
+                )
+            }
+            if (playbackState == Player.STATE_ENDED) {
+                persistCurrentProgress()
+                if (_uiState.value.sleepTimerOption == SleepTimerOption.END_OF_EPISODE) {
+                    player.pause()
+                    _uiState.update {
+                        it.copy(
+                            sleepTimerOption = SleepTimerOption.OFF,
+                            sleepTimerRemainingMs = null,
+                            snackbarMessage = "Sleep timer paused playback",
+                        )
+                    }
+                }
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            _uiState.update { it.copy(isPlaying = isPlaying) }
+            if (isPlaying) {
+                startTickers()
+            } else {
+                persistCurrentProgress()
+            }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            refreshEmbeddedTracks(tracks)
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            AppLogger.w("PlayerViewModel", "ExoPlayer error code=${error.errorCode}", error)
+            val recoverableHttp = AnimeHttpDataSourceBuilder.extractRecoverableHttpStatusCode(error)
+            if (recoverableHttp != null && source.supportsStreamAdapter && !attemptedFallbackRecovery) {
+                attemptHttpErrorRecovery(recoverableHttp)
+                return
+            }
+            persistCurrentProgress()
+            _uiState.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    isRecoveringStream = false,
+                    error = FriendlyError.PLAYBACK_FAILED,
+                )
+            }
+        }
+    }
+
+    init {
+        if (settingsStore != null) {
+            viewModelScope.launch {
+                settingsStore.subtitleStyle.collect { style ->
+                    _uiState.update { it.copy(subtitleStyle = style) }
+                }
+            }
+            viewModelScope.launch {
+                settingsStore.preferredAudioLanguage.collect { pref ->
+                    preferredAudioPref = pref
+                }
+            }
+            viewModelScope.launch {
+                settingsStore.preferredSubtitleLanguage.collect { pref ->
+                    preferredSubtitlePref = pref
+                }
+            }
+        }
+        if (source.isSeries && currentSeasonNumber != null) {
+            loadSeasonEpisodeContext(currentSeasonNumber!!)
+        } else if (source.isAnime) {
+            loadAnimeEpisodeCatalog(_uiState.value.animeAudioTrack)
+        }
+        observeWatchlistAndLoadWatchMetadata()
+        refreshServerStatuses()
+        resolveAndPrepare()
+    }
+
+    fun resolveAndPrepare(
+        forceRefresh: Boolean = false,
+        explicitStartPosMs: Long? = null,
+        playWhenReady: Boolean = true,
+    ) {
+        viewModelScope.launch {
+            if (!forceRefresh) {
+                retriedExpiredStream = false
+                attemptedFallbackRecovery = false
+            }
+            appliedInitialAudioTrackPreference = false
+            fallbackSubtitleJob?.cancel()
+
+            if (settingsStore != null) {
+                preferredAudioPref = settingsStore.preferredAudioLanguage.first()
+                preferredSubtitlePref = settingsStore.preferredSubtitleLanguage.first()
+            }
+
+            _uiState.update {
+                it.copy(
+                    isResolving = true,
+                    isRecoveringStream = forceRefresh,
+                    error = null,
+                    isOfflineError = false,
+                    seasonNumber = currentSeasonNumber,
+                    episodeNumber = currentEpisodeNumber,
+                    title = formatPlayerTitle(
+                        baseTitle = if (source.isAnime) animeItemForCollection.title else (mediaItemForLibrary?.title ?: initialTitle),
+                        isAnime = source.isAnime,
+                        season = currentSeasonNumber,
+                        episode = currentEpisodeNumber,
+                        episodeTitle = currentEpisodeTitle,
+                    ),
+                )
+            }
+
+            val directUri = request.directMediaUri?.trim()?.takeIf { it.isNotBlank() }
+            if (directUri != null) {
+                val isLocalContent = directUri.startsWith("content://", ignoreCase = true) ||
+                    directUri.startsWith("file://", ignoreCase = true)
+                val safeDirect = if (isLocalContent) directUri else UrlSecurity.sanitizeHttpsUrlOrNull(directUri)
+                if (safeDirect != null) {
+                    val mime = when {
+                        safeDirect.contains(".m3u8", ignoreCase = true) -> MimeTypes.APPLICATION_M3U8
+                        safeDirect.contains(".mpd", ignoreCase = true) -> MimeTypes.APPLICATION_MPD
+                        safeDirect.contains(".mp3", ignoreCase = true) -> MimeTypes.AUDIO_MPEG
+                        safeDirect.contains(".aac", ignoreCase = true) -> MimeTypes.AUDIO_AAC
+                        else -> MimeTypes.VIDEO_MP4
+                    }
+                    val localSubs = request.localSubtitleUri?.takeIf { it.isNotBlank() }?.let { subUri ->
+                        listOf(
+                            ExternalSubtitleTrack(
+                                label = "Local Subtitles",
+                                url = subUri,
+                                mimeType = if (subUri.endsWith(".vtt", ignoreCase = true)) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP,
+                                language = "en",
+                            ),
+                        )
+                    }.orEmpty()
+                    val directPlayback = ResolvedPlayback(
+                        exactId = exactId,
+                        source = source,
+                        title = initialTitle.ifBlank { exactId },
+                        streamUrl = safeDirect,
+                        mimeType = mime,
+                        durationSeconds = expectedDurationSec,
+                        isLive = source.isLive && !isLocalContent,
+                        externalSubtitles = localSubs,
+                        providerId = if (isLocalContent) "local_device" else "live_stream",
+                        isOfflinePlayback = isLocalContent,
+                    )
+                    if (!request.posterUrl.isNullOrBlank()) {
+                        _uiState.update { it.copy(posterUrl = request.posterUrl) }
+                    }
+                    applyResolvedPlayback(
+                        playback = directPlayback,
+                        startPositionMs = explicitStartPosMs ?: 0L,
+                        playWhenReady = playWhenReady,
+                    )
+                    return@launch
+                }
+            }
+
+            if (source.isAnime) {
+                resolveAnimeStream(
+                    forceRefresh = forceRefresh,
+                    explicitStartPosMs = explicitStartPosMs,
+                    playWhenReady = playWhenReady,
+                )
+            } else {
+                resolveMovieOrSeriesStream(
+                    forceRefresh = forceRefresh,
+                    explicitStartPosMs = explicitStartPosMs,
+                    playWhenReady = playWhenReady,
+                )
+            }
+        }
+    }
+
+    private suspend fun resolveAnimeStream(
+        forceRefresh: Boolean,
+        explicitStartPosMs: Long?,
+        playWhenReady: Boolean,
+    ) {
+        val repo = animeRepository
+        if (repo == null) {
+            _uiState.update { it.copy(isResolving = false, isRecoveringStream = false, error = FriendlyError.STREAM_UNVERIFIED) }
+            return
+        }
+
+        val epNumber = (currentEpisodeNumber ?: 1).coerceAtLeast(1)
+        val audioTrack = _uiState.value.animeAudioTrack
+
+        val detailsRes = repo.getAnimeDetails(anilistId, forceRefresh = false)
+        if (detailsRes is AnimeServiceResult.Success) {
+            animeItemForCollection = detailsRes.data
+        }
+
+        val targetStartPos = when {
+            explicitStartPosMs != null -> explicitStartPosMs.coerceAtLeast(0L)
+            lastKnownPositionMs > 0L -> lastKnownPositionMs
+            else -> {
+                val saved = repo.observeCollectionEntry(anilistId).firstOrNull()
+                if (saved != null &&
+                    (saved.lastWatchedEpisodeId == currentAnimeEpisodeId || saved.lastWatchedEpisodeNumber == epNumber)
+                ) {
+                    saved.lastPositionMs.coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+            }
+        }
+        lastKnownPositionMs = targetStartPos
+
+        if (!forceRefresh && offlineDownloadRepository != null) {
+            val completedOffline = offlineDownloadRepository.getCompletedAnimeDownload(
+                anilistId = anilistId,
+                episodeId = currentAnimeEpisodeId,
+                episodeNumber = epNumber,
+            )
+            if (completedOffline != null) {
+                val offlinePlayback = ResolvedPlayback(
+                    exactId = anilistId.toString(),
+                    source = MediaSource.ANIME,
+                    title = completedOffline.title.ifBlank { animeItemForCollection.title },
+                    streamUrl = completedOffline.streamUrl,
+                    mimeType = completedOffline.mimeType,
+                    durationSeconds = null,
+                    isLive = false,
+                    externalSubtitles = completedOffline.toExternalSubtitles(),
+                    headers = completedOffline.headers,
+                    requestHeaders = completedOffline.headers.toRequestProperties(),
+                    providerId = "offline_cache",
+                    episodeNumber = epNumber,
+                    fromCache = true,
+                    isOfflinePlayback = true,
+                )
+                lastStreamWasFromCache = true
+                applyResolvedPlayback(offlinePlayback, startPositionMs = targetStartPos, playWhenReady = playWhenReady)
+                return
+            }
+        }
+
+        when (
+            val res = repo.getEpisodeStream(
+                anilistId = anilistId,
+                episodeNumber = epNumber,
+                episodeId = currentAnimeEpisodeId,
+                audioTrack = audioTrack,
+                forceRefresh = forceRefresh,
+                preferredProviderId = preferredProviderId,
+                excludeProviderIds = excludedProvidersForSession.toSet(),
+            )
+        ) {
+            is AnimeServiceResult.Failure -> {
+                handleUnavailableDirectStream(
+                    defaultError = FriendlyError.STREAM_UNVERIFIED,
+                    allowTrailerFallback = true,
+                )
+            }
+
+            is AnimeServiceResult.Success -> {
+                lastStreamWasFromCache = res.fromCache
+                val playback = mapAnimeStreamToResolvedPlayback(res.data)
+                applyResolvedPlayback(playback, startPositionMs = targetStartPos, playWhenReady = playWhenReady)
+                refreshServerStatuses()
+            }
+        }
+    }
+
+    private suspend fun resolveMovieOrSeriesStream(
+        forceRefresh: Boolean,
+        explicitStartPosMs: Long?,
+        playWhenReady: Boolean,
+    ) {
+        if (mediaItemForLibrary == null) {
+            mediaItemForLibrary = catalogRepository?.getCachedItem(source, exactId)
+                ?: MediaItem(
+                    exactId = exactId,
+                    source = source,
+                    title = initialTitle.ifBlank { exactId },
+                    durationSeconds = expectedDurationSec,
+                )
+        }
+
+        if (explicitStartPosMs != null) {
+            lastKnownPositionMs = explicitStartPosMs.coerceAtLeast(0L)
+        } else if (lastKnownPositionMs == 0L && !source.isLive && libraryRepository != null) {
+            lastKnownPositionMs = libraryRepository.getSavedPositionMs(
+                source = source,
+                exactId = exactId,
+                seasonNumber = currentSeasonNumber,
+                episodeNumber = currentEpisodeNumber,
+            )
+        }
+
+        if (!forceRefresh && !source.isLive && offlineDownloadRepository != null) {
+            val completedOffline = offlineDownloadRepository.getCompletedDownload(
+                mediaId = exactId,
+                season = currentSeasonNumber,
+                episode = currentEpisodeNumber,
+            )
+            if (completedOffline != null) {
+                val offlinePlayback = ResolvedPlayback(
+                    source = source,
+                    exactId = exactId,
+                    title = completedOffline.title.ifBlank { initialTitle },
+                    streamUrl = completedOffline.streamUrl,
+                    mimeType = completedOffline.mimeType,
+                    durationSeconds = expectedDurationSec,
+                    isLive = false,
+                    externalSubtitles = completedOffline.toExternalSubtitles(),
+                    headers = completedOffline.headers,
+                    requestHeaders = completedOffline.headers.toRequestProperties(),
+                    providerId = "offline_cache",
+                    seasonNumber = currentSeasonNumber,
+                    episodeNumber = currentEpisodeNumber,
+                    fromCache = true,
+                    isOfflinePlayback = true,
+                )
+                lastStreamWasFromCache = true
+                applyResolvedPlayback(offlinePlayback, startPositionMs = lastKnownPositionMs, playWhenReady = playWhenReady)
+                return
+            }
+        }
+
+        val resolver = playbackResolver
+        if (resolver == null) {
+            handleUnavailableDirectStream(
+                defaultError = FriendlyError.STREAM_UNVERIFIED,
+                allowTrailerFallback = source.supportsStreamAdapter,
+            )
+            return
+        }
+
+        when (
+            val result = resolver.resolve(
+                source = source,
+                exactId = exactId,
+                expectedDurationSeconds = expectedDurationSec,
+                seasonNumber = currentSeasonNumber,
+                episodeNumber = currentEpisodeNumber,
+                forceRefresh = forceRefresh,
+                preferredAudioLanguage = preferredAudioPref,
+                preferredProviderId = preferredProviderId,
+                excludeProviderIds = excludedProvidersForSession.toSet(),
+            )
+        ) {
+            is PlaybackResolutionResult.Failure -> {
+                val friendly = when (result.reason) {
+                    PlaybackErrorReason.DURATION_MISMATCH -> FriendlyError.DURATION_MISMATCH
+                    PlaybackErrorReason.NON_HTTPS_STREAM -> FriendlyError.STREAM_NOT_HTTPS
+                    PlaybackErrorReason.NETWORK_ERROR -> FriendlyError.NETWORK
+                    else -> FriendlyError.STREAM_UNVERIFIED
+                }
+                handleUnavailableDirectStream(
+                    defaultError = friendly,
+                    allowTrailerFallback = source.supportsStreamAdapter,
+                )
+            }
+
+            is PlaybackResolutionResult.Success -> {
+                lastStreamWasFromCache = result.playback.fromCache
+                applyResolvedPlayback(
+                    playback = result.playback,
+                    startPositionMs = lastKnownPositionMs,
+                    playWhenReady = playWhenReady,
+                )
+                refreshServerStatuses()
+                fetchFallbackSubtitlesIfNeeded(result.playback)
+            }
+        }
+    }
+
+    /**
+     * Zero-dead-end fallback: when no direct .m3u8/.mpd/.mp4 stream server responds for a
+     * Movie, TV Series, or Anime, automatically play its official YouTube trailer in-app
+     * with a subtle "Playing Official Trailer" pill. Only surface an error card if the
+     * device has no internet connection or neither a direct stream nor a trailer exists.
+     */
+    private suspend fun handleUnavailableDirectStream(
+        defaultError: FriendlyError,
+        allowTrailerFallback: Boolean,
+    ) {
+        if (!isNetworkAvailableProvider()) {
+            _uiState.update {
+                it.copy(
+                    isResolving = false,
+                    isRecoveringStream = false,
+                    isBuffering = false,
+                    connectingServerName = null,
+                    fallbackTrailerYoutubeId = null,
+                    isOfflineError = true,
+                    error = FriendlyError.NETWORK,
+                )
+            }
+            refreshServerStatuses()
+            return
+        }
+
+        if (allowTrailerFallback) {
+            val trailerYoutubeId = resolveOfficialTrailerYoutubeId()
+            if (!trailerYoutubeId.isNullOrBlank()) {
+                _playerFlow.value?.pause()
+                _uiState.update {
+                    it.copy(
+                        isResolving = false,
+                        isRecoveringStream = false,
+                        isBuffering = false,
+                        isPlaying = false,
+                        connectingServerName = null,
+                        fallbackTrailerYoutubeId = trailerYoutubeId,
+                        isOfflineError = false,
+                        error = null,
+                    )
+                }
+                refreshServerStatuses()
+                return
+            }
+        }
+
+        _uiState.update {
+            it.copy(
+                isResolving = false,
+                isRecoveringStream = false,
+                isBuffering = false,
+                connectingServerName = null,
+                fallbackTrailerYoutubeId = null,
+                isOfflineError = false,
+                error = defaultError,
+            )
+        }
+        refreshServerStatuses()
+    }
+
+    private suspend fun resolveOfficialTrailerYoutubeId(): String? {
+        val rawId = if (source.isAnime) {
+            animeItemForCollection.trailerYoutubeId
+                ?: animeRepository?.getOfficialTrailerYoutubeId(anilistId)
+        } else {
+            catalogRepository?.getOfficialTrailerYoutubeId(
+                source = source,
+                exactId = exactId,
+                fallbackTitle = mediaItemForLibrary?.title ?: initialTitle,
+            )
+        }
+        return UrlSecurity.sanitizeYoutubeVideoIdOrNull(rawId)
+    }
+
+    private fun mapAnimeStreamToResolvedPlayback(stream: AnimeResolvedStream): ResolvedPlayback {
+        val lower = stream.primaryUrl.lowercase()
+        val mimeType = when {
+            lower.contains(".m3u8") -> MimeTypes.APPLICATION_M3U8
+            lower.contains(".mpd") -> MimeTypes.APPLICATION_MPD
+            else -> MimeTypes.VIDEO_MP4
+        }
+        val headersMap = stream.headers.toRequestProperties()
+        val providerQualities = stream.sources.mapNotNull { src ->
+            val height = Regex("""(\d{3,4})p""").find(src.quality.lowercase())?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val qMime = when {
+                src.isM3u8 || src.url.contains(".m3u8", ignoreCase = true) -> MimeTypes.APPLICATION_M3U8
+                src.url.contains(".mpd", ignoreCase = true) -> MimeTypes.APPLICATION_MPD
+                else -> MimeTypes.VIDEO_MP4
+            }
+            StreamQualityOption(
+                label = src.quality.ifBlank { height?.let { "${it}p" } ?: "Auto" },
+                resolutionHeight = height,
+                streamUrl = src.url,
+                mimeType = qMime,
+                headers = stream.headers,
+                requestHeaders = headersMap,
+            )
+        }.distinctBy { it.streamUrl }
+
+        val audioVariants = stream.availableAudioVariants.map { v ->
+            StreamAudioVariant(
+                id = v.id,
+                label = v.label,
+                languageCode = v.languageCode,
+                streamUrl = v.streamUrl,
+                mimeType = if (v.streamUrl.contains(".m3u8", ignoreCase = true)) MimeTypes.APPLICATION_M3U8 else MimeTypes.VIDEO_MP4,
+                headers = v.headers,
+                requestHeaders = v.headers.toRequestProperties(),
+            )
+        }
+
+        val subs = stream.subtitles.map { sub ->
+            ExternalSubtitleTrack(
+                label = sub.label.ifBlank { sub.lang },
+                url = sub.url,
+                mimeType = sub.mimeType,
+                language = sub.lang,
+            )
+        }
+
+        return ResolvedPlayback(
+            exactId = stream.anilistId.toString(),
+            source = MediaSource.ANIME,
+            title = animeItemForCollection.title,
+            streamUrl = stream.primaryUrl,
+            mimeType = mimeType,
+            durationSeconds = null,
+            isLive = false,
+            externalSubtitles = subs,
+            headers = stream.headers,
+            requestHeaders = headersMap,
+            providerId = stream.providerId,
+            episodeNumber = stream.episodeNumber,
+            fromCache = lastStreamWasFromCache,
+            availableAudioVariants = audioVariants,
+            availableServers = stream.availableServers,
+            availableQualities = providerQualities,
+        )
+    }
+
+    private fun applyResolvedPlayback(
+        playback: ResolvedPlayback,
+        startPositionMs: Long,
+        playWhenReady: Boolean = true,
+    ) {
+        resolvedPlayback = playback
+        val displayTitle = if (source.isAnime) {
+            animeItemForCollection.title.ifBlank { initialTitle }
+        } else {
+            mediaItemForLibrary?.title?.takeIf { it.isNotBlank() }
+                ?: initialTitle.takeIf { it.isNotBlank() }
+                ?: playback.title
+        }
+        if (!source.isAnime) {
+            mediaItemForLibrary = mediaItemForLibrary?.copy(
+                title = displayTitle,
+                durationSeconds = playback.durationSeconds ?: expectedDurationSec,
+            )
+        }
+
+        activeSubtitleConfigs = AnimeHttpDataSourceBuilder.buildSubtitleConfigurations(
+            subtitles = playback.externalSubtitles.map { sub ->
+                AnimeSubtitleTrack(
+                    url = sub.url,
+                    lang = sub.language ?: sub.label,
+                    label = sub.label,
+                    mimeType = sub.mimeType,
+                )
+            },
+            trustedLocalDir = AnimeHttpDataSourceBuilder.trustedSubtitlesDir(appContext),
+        )
+
+        val defaultEnglishLabel = playback.externalSubtitles.firstOrNull { sub ->
+            preferredSubtitlePref.matchesLanguage(sub.language) ||
+                preferredSubtitlePref.matchesLanguage(sub.label) ||
+                sub.language.equals("en", ignoreCase = true) ||
+                sub.label.contains("english", ignoreCase = true)
+        }?.label
+
+        val matchingProviderQuality = playback.availableQualities.firstOrNull { it.streamUrl == playback.streamUrl }
+
+        val activeDisplayName = when (source) {
+            MediaSource.ARCHIVE_MOVIE -> "Archive.org Direct"
+            MediaSource.IPTV_CHANNEL -> "Live TV"
+            else -> _uiState.value.serverStatuses
+                .firstOrNull { it.id.equals(playback.providerId, ignoreCase = true) }
+                ?.displayName
+                ?: "Server 1 • Auto"
+        }
+
+        val playbackTarget = PlaybackMediaRouter.route(
+            streamUrl = playback.streamUrl,
+            mimeType = playback.mimeType,
+        )
+        val routedEmbedUrl = playback.streamUrl.takeIf { playbackTarget == PlaybackMediaRoute.EMBED_WEBVIEW }
+        skipSegmentsJob?.cancel()
+        autoSkippedSegmentIds.clear()
+
+        _uiState.update {
+            it.copy(
+                title = formatPlayerTitle(
+                    baseTitle = displayTitle,
+                    isAnime = source.isAnime,
+                    season = currentSeasonNumber,
+                    episode = currentEpisodeNumber,
+                    episodeTitle = currentEpisodeTitle,
+                ),
+                isLive = playback.isLive,
+                providerId = playback.providerId,
+                activeServerDisplayName = activeDisplayName,
+                availableServers = playback.availableServers,
+                audioVariants = playback.availableAudioVariants,
+                activeAudioVariantId = playback.activeAudioVariantId,
+                providerQualities = playback.availableQualities,
+                activeProviderQualityUrl = matchingProviderQuality?.streamUrl?.takeIf { playback.availableQualities.size > 1 },
+                isResolving = false,
+                isRecoveringStream = false,
+                connectingServerName = null,
+                fallbackTrailerYoutubeId = null,
+                embedWebUrl = routedEmbedUrl,
+                skipSegments = emptyList(),
+                autoSkipUndoToast = null,
+                isOfflineError = false,
+                currentPositionMs = startPositionMs,
+                error = null,
+                externalSubtitles = playback.externalSubtitles,
+                selectedSubtitleLabel = defaultEnglishLabel ?: it.selectedSubtitleLabel,
+            )
+        }
+        if (source.isAnime) {
+            updateNextAnimeEpisodeIndicator()
+        } else if (source.isSeries) {
+            updateNextEpisodeState()
+        }
+        if (routedEmbedUrl != null) {
+            _playerFlow.value?.playWhenReady = false
+            _playerFlow.value?.pause()
+            return
+        }
+        prepareSingleExoPlayer(
+            playback = playback,
+            startPositionMs = startPositionMs,
+            playWhenReady = playWhenReady,
+        )
+        loadSkipSegmentsForActiveEpisode()
+    }
+
+    /**
+     * Automatically queries keyless Stremio OpenSubtitles v3 (and any Stremio subtitle-capable addons)
+     * when a Movie or TV Series stream returns no external subtitles or lacks the user's preferred language.
+     */
+    private fun fetchFallbackSubtitlesIfNeeded(playback: ResolvedPlayback) {
+        if (playback.isLive || playback.isOfflinePlayback || source.isAnime) return
+        if (openSubtitlesClient == null && stremioAddonProvidersSupplier == null) return
+        val subPref = preferredSubtitlePref
+        val alreadyHasPreferred = playback.externalSubtitles.isNotEmpty() &&
+            (
+                subPref == SubtitleLanguagePreference.OFF ||
+                    playback.externalSubtitles.any {
+                        subPref.matchesLanguage(it.language) || subPref.matchesLanguage(it.label)
+                    }
+                )
+        if (alreadyHasPreferred) return
+
+        fallbackSubtitleJob?.cancel()
+        fallbackSubtitleJob = viewModelScope.launch {
+            _uiState.update { it.copy(isFetchingFallbackSubtitles = true) }
+            try {
+                val imdbId = resolveImdbIdForSubtitles()
+                if (imdbId.isNullOrBlank()) return@launch
+
+                val discovered = mutableListOf<ExternalSubtitleTrack>()
+                openSubtitlesClient?.let { client ->
+                    discovered += client.fetchSubtitles(
+                        isSeries = source.isSeries,
+                        imdbId = imdbId,
+                        seasonNumber = currentSeasonNumber,
+                        episodeNumber = currentEpisodeNumber,
+                    )
+                }
+                stremioAddonProvidersSupplier?.invoke().orEmpty().forEach { addon ->
+                    discovered += addon.fetchSubtitles(
+                        isSeries = source.isSeries,
+                        imdbOrContentId = imdbId,
+                        seasonNumber = currentSeasonNumber,
+                        episodeNumber = currentEpisodeNumber,
+                    )
+                }
+
+                val currentPlayback = resolvedPlayback ?: return@launch
+                val existingUrls = currentPlayback.externalSubtitles.map { it.url }.toSet()
+                val freshTracks = discovered.filter { it.url !in existingUrls }.distinctBy { it.url }
+                if (freshTracks.isEmpty()) return@launch
+
+                val merged = (currentPlayback.externalSubtitles + freshTracks).distinctBy { it.url }
+                val updatedPlayback = currentPlayback.copy(externalSubtitles = merged)
+                resolvedPlayback = updatedPlayback
+                activeSubtitleConfigs = AnimeHttpDataSourceBuilder.buildSubtitleConfigurations(
+                    subtitles = merged.map { sub ->
+                        AnimeSubtitleTrack(
+                            url = sub.url,
+                            lang = sub.language ?: sub.label,
+                            label = sub.label,
+                            mimeType = sub.mimeType,
+                        )
+                    },
+                    trustedLocalDir = AnimeHttpDataSourceBuilder.trustedSubtitlesDir(appContext),
+                )
+                _uiState.update { it.copy(externalSubtitles = merged) }
+                reattachCurrentMediaPreservingPosition(enableSubtitles = subPref != SubtitleLanguagePreference.OFF)
+            } catch (e: Exception) {
+                AppLogger.w("PlayerViewModel", "OpenSubtitles v3 fallback skipped", e)
+            } finally {
+                _uiState.update { it.copy(isFetchingFallbackSubtitles = false) }
+            }
+        }
+    }
+
+    private suspend fun resolveImdbIdForSubtitles(): String? {
+        if (exactId.startsWith("tt", ignoreCase = true)) return exactId
+        val detailsRes = catalogRepository?.getDetails(source, exactId)
+        return (detailsRes as? RepoResult.Success)?.data?.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
+    }
+
+    internal fun attemptHttpErrorRecovery(statusCode: Int) {
+        val failedProvider = resolvedPlayback?.providerId.orEmpty()
+        val resumePos = _playerFlow.value?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
+        lastKnownPositionMs = resumePos
+
+        val wasCached = lastStreamWasFromCache
+        val alreadyRetriedSame = retriedExpiredStream
+        if (wasCached && !alreadyRetriedSame) {
+            retriedExpiredStream = true
+        } else {
+            attemptedFallbackRecovery = true
+        }
+
+        AppLogger.w("PlayerViewModel", "HTTP $statusCode on stream ($failedProvider); recovering")
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRecoveringStream = true, isBuffering = true, error = null) }
+            if (source.isAnime && animeRepository != null) {
+                val recovered = animeRepository.recoverStreamAfterHttpError(
+                    anilistId = anilistId,
+                    episodeNumber = (currentEpisodeNumber ?: 1).coerceAtLeast(1),
+                    episodeId = currentAnimeEpisodeId,
+                    audioTrack = _uiState.value.animeAudioTrack,
+                    failedProviderId = failedProvider,
+                    wasFromCache = wasCached,
+                    alreadyRetriedSameProvider = alreadyRetriedSame,
+                )
+                when (recovered) {
+                    is AnimeServiceResult.Success -> {
+                        if (recovered.data.providerId != failedProvider) attemptedFallbackRecovery = true
+                        lastStreamWasFromCache = recovered.fromCache
+                        applyResolvedPlayback(
+                            playback = mapAnimeStreamToResolvedPlayback(recovered.data),
+                            startPositionMs = resumePos,
+                            playWhenReady = true,
+                        )
+                    }
+                    is AnimeServiceResult.Failure -> {
+                        _uiState.update {
+                            it.copy(
+                                isRecoveringStream = false,
+                                isBuffering = false,
+                                isPlaying = false,
+                                error = FriendlyError.PLAYBACK_FAILED,
+                            )
+                        }
+                    }
+                }
+            } else if (playbackResolver != null) {
+                val recovered = playbackResolver.recoverAfterHttpError(
+                    source = source,
+                    exactId = exactId,
+                    seasonNumber = currentSeasonNumber,
+                    episodeNumber = currentEpisodeNumber,
+                    failedProviderId = failedProvider,
+                    httpStatusCode = statusCode,
+                    wasFromCache = wasCached,
+                    alreadyRetriedSameProvider = alreadyRetriedSame,
+                    preferredAudioLanguage = preferredAudioPref,
+                )
+                when (recovered) {
+                    is PlaybackResolutionResult.Success -> {
+                        lastStreamWasFromCache = recovered.playback.fromCache
+                        applyResolvedPlayback(recovered.playback, startPositionMs = resumePos, playWhenReady = true)
+                    }
+                    is PlaybackResolutionResult.Failure -> {
+                        _uiState.update {
+                            it.copy(
+                                isRecoveringStream = false,
+                                isBuffering = false,
+                                isPlaying = false,
+                                error = FriendlyError.PLAYBACK_FAILED,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshServerStatuses() {
+        viewModelScope.launch {
+            val activeId = resolvedPlayback?.providerId ?: _uiState.value.providerId
+            val statuses = when (source) {
+                MediaSource.ARCHIVE_MOVIE -> listOf(
+                    ServerStatusItem(
+                        id = "archive_direct",
+                        displayName = "Archive.org Direct",
+                        health = ServerHealthBadge.ACTIVE,
+                        isActive = true,
+                    ),
+                )
+
+                MediaSource.IPTV_CHANNEL -> listOf(
+                    ServerStatusItem(
+                        id = "live_tv",
+                        displayName = "Live TV",
+                        health = ServerHealthBadge.ACTIVE,
+                        isActive = true,
+                    ),
+                )
+
+                MediaSource.ANIME -> animeRepository?.getServerStatuses(activeProviderId = activeId).orEmpty()
+
+                else -> playbackResolver?.getServerStatuses(activeProviderId = activeId).orEmpty()
+            }
+            val activeLabel = statuses.firstOrNull { it.isActive }?.displayName
+                ?: when (source) {
+                    MediaSource.ARCHIVE_MOVIE -> "Archive.org Direct"
+                    MediaSource.IPTV_CHANNEL -> "Live TV"
+                    else -> _uiState.value.activeServerDisplayName
+                }
+            _uiState.update {
+                it.copy(
+                    serverStatuses = statuses,
+                    activeServerDisplayName = activeLabel,
+                    availableServers = statuses.map { s -> s.id }.ifEmpty { it.availableServers },
+                )
+            }
+        }
+    }
+
+    /**
+     * Seamless server switch: picks a specific server (bypassing cooldown so it connects immediately)
+     * or routes to the next available mirror with a smooth loading indicator.
+     */
+    fun switchServer(targetProviderId: String? = null, displayName: String? = null) {
+        val resumePos = _playerFlow.value?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
+        lastKnownPositionMs = resumePos
+        val isDirectBuiltin = source == MediaSource.ARCHIVE_MOVIE || source == MediaSource.IPTV_CHANNEL
+        if (!isDirectBuiltin) {
+            if (targetProviderId != null) {
+                playbackResolver?.resetServerCircuit(targetProviderId)
+                animeRepository?.resetServerCircuit(targetProviderId)
+                preferredProviderId = targetProviderId
+                excludedProvidersForSession.remove(targetProviderId)
+            } else {
+                preferredProviderId = null
+                resolvedPlayback?.providerId?.let { excludedProvidersForSession.add(it) }
+                if (excludedProvidersForSession.size >= (_uiState.value.availableServers.size.coerceAtLeast(2))) {
+                    excludedProvidersForSession.clear()
+                }
+            }
+        }
+        val label = displayName
+            ?: _uiState.value.serverStatuses.firstOrNull { it.id == targetProviderId }?.displayName
+            ?: when (source) {
+                MediaSource.ARCHIVE_MOVIE -> "Archive.org Direct"
+                MediaSource.IPTV_CHANNEL -> "Live TV"
+                else -> "Server 1 • Auto"
+            }
+        _uiState.update {
+            it.copy(
+                connectingServerName = label,
+                error = null,
+                isOfflineError = false,
+            )
+        }
+        retriedExpiredStream = false
+        attemptedFallbackRecovery = false
+        resolveAndPrepare(forceRefresh = true, explicitStartPosMs = resumePos)
+    }
+
+    /**
+     * Switches Anime SUB <-> DUB mid-episode while preserving exact playback position and playWhenReady.
+     */
+    fun switchAnimeAudioTrack(track: AnimeAudioTrack) {
+        if (!source.isAnime) return
+        if (_uiState.value.animeAudioTrack == track && _uiState.value.error == null) return
+        val exactPos = _playerFlow.value?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
+        val shouldAutoPlay = _playerFlow.value?.playWhenReady ?: true
+        lastKnownPositionMs = exactPos
+        retriedExpiredStream = false
+        attemptedFallbackRecovery = false
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    animeAudioTrack = track,
+                    isResolving = true,
+                    error = null,
+                    currentPositionMs = exactPos,
+                )
+            }
+            val epRes = animeRepository?.getEpisodes(anilistId, track)
+            if (epRes is AnimeServiceResult.Success) {
+                animeEpisodesForTrack = epRes.data
+                _uiState.update { it.copy(animeEpisodes = animeEpisodesForTrack) }
+                updateNextAnimeEpisodeIndicator()
+                val matchingEp = epRes.data.firstOrNull { it.number == (currentEpisodeNumber ?: 1) }
+                if (matchingEp != null) {
+                    currentAnimeEpisodeId = matchingEp.episodeId
+                }
+            }
+            resolveAnimeStream(
+                forceRefresh = false,
+                explicitStartPosMs = exactPos,
+                playWhenReady = shouldAutoPlay,
+            )
+        }
+    }
+
+    /**
+     * Switches to a dubbed/original audio variant URL from the stream provider while preserving exact playback position.
+     */
+    fun selectAudioVariant(variant: StreamAudioVariant) {
+        val current = resolvedPlayback ?: return
+        if (current.activeAudioVariantId == variant.id && current.streamUrl == variant.streamUrl) return
+        val exactPos = _playerFlow.value?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
+        val wasPlaying = _playerFlow.value?.playWhenReady ?: true
+        lastKnownPositionMs = exactPos
+
+        val matchingPref = AudioLanguagePreference.fromCodeOrDefault(variant.languageCode)
+        preferredAudioPref = matchingPref
+        viewModelScope.launch { settingsStore?.savePreferredAudioLanguage(matchingPref) }
+
+        val effectiveHeaders = if (variant.effectiveHeadersMap().isNotEmpty()) variant.headers else current.headers
+        val effectiveMap = if (variant.effectiveHeadersMap().isNotEmpty()) {
+            variant.effectiveHeadersMap()
+        } else {
+            current.effectiveHeadersMap()
+        }
+        val updated = current.copy(
+            streamUrl = variant.streamUrl,
+            mimeType = variant.mimeType,
+            headers = effectiveHeaders,
+            requestHeaders = effectiveMap,
+            externalSubtitles = (variant.subtitles + current.externalSubtitles).distinctBy { it.url },
+            activeAudioVariantId = variant.id,
+        )
+        applyResolvedPlayback(updated, startPositionMs = exactPos, playWhenReady = wasPlaying)
+    }
+
+    /**
+     * Switches embedded C.TRACK_TYPE_AUDIO track inside an HLS/DASH/MKV multi-audio stream without reloading.
+     */
+    fun selectEmbeddedAudioTrack(option: EmbeddedAudioOption) {
+        val player = _playerFlow.value ?: return
+        val group = player.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+            .build()
+        val matchingPref = AudioLanguagePreference.fromCodeOrDefault(option.languageCode)
+        if (option.languageCode != null) {
+            preferredAudioPref = matchingPref
+            viewModelScope.launch { settingsStore?.savePreferredAudioLanguage(matchingPref) }
+        }
+    }
+
+    /**
+     * Clears explicit video quality constraints/overrides and returns to ExoPlayer ABR ("Auto").
+     */
+    fun selectAutoQuality() {
+        explicitVideoTrackSelected = false
+        _uiState.update {
+            it.copy(
+                selectedQuality = VideoQualityOption.AUTO,
+                selectedQualityLabel = "Auto",
+                activeProviderQualityUrl = null,
+            )
+        }
+        val player = _playerFlow.value ?: return
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .clearVideoSizeConstraints()
+            .build()
+    }
+
+    /**
+     * Selects a real HLS/DASH video height track exposed by ExoPlayer (`player.currentTracks`) without reloading.
+     */
+    fun selectEmbeddedVideoQuality(option: EmbeddedVideoQualityOption) {
+        explicitVideoTrackSelected = true
+        _uiState.update {
+            it.copy(
+                selectedQuality = VideoQualityOption.AUTO,
+                selectedQualityLabel = "${option.height}p",
+            )
+        }
+        val player = _playerFlow.value ?: return
+        val group = player.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearVideoSizeConstraints()
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+            .build()
+    }
+
+    /**
+     * Fallback video size constraint tier (when manifest tracks aren't parsed yet or user picks a tier cap).
+     */
+    fun selectVideoQuality(option: VideoQualityOption) {
+        if (option == VideoQualityOption.AUTO) {
+            selectAutoQuality()
+            return
+        }
+        explicitVideoTrackSelected = true
+        _uiState.update {
+            it.copy(
+                selectedQuality = option,
+                selectedQualityLabel = option.label.substringBefore(" "),
+            )
+        }
+        val player = _playerFlow.value ?: return
+        applyQualityParameters(player, option)
+    }
+
+    /**
+     * Switches to a provider-level direct stream quality variant (MovieBox / Stremio / Anivexa / Miruro)
+     * while preserving exact playback position, playWhenReady, and per-stream HTTP headers.
+     */
+    fun selectProviderQuality(quality: StreamQualityOption) {
+        val current = resolvedPlayback ?: return
+        if (current.streamUrl == quality.streamUrl) {
+            _uiState.update {
+                it.copy(
+                    selectedQualityLabel = quality.resolutionHeight?.let { h -> "${h}p" } ?: quality.label,
+                    activeProviderQualityUrl = quality.streamUrl,
+                )
+            }
+            return
+        }
+        val exactPos = _playerFlow.value?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
+        val wasPlaying = _playerFlow.value?.playWhenReady ?: true
+        lastKnownPositionMs = exactPos
+        explicitVideoTrackSelected = false
+
+        val effectiveHeaders = if (quality.effectiveHeadersMap().isNotEmpty()) quality.headers else current.headers
+        val effectiveMap = if (quality.effectiveHeadersMap().isNotEmpty()) {
+            quality.effectiveHeadersMap()
+        } else {
+            current.effectiveHeadersMap()
+        }
+        val label = quality.resolutionHeight?.let { "${it}p" } ?: quality.label
+        _uiState.update {
+            it.copy(
+                selectedQuality = VideoQualityOption.AUTO,
+                selectedQualityLabel = label,
+                activeProviderQualityUrl = quality.streamUrl,
+            )
+        }
+        val updated = current.copy(
+            streamUrl = quality.streamUrl,
+            mimeType = quality.mimeType,
+            headers = effectiveHeaders,
+            requestHeaders = effectiveMap,
+        )
+        applyResolvedPlayback(updated, startPositionMs = exactPos, playWhenReady = wasPlaying)
+    }
+
+    /**
+     * Adjusts subtitle timing offset in 0.5s increments clamped to [-5.0s, +5.0s].
+     * Re-applies the active MediaItem seamlessly at exact position so SubtitleOffsetDataSource shifts cues immediately.
+     */
+    fun adjustSubtitleOffset(deltaMs: Long) {
+        val current = _uiState.value.subtitleOffsetMs
+        val next = SubtitleTimestampShifter.clampOffsetMs(current + deltaMs)
+        if (next == current) return
+        _uiState.update { it.copy(subtitleOffsetMs = next) }
+        updateZeroRestartSubtitleCues(lastKnownPositionMs)
+        if (primaryOverlayCues.isEmpty() && activeSubtitleConfigs.isNotEmpty()) {
+            reattachCurrentMediaPreservingPosition(enableSubtitles = _uiState.value.selectedSubtitleLabel != null)
+        }
+    }
+
+    fun resetSubtitleOffset() {
+        if (_uiState.value.subtitleOffsetMs == 0L) return
+        _uiState.update { it.copy(subtitleOffsetMs = 0L) }
+        updateZeroRestartSubtitleCues(lastKnownPositionMs)
+        if (primaryOverlayCues.isEmpty() && activeSubtitleConfigs.isNotEmpty()) {
+            reattachCurrentMediaPreservingPosition(enableSubtitles = _uiState.value.selectedSubtitleLabel != null)
+        }
+    }
+
+    private fun reattachCurrentMediaPreservingPosition(enableSubtitles: Boolean) {
+        val playback = resolvedPlayback ?: return
+        val player = _playerFlow.value ?: return
+        val resumePos = player.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = player.playWhenReady
+        lastKnownPositionMs = resumePos
+
+        if (enableSubtitles) {
+            val paramsBuilder = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            if (preferredSubtitlePref != SubtitleLanguagePreference.OFF) {
+                paramsBuilder.setPreferredTextLanguage(preferredSubtitlePref.code)
+            }
+            player.trackSelectionParameters = paramsBuilder.build()
+        }
+
+        val updatedMediaItem = Media3Item.Builder()
+            .setUri(Uri.parse(playback.streamUrl))
+            .setMimeType(playback.mimeType)
+            .setSubtitleConfigurations(activeSubtitleConfigs)
+            .build()
+
+        player.setMediaItem(updatedMediaItem, if (playback.isLive) C.TIME_UNSET else resumePos)
+        player.prepare()
+        player.playWhenReady = wasPlaying
+    }
+
+    private fun prepareSingleExoPlayer(
+        playback: ResolvedPlayback,
+        startPositionMs: Long,
+        playWhenReady: Boolean = true,
+    ) {
+        val sanitizedHeadersMap = AnimeHttpDataSourceBuilder.buildRequestHeaders(playback.effectiveHeadersMap())
+        activeRequestHeaders = sanitizedHeadersMap
+        lastPreparedStartPositionMs = startPositionMs
+        lastPreparedHeaders = sanitizedHeadersMap
+
+        val player = _playerFlow.value ?: createExoPlayer(sanitizedHeadersMap).also { created ->
+            _playerFlow.value = created
+        }
+
+        if (player == null) {
+            persistCurrentProgress(explicitPosMs = startPositionMs)
+            return
+        }
+
+        val subPref = preferredSubtitlePref
+        val paramsBuilder = player.trackSelectionParameters.buildUpon()
+        if (subPref == SubtitleLanguagePreference.OFF) {
+            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else {
+            val hasPreferredSub = playback.externalSubtitles.any {
+                subPref.matchesLanguage(it.language) || subPref.matchesLanguage(it.label)
+            }
+            val hasEnglishForAnime = source.isAnime && playback.externalSubtitles.any {
+                it.language.equals("en", ignoreCase = true) || it.label.contains("english", ignoreCase = true)
+            }
+            paramsBuilder.setTrackTypeDisabled(
+                C.TRACK_TYPE_TEXT,
+                !hasPreferredSub && !hasEnglishForAnime && playback.externalSubtitles.isEmpty(),
+            )
+            paramsBuilder.setPreferredTextLanguage(if (hasEnglishForAnime && !hasPreferredSub) "en" else subPref.code)
+        }
+        if (preferredAudioPref != AudioLanguagePreference.AUTO && !source.isAnime) {
+            paramsBuilder.setPreferredAudioLanguage(preferredAudioPref.code)
+        }
+        player.trackSelectionParameters = paramsBuilder.build()
+        if (_uiState.value.selectedQuality != VideoQualityOption.AUTO) {
+            applyQualityParameters(player, _uiState.value.selectedQuality)
+        }
+
+        val mediaItem = Media3Item.Builder()
+            .setUri(Uri.parse(playback.streamUrl))
+            .setMimeType(playback.mimeType)
+            .setSubtitleConfigurations(activeSubtitleConfigs)
+            .build()
+
+        player.setMediaItem(mediaItem, if (playback.isLive) C.TIME_UNSET else startPositionMs)
+        player.setPlaybackSpeed(_uiState.value.playbackSpeed)
+        player.prepare()
+        player.playWhenReady = playWhenReady
+        playerReleasedByStop = false
+
+        persistCurrentProgress(explicitPosMs = startPositionMs)
+        startTickers()
+    }
+
+    private fun createExoPlayer(initialHeaders: Map<String, String>): ExoPlayer? {
+        if (exoPlayerCreator != null) {
+            return exoPlayerCreator.invoke(initialHeaders)
+        }
+        val priority = if (source.isLive) {
+            CodecSessionPriority.SHORTS_OR_LIVE_TV
+        } else {
+            CodecSessionPriority.MAIN_PLAYER
+        }
+        val loadProfile = if (source.isLive) {
+            OmniPlaybackLoadProfile.LIVE_TV
+        } else {
+            OmniPlaybackLoadProfile.VOD
+        }
+        // Detach/release any lower-priority previews with 160ms handoff before binding hardware MediaCodec
+        kotlinx.coroutines.runBlocking {
+            OmniCodecResourceCoordinator.acquireSession(
+                sessionId = codecSessionId,
+                priority = priority,
+            )
+        }
+        val dataSourceFactory = AnimeHttpDataSourceBuilder.createUnifiedMediaDataSourceFactory(
+            appContext = appContext,
+            headersProvider = { activeRequestHeaders },
+            offlineCache = offlineCache,
+            subtitleOffsetMsProvider = { _uiState.value.subtitleOffsetMs },
+        )
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        val renderersFactory = OmniCodecResourceCoordinator.buildRenderersFactory(appContext, priority)
+        val loadControl = buildOmniLoadControl(appContext, loadProfile)
+        val bandwidthMeter = buildOmniBandwidthMeter(appContext)
+
+        return ExoPlayer.Builder(appContext, renderersFactory)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
+            .setBandwidthMeter(bandwidthMeter)
+            .build()
+            .apply {
+                addListener(playerListener)
+                trackSelectionParameters = trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+                OmniCodecResourceCoordinator.registerPlayer(
+                    sessionId = codecSessionId,
+                    priority = priority,
+                    player = this,
+                )
+                OmniAudioSessionBridge.activePlayer = this
+                val sessionId = audioSessionId
+                if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+                    audioDspController.attachToSession(sessionId, _uiState.value.audioDsp)
+                }
+            }
+    }
+
+    fun cycleAspectRatio() {
+        _uiState.update { it.copy(aspectRatioMode = it.aspectRatioMode.next()) }
+    }
+
+    fun selectAspectRatio(mode: OttAspectRatioMode) {
+        _uiState.update { it.copy(aspectRatioMode = mode) }
+    }
+
+    // --- Watch Screen Metadata, My List & Quick Download ---
+
+    private fun observeWatchlistAndLoadWatchMetadata() {
+        if (!source.isAnime && libraryRepository != null) {
+            viewModelScope.launch {
+                libraryRepository.observeIsInWatchlist(source, exactId).collect { saved ->
+                    _uiState.update { it.copy(isInMyList = saved) }
+                }
+            }
+        } else if (source.isAnime && animeRepository != null && anilistId > 0) {
+            viewModelScope.launch {
+                animeRepository.observeCollectionEntry(anilistId).collect { entry ->
+                    _uiState.update { it.copy(isInMyList = entry != null) }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            if (source.isAnime) {
+                val repo = animeRepository ?: return@launch
+                val res = repo.getAnimeDetails(anilistId, forceRefresh = false)
+                if (res is AnimeServiceResult.Success) {
+                    val item = res.data
+                    animeItemForCollection = item
+                    _uiState.update {
+                        it.copy(
+                            baseTitle = item.title.ifBlank { it.baseTitle },
+                            posterUrl = item.coverImageUrl ?: item.bannerImageUrl ?: it.posterUrl,
+                            overview = item.synopsis,
+                            year = item.seasonYear?.toString(),
+                            rating = item.averageScore?.div(10.0),
+                            genres = item.genres,
+                        )
+                    }
+                }
+            } else {
+                val repo = catalogRepository ?: return@launch
+                val cached = repo.getCachedItem(source, exactId)
+                if (cached != null) {
+                    _uiState.update {
+                        it.copy(
+                            baseTitle = cached.title.ifBlank { it.baseTitle },
+                            posterUrl = cached.posterUrl ?: cached.backdropUrl ?: it.posterUrl,
+                            overview = cached.overview.ifBlank { it.overview },
+                            year = cached.year ?: it.year,
+                            rating = cached.rating ?: it.rating,
+                        )
+                    }
+                }
+                val detailsRes = repo.getDetails(source, exactId)
+                if (detailsRes is RepoResult.Success) {
+                    val details = detailsRes.data
+                    if (!details.imdbId.isNullOrBlank()) {
+                        resolvedImdbId = details.imdbId
+                    }
+                    mediaItemForLibrary = details.item
+                    val availableSeasons = details.seasons
+                        .map { it.seasonNumber }
+                        .filter { it > 0 }
+                        .distinct()
+                        .sorted()
+                    _uiState.update { state ->
+                        state.copy(
+                            baseTitle = details.item.title.ifBlank { state.baseTitle },
+                            posterUrl = details.item.posterUrl ?: details.item.backdropUrl ?: state.posterUrl,
+                            overview = details.item.overview.ifBlank { state.overview },
+                            year = details.item.year ?: state.year,
+                            rating = details.item.rating ?: state.rating,
+                            genres = details.genres.ifEmpty { state.genres },
+                            upNextItems = details.similar.take(12),
+                            availableSeasons = if (state.availableSeasons.isEmpty()) availableSeasons else state.availableSeasons,
+                            seasonEpisodes = if (state.seasonEpisodes.isEmpty() && details.initialSeasonEpisodes.isNotEmpty()) {
+                                details.initialSeasonEpisodes
+                            } else {
+                                state.seasonEpisodes
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleMyList() {
+        viewModelScope.launch {
+            if (source.isAnime) {
+                val repo = animeRepository ?: return@launch
+                if (_uiState.value.isInMyList) {
+                    repo.removeFromCollection(anilistId)
+                    _uiState.update { it.copy(snackbarMessage = "Removed from My List") }
+                } else {
+                    repo.saveToCollection(
+                        item = animeItemForCollection,
+                        status = com.example.anime.domain.model.AnimeCollectionStatus.PLAN_TO_WATCH,
+                    )
+                    _uiState.update { it.copy(snackbarMessage = "Added to My List") }
+                }
+            } else {
+                val repo = libraryRepository ?: return@launch
+                val item = mediaItemForLibrary ?: MediaItem(
+                    exactId = exactId,
+                    source = source,
+                    title = _uiState.value.baseTitle.ifBlank { initialTitle },
+                    overview = _uiState.value.overview,
+                    posterUrl = _uiState.value.posterUrl,
+                    year = _uiState.value.year,
+                    rating = _uiState.value.rating,
+                )
+                val added = repo.toggleWatchlist(item)
+                _uiState.update {
+                    it.copy(snackbarMessage = if (added) "Added to My List" else "Removed from My List")
+                }
+            }
+        }
+    }
+
+    fun enqueueCurrentDownload() {
+        val repo = offlineDownloadRepository ?: return
+        val playback = resolvedPlayback ?: run {
+            _uiState.update { it.copy(snackbarMessage = "Wait for stream to load before downloading") }
+            return
+        }
+        viewModelScope.launch {
+            val mediaType = when {
+                source.isAnime -> DownloadMediaType.ANIME
+                source.isSeries -> DownloadMediaType.SERIES
+                else -> DownloadMediaType.MOVIE
+            }
+            val spec = DownloadRequestSpec(
+                mediaId = exactId,
+                mediaType = mediaType,
+                mediaSource = source,
+                title = _uiState.value.title.ifBlank { playback.title },
+                season = currentSeasonNumber,
+                episode = currentEpisodeNumber,
+                episodeId = currentAnimeEpisodeId.takeIf { it.isNotBlank() },
+                posterUrl = _uiState.value.posterUrl,
+                streamUrl = playback.streamUrl,
+                mimeType = playback.mimeType,
+                qualityLabel = _uiState.value.selectedQualityLabel,
+                audioLanguage = if (source.isAnime) _uiState.value.animeAudioTrack.name else "Auto",
+                headers = playback.headers,
+                subtitles = playback.externalSubtitles,
+            )
+            val result = repo.enqueueDownload(spec)
+            _uiState.update {
+                it.copy(
+                    isDownloadEnqueued = result != null,
+                    snackbarMessage = if (result != null) "Download started" else "Unable to start download",
+                )
+            }
+        }
+    }
+
+    fun clearSnackbarMessage() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun showTransientMessage(message: String) {
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
+
+    // --- Hardware 5-Band Audio DSP, BassBoost & LoudnessEnhancer (101-200%) ---
+
+    private fun ensureDspAttached() {
+        val sessionId = _playerFlow.value?.audioSessionId ?: return
+        if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+            audioDspController.attachToSession(sessionId, _uiState.value.audioDsp)
+        }
+    }
+
+    fun setAudioDspEnabled(enabled: Boolean) {
+        val updated = _uiState.value.audioDsp.copy(enabled = enabled)
+        _uiState.update { it.copy(audioDsp = updated) }
+        ensureDspAttached()
+        audioDspController.applyState(updated)
+    }
+
+    fun selectAudioDspPreset(preset: AudioDspPreset) {
+        val updated = _uiState.value.audioDsp.copy(
+            enabled = preset != AudioDspPreset.FLAT || _uiState.value.audioDsp.enabled,
+            preset = preset,
+            bandLevelsMb = preset.bandLevelsMb,
+            bassBoostStrength = preset.defaultBassStrength,
+        )
+        _uiState.update { it.copy(audioDsp = updated) }
+        ensureDspAttached()
+        audioDspController.applyState(updated)
+    }
+
+    fun setAudioDspBandLevel(bandIndex: Int, levelMb: Int) {
+        val current = _uiState.value.audioDsp
+        if (bandIndex !in 0..4) return
+        val nextBands = current.bandLevelsMb.toMutableList()
+        while (nextBands.size < 5) nextBands.add(0)
+        nextBands[bandIndex] = levelMb.coerceIn(AudioDspController.MIN_BAND_MB, AudioDspController.MAX_BAND_MB)
+        val updated = current.copy(enabled = true, bandLevelsMb = nextBands)
+        _uiState.update { it.copy(audioDsp = updated) }
+        ensureDspAttached()
+        audioDspController.applyState(updated)
+    }
+
+    fun setBassBoostStrength(strength: Int) {
+        val clamped = strength.coerceIn(0, AudioDspController.MAX_BASS_STRENGTH)
+        val updated = _uiState.value.audioDsp.copy(
+            enabled = if (clamped > 0) true else _uiState.value.audioDsp.enabled,
+            bassBoostStrength = clamped,
+        )
+        _uiState.update { it.copy(audioDsp = updated) }
+        ensureDspAttached()
+        audioDspController.applyState(updated)
+    }
+
+    fun setVolumeBoostPercent(percent: Int) {
+        val clamped = percent.coerceIn(100, 200)
+        if (_uiState.value.audioDsp.volumeBoostPercent == clamped) return
+        val updated = _uiState.value.audioDsp.copy(volumeBoostPercent = clamped)
+        _uiState.update { it.copy(audioDsp = updated) }
+        ensureDspAttached()
+        audioDspController.applyState(updated)
+    }
+
+    // --- Video Calibration, A-B Repeat Loop, Sleep Timer & Audio-Only Background ---
+
+    fun updateVideoCalibration(
+        contrast: Float = _uiState.value.videoCalibration.contrast,
+        saturation: Float = _uiState.value.videoCalibration.saturation,
+        nightWarmth: Float = _uiState.value.videoCalibration.nightWarmth,
+    ) {
+        _uiState.update {
+            it.copy(
+                videoCalibration = VideoCalibrationState(
+                    contrast = contrast.coerceIn(0.5f, 1.5f),
+                    saturation = saturation.coerceIn(0.0f, 2.0f),
+                    nightWarmth = nightWarmth.coerceIn(0.0f, 1.0f),
+                ),
+            )
+        }
+    }
+
+    fun resetVideoCalibration() {
+        _uiState.update { it.copy(videoCalibration = VideoCalibrationState()) }
+    }
+
+    fun toggleAbRepeatStep() {
+        val pos = _playerFlow.value?.currentPosition ?: lastKnownPositionMs
+        val next = _uiState.value.abRepeat.toggleStep(pos)
+        _uiState.update { it.copy(abRepeat = next) }
+    }
+
+    fun clearAbRepeat() {
+        _uiState.update { it.copy(abRepeat = AbRepeatLoopState()) }
+    }
+
+    fun selectSleepTimer(option: SleepTimerOption) {
+        val duration = option.durationMs
+        sleepTimerDeadlineMs = if (duration != null && duration > 0L) {
+            System.currentTimeMillis() + duration
+        } else {
+            null
+        }
+        _uiState.update {
+            it.copy(
+                sleepTimerOption = option,
+                sleepTimerRemainingMs = duration?.takeIf { d -> d > 0L },
+                snackbarMessage = if (option == SleepTimerOption.OFF) "Sleep timer off" else "Sleep timer: ${option.label}",
+            )
+        }
+    }
+
+    fun toggleAudioOnlyBackground() {
+        val next = !_uiState.value.isAudioOnlyBackground
+        val player = _playerFlow.value
+        if (player != null) {
+            OmniAudioSessionBridge.activePlayer = player
+            // Disable video renderer track in Audio-Only mode to save battery/GPU
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, next)
+                .build()
+        }
+        if (next) {
+            OmniAudioSessionBridge.startAudioBackgroundService(appContext)
+        } else {
+            OmniAudioSessionBridge.stopAudioBackgroundService(appContext)
+        }
+        _uiState.update {
+            it.copy(
+                isAudioOnlyBackground = next,
+                snackbarMessage = if (next) "Audio-Only background playback active" else "Video playback restored",
+            )
+        }
+    }
+
+    // --- Live Online Subtitles Search, Zero-Restart Cue Binding & Bilingual Dual-Subtitles ---
+
+    fun searchOnlineSubtitles(query: String, languageCode: String? = null) {
+        val repo = effectiveOnlineSubtitleRepo ?: return
+        onlineSubtitleSearchJob?.cancel()
+        onlineSubtitleSearchJob = viewModelScope.launch {
+            _uiState.update { it.copy(isSearchingOnlineSubtitles = true) }
+            val effectiveQuery = query.trim().ifBlank { _uiState.value.baseTitle.ifBlank { initialTitle } }
+            val archiveId = exactId.takeIf { source == MediaSource.ARCHIVE_MOVIE }
+            val results = repo.searchSubtitles(
+                query = effectiveQuery,
+                imdbId = resolvedImdbId,
+                isSeries = source.isSeries,
+                seasonNumber = currentSeasonNumber,
+                episodeNumber = currentEpisodeNumber,
+                languageCode = languageCode,
+                archiveItemId = archiveId,
+            )
+            _uiState.update {
+                it.copy(
+                    onlineSubtitleResults = results,
+                    isSearchingOnlineSubtitles = false,
+                )
+            }
+        }
+    }
+
+    /**
+     * Downloads and binds an online `.srt`/`.vtt` track directly to the Compose subtitle overlay
+     * with ZERO ExoPlayer restart or seek interruption. Supports both Primary and Secondary
+     * bilingual dual-subtitle slots simultaneously.
+     */
+    fun bindOnlineSubtitleZeroRestart(
+        track: ExternalSubtitleTrack,
+        isSecondary: Boolean = false,
+    ) {
+        val repo = effectiveOnlineSubtitleRepo ?: return
+        viewModelScope.launch {
+            val cues = repo.fetchAndParseCues(track, activeRequestHeaders)
+            if (cues.isEmpty()) {
+                _uiState.update { it.copy(snackbarMessage = "Could not load subtitle cues") }
+                return@launch
+            }
+            if (isSecondary) {
+                secondaryOverlayCues = cues
+                _uiState.update {
+                    it.copy(
+                        secondarySubtitleLabel = track.label,
+                        snackbarMessage = "Secondary subtitle: ${track.label}",
+                    )
+                }
+            } else {
+                primaryOverlayCues = cues
+                // Disable ExoPlayer built-in text renderer to prevent duplicate primary captions
+                _playerFlow.value?.let { p ->
+                    p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        .build()
+                }
+                _uiState.update {
+                    it.copy(
+                        selectedSubtitleLabel = track.label,
+                        snackbarMessage = "Subtitle loaded: ${track.label}",
+                    )
+                }
+            }
+            updateZeroRestartSubtitleCues(lastKnownPositionMs)
+        }
+    }
+
+    fun clearSecondarySubtitle() {
+        secondaryOverlayCues = emptyList()
+        _uiState.update {
+            it.copy(
+                secondarySubtitleLabel = null,
+                secondaryOverlayCueText = null,
+            )
+        }
+    }
+
+    private fun updateZeroRestartSubtitleCues(positionMs: Long) {
+        val offset = _uiState.value.subtitleOffsetMs
+        val primaryText = SrtVttCueParser.activeCueTextAt(primaryOverlayCues, positionMs, offset)
+        val secondaryText = SrtVttCueParser.activeCueTextAt(secondaryOverlayCues, positionMs, offset)
+        if (primaryText != _uiState.value.primaryOverlayCueText ||
+            secondaryText != _uiState.value.secondaryOverlayCueText
+        ) {
+            _uiState.update {
+                it.copy(
+                    primaryOverlayCueText = primaryText,
+                    secondaryOverlayCueText = secondaryText,
+                )
+            }
+        }
+    }
+
+    // --- Cast LAN Bridge & External Player ---
+
+    fun getActivePlayableUrl(): String? = resolvedPlayback?.streamUrl
+
+    fun startLanCastBridge() {
+        val streamUrl = resolvedPlayback?.streamUrl
+        if (streamUrl.isNullOrBlank()) {
+            _uiState.update { it.copy(snackbarMessage = "No active stream to cast") }
+            return
+        }
+        val bridgeUrl = lanCastBridge.start(streamUrl, _uiState.value.title)
+        _uiState.update {
+            it.copy(
+                lanCastUrl = bridgeUrl,
+                snackbarMessage = if (bridgeUrl != null) "LAN Cast bridge active" else "Unable to start Cast bridge",
+            )
+        }
+    }
+
+    fun stopLanCastBridge() {
+        lanCastBridge.stop()
+        _uiState.update { it.copy(lanCastUrl = null, snackbarMessage = "LAN Cast bridge stopped") }
+    }
+
+    // --- Watch Party (Host / Join 6-char room code, millisecond sync, chat & emoji bursts) ---
+
+    fun hostWatchParty() {
+        val player = _playerFlow.value
+        val state = watchPartyEngine.hostRoom(
+            initialPositionMs = player?.currentPosition ?: lastKnownPositionMs,
+            isPlaying = player?.isPlaying == true,
+            playbackSpeed = _uiState.value.playbackSpeed,
+        )
+        _uiState.update { it.copy(watchParty = state, snackbarMessage = "Watch Party ${state.roomCode} started") }
+        startWatchPartyLoop()
+    }
+
+    fun joinWatchParty(roomCode: String, hostEndpoint: String? = null): Boolean {
+        val state = watchPartyEngine.joinRoom(roomCode, hostEndpoint) ?: run {
+            _uiState.update { it.copy(snackbarMessage = "Enter a valid 6-character room code") }
+            return false
+        }
+        _uiState.update { it.copy(watchParty = state, snackbarMessage = "Joined Watch Party ${state.roomCode}") }
+        startWatchPartyLoop()
+        return true
+    }
+
+    fun sendWatchPartyChat(text: String) {
+        viewModelScope.launch {
+            val sender = if (_uiState.value.watchParty.isHost) "Host" else "You"
+            val updated = watchPartyEngine.sendChatMessage(sender, text)
+            _uiState.update { it.copy(watchParty = updated) }
+        }
+    }
+
+    fun sendWatchPartyEmoji(emoji: String) {
+        viewModelScope.launch {
+            val sender = if (_uiState.value.watchParty.isHost) "Host" else "You"
+            val updated = watchPartyEngine.sendEmojiBurst(sender, emoji)
+            _uiState.update { it.copy(watchParty = updated) }
+        }
+    }
+
+    fun leaveWatchParty() {
+        watchPartySyncJob?.cancel()
+        val cleared = watchPartyEngine.leaveRoom()
+        _uiState.update { it.copy(watchParty = cleared, snackbarMessage = "Left Watch Party") }
+    }
+
+    private fun startWatchPartyLoop() {
+        watchPartySyncJob?.cancel()
+        watchPartySyncJob = viewModelScope.launch {
+            while (isActive && _uiState.value.watchParty.isActive) {
+                val player = _playerFlow.value
+                val currentParty = _uiState.value.watchParty
+                if (currentParty.isHost) {
+                    watchPartyEngine.updateHostPlayback(
+                        isPlaying = player?.isPlaying == true,
+                        positionMs = player?.currentPosition ?: lastKnownPositionMs,
+                        playbackSpeed = _uiState.value.playbackSpeed,
+                    )
+                    val refreshed = watchPartyEngine.pruneExpiredEmojiBursts()
+                    _uiState.update { it.copy(watchParty = refreshed) }
+                } else {
+                    val (refreshed, adjustment) = watchPartyEngine.pollGuestSync(
+                        localPositionMs = player?.currentPosition ?: lastKnownPositionMs,
+                        localIsPlaying = player?.isPlaying == true,
+                    )
+                    val pruned = watchPartyEngine.pruneExpiredEmojiBursts()
+                    _uiState.update { it.copy(watchParty = pruned.copy(lastSyncDriftMs = refreshed.lastSyncDriftMs)) }
+                    if (adjustment != null && player != null) {
+                        if (adjustment.targetPositionMs != null) {
+                            player.seekTo(adjustment.targetPositionMs)
+                        }
+                        if (adjustment.shouldPlay && !player.isPlaying) {
+                            player.play()
+                        } else if (!adjustment.shouldPlay && player.isPlaying) {
+                            player.pause()
+                        }
+                    }
+                }
+                delay(1_000L)
+            }
+        }
+    }
+
+    private fun applyQualityParameters(player: ExoPlayer, option: VideoQualityOption) {
+        val builder = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+        if (option.maxHeight == null) {
+            builder.clearVideoSizeConstraints()
+        } else {
+            builder.setMaxVideoSize(option.maxWidth ?: Int.MAX_VALUE, option.maxHeight)
+        }
+        player.trackSelectionParameters = builder.build()
+    }
+
+    fun skipIntro() {
+        if (_uiState.value.isLive) return
+        val currentPos = _playerFlow.value?.currentPosition ?: _uiState.value.currentPositionMs
+        val activeSegment = _uiState.value.skipSegments.firstOrNull { seg ->
+            seg.type == SkipSegmentType.INTRO && currentPos < seg.endMs
+        }
+        if (activeSegment != null) {
+            autoSkippedSegmentIds.add(activeSegment.id)
+            seekTo(activeSegment.endMs)
+            showAutoSkipUndoToast(activeSegment, previousPositionMs = currentPos)
+        } else {
+            seekBy(SKIP_INTRO_DELTA_MS)
+        }
+    }
+
+    fun undoLastAutoSkip() {
+        val toast = _uiState.value.autoSkipUndoToast ?: return
+        undoToastJob?.cancel()
+        autoSkippedSegmentIds.add(toast.segmentId)
+        _uiState.update { it.copy(autoSkipUndoToast = null) }
+        seekTo(toast.previousPositionMs)
+    }
+
+    private fun loadSkipSegmentsForActiveEpisode() {
+        skipSegmentsJob?.cancel()
+        if (_uiState.value.isLive) return
+        val epNum = currentEpisodeNumber ?: return
+        skipSegmentsJob = viewModelScope.launch {
+            val segments = when {
+                source.isAnime -> {
+                    val malId = animeItemForCollection.malId
+                        ?: animeRepository?.getAnimeDetails(anilistId)?.let { res ->
+                            (res as? AnimeServiceResult.Success)?.data?.malId
+                        }
+                    if (malId != null && malId > 0) {
+                        effectiveSkipSegmentsRepo.getAnimeSkipSegments(malId = malId, episodeNumber = epNum)
+                    } else {
+                        emptyList()
+                    }
+                }
+                source.isSeries -> {
+                    val season = currentSeasonNumber ?: 1
+                    if (exactId.startsWith("tt", ignoreCase = true)) {
+                        effectiveSkipSegmentsRepo.getSeriesSkipSegments(
+                            imdbId = exactId,
+                            seasonNumber = season,
+                            episodeNumber = epNum,
+                        )
+                    } else {
+                        emptyList()
+                    }
+                }
+                else -> emptyList()
+            }
+            if (segments.isNotEmpty()) {
+                _uiState.update { it.copy(skipSegments = segments) }
+            }
+        }
+    }
+
+    internal fun evaluateAutoSkipAtPosition(positionMs: Long) {
+        val segments = _uiState.value.skipSegments
+        if (segments.isEmpty() || _uiState.value.isLive) return
+        val match = segments.firstOrNull { seg ->
+            seg.id !in autoSkippedSegmentIds &&
+                positionMs in seg.startMs until (seg.endMs - 1_500L)
+        } ?: return
+
+        autoSkippedSegmentIds.add(match.id)
+        seekTo(match.endMs)
+        showAutoSkipUndoToast(match, previousPositionMs = positionMs)
+    }
+
+    private fun showAutoSkipUndoToast(segment: SkipSegment, previousPositionMs: Long) {
+        undoToastJob?.cancel()
+        _uiState.update {
+            it.copy(
+                autoSkipUndoToast = SkipUndoToastState(
+                    segmentId = segment.id,
+                    segmentLabel = segment.type.label,
+                    previousPositionMs = previousPositionMs,
+                    skippedToMs = segment.endMs,
+                ),
+            )
+        }
+        undoToastJob = viewModelScope.launch {
+            delay(AUTO_SKIP_UNDO_TOAST_MS)
+            _uiState.update { state ->
+                if (state.autoSkipUndoToast?.segmentId == segment.id) {
+                    state.copy(autoSkipUndoToast = null)
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    fun playNextEpisode() {
+        if (source.isAnime) {
+            val next = findNextAnimeEpisode() ?: return
+            jumpToAnimeEpisode(next)
+        } else {
+            val next = findNextEpisodeTarget() ?: return
+            jumpToEpisode(next)
+        }
+    }
+
+    fun jumpToAnimeEpisode(episode: AnimeEpisode) {
+        persistCurrentProgress()
+        currentEpisodeNumber = episode.number
+        currentAnimeEpisodeId = episode.episodeId
+        currentEpisodeTitle = episode.title
+        lastKnownPositionMs = 0L
+        lastKnownDurationMs = 0L
+        retriedExpiredStream = false
+        attemptedFallbackRecovery = false
+        updateNextAnimeEpisodeIndicator()
+        resolveAndPrepare(forceRefresh = false, explicitStartPosMs = 0L)
+    }
+
+    fun jumpToEpisode(target: TvEpisode) {
+        persistCurrentProgress()
+        val switchedSeason = target.seasonNumber != currentSeasonNumber
+        currentSeasonNumber = target.seasonNumber
+        currentEpisodeNumber = target.episodeNumber
+        currentEpisodeTitle = target.title
+        lastKnownPositionMs = 0L
+        lastKnownDurationMs = 0L
+        retriedExpiredStream = false
+        attemptedFallbackRecovery = false
+        if (switchedSeason) {
+            loadSeasonEpisodeContext(target.seasonNumber)
+        } else {
+            updateNextEpisodeState()
+        }
+        resolveAndPrepare(forceRefresh = false, explicitStartPosMs = 0L)
+    }
+
+    fun selectDrawerSeason(seasonNumber: Int) {
+        loadSeasonEpisodeContext(seasonNumber)
+    }
+
+    private fun loadAnimeEpisodeCatalog(track: AnimeAudioTrack) {
+        viewModelScope.launch {
+            val epRes = animeRepository?.getEpisodes(anilistId, track)
+            if (epRes is AnimeServiceResult.Success) {
+                animeEpisodesForTrack = epRes.data
+                _uiState.update { it.copy(animeEpisodes = animeEpisodesForTrack) }
+                updateNextAnimeEpisodeIndicator()
+            }
+        }
+    }
+
+    private fun loadSeasonEpisodeContext(season: Int) {
+        viewModelScope.launch {
+            val repo = catalogRepository ?: return@launch
+            val detailsRes = repo.getDetails(source, exactId)
+            if (detailsRes is RepoResult.Success) {
+                val seasonNums = detailsRes.data.seasons.map { it.seasonNumber }.filter { it > 0 }
+                totalSeasonsCount = detailsRes.data.numberOfSeasons ?: seasonNums.size
+                _uiState.update { it.copy(availableSeasons = seasonNums) }
+            }
+            val epRes = repo.getSeasonEpisodes(source, exactId, season)
+            if (epRes is RepoResult.Success) {
+                seasonEpisodes = epRes.data
+                if (currentEpisodeTitle.isNullOrBlank() && season == currentSeasonNumber) {
+                    currentEpisodeTitle = seasonEpisodes
+                        .firstOrNull { it.episodeNumber == currentEpisodeNumber }
+                        ?.title
+                }
+                _uiState.update { it.copy(seasonEpisodes = seasonEpisodes) }
+                updateNextEpisodeState()
+            }
+        }
+    }
+
+    private fun findNextAnimeEpisode(): AnimeEpisode? {
+        val current = currentEpisodeNumber ?: return null
+        return animeEpisodesForTrack.firstOrNull { it.number == current + 1 }
+            ?: animeEpisodesForTrack.firstOrNull { it.number > current }
+    }
+
+    private fun updateNextAnimeEpisodeIndicator() {
+        val next = findNextAnimeEpisode()
+        _uiState.update {
+            it.copy(
+                hasNextEpisode = next != null,
+                nextEpisodeNumber = next?.number,
+                nextEpisodeLabel = next?.let { ep -> "Episode ${ep.number} • ${ep.title}" },
+            )
+        }
+    }
+
+    private fun findNextEpisodeTarget(): TvEpisode? {
+        val s = currentSeasonNumber ?: return null
+        val e = currentEpisodeNumber ?: return null
+        val nextInSeason = seasonEpisodes
+            .filter { it.seasonNumber == s && it.episodeNumber > e }
+            .minByOrNull { it.episodeNumber }
+        if (nextInSeason != null) return nextInSeason
+        val maxSeasons = totalSeasonsCount ?: return null
+        if (s < maxSeasons) {
+            return TvEpisode(
+                seasonNumber = s + 1,
+                episodeNumber = 1,
+                title = "Episode 1",
+            )
+        }
+        return null
+    }
+
+    private fun updateNextEpisodeState() {
+        val next = findNextEpisodeTarget()
+        _uiState.update {
+            it.copy(
+                hasNextEpisode = next != null,
+                nextEpisodeNumber = next?.episodeNumber,
+                nextEpisodeLabel = next?.let { ep -> "S${ep.seasonNumber} E${ep.episodeNumber} • ${ep.title}" },
+            )
+        }
+    }
+
+    fun togglePlayPause() {
+        val player = _playerFlow.value ?: return
+        if (player.isPlaying) player.pause() else player.play()
+    }
+
+    fun seekTo(positionMs: Long) {
+        val player = _playerFlow.value
+        if (_uiState.value.isLive) return
+        val maxDur = player?.duration?.takeIf { it != C.TIME_UNSET && it > 0L } ?: Long.MAX_VALUE
+        val clamped = positionMs.coerceIn(0L, maxDur)
+        player?.seekTo(clamped)
+        lastKnownPositionMs = clamped
+        _uiState.update { it.copy(currentPositionMs = clamped) }
+    }
+
+    fun seekBy(deltaMs: Long) {
+        if (_uiState.value.isLive) return
+        val current = _playerFlow.value?.currentPosition ?: lastKnownPositionMs
+        seekTo(current + deltaMs)
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        _playerFlow.value?.setPlaybackSpeed(clamped)
+        _uiState.update { it.copy(playbackSpeed = clamped) }
+    }
+
+    fun setTemporarySpeedBoost(active: Boolean) {
+        val player = _playerFlow.value ?: return
+        if (_uiState.value.isLive) return
+        val target = if (active) 2.0f else _uiState.value.playbackSpeed
+        player.setPlaybackSpeed(target)
+    }
+
+    fun disableSubtitles() {
+        primaryOverlayCues = emptyList()
+        val player = _playerFlow.value
+        if (player != null) {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .build()
+        }
+        _uiState.update {
+            it.copy(
+                selectedSubtitleLabel = null,
+                primaryOverlayCueText = null,
+            )
+        }
+        viewModelScope.launch { settingsStore?.savePreferredSubtitleLanguage(SubtitleLanguagePreference.OFF) }
+    }
+
+    fun selectEmbeddedSubtitle(option: EmbeddedSubtitleOption) {
+        primaryOverlayCues = emptyList()
+        val player = _playerFlow.value ?: return
+        val groups = player.currentTracks.groups
+        val group = groups.getOrNull(option.groupIndex) ?: return
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+            .build()
+        _uiState.update {
+            it.copy(
+                selectedSubtitleLabel = option.label,
+                primaryOverlayCueText = null,
+            )
+        }
+        val langCode = group.getTrackFormat(option.trackIndex).language
+        if (!langCode.isNullOrBlank()) {
+            val matched = SubtitleLanguagePreference.fromCodeOrDefault(langCode)
+            viewModelScope.launch { settingsStore?.savePreferredSubtitleLanguage(matched) }
+        }
+    }
+
+    fun updateSubtitleSize(size: SubtitleSizeOption) {
+        _uiState.update { it.copy(subtitleStyle = it.subtitleStyle.copy(size = size)) }
+        viewModelScope.launch { settingsStore?.saveSubtitleSize(size) }
+    }
+
+    fun updateSubtitleColor(color: SubtitleColorOption) {
+        _uiState.update { it.copy(subtitleStyle = it.subtitleStyle.copy(color = color)) }
+        viewModelScope.launch { settingsStore?.saveSubtitleColor(color) }
+    }
+
+    fun updateSubtitleBgOpacity(opacity: SubtitleBgOpacityOption) {
+        _uiState.update { it.copy(subtitleStyle = it.subtitleStyle.copy(backgroundOpacity = opacity)) }
+        viewModelScope.launch { settingsStore?.saveSubtitleBgOpacity(opacity) }
+    }
+
+    fun attachLocalSubtitle(uri: Uri, displayName: String) {
+        val playback = resolvedPlayback ?: return
+        val player = _playerFlow.value ?: return
+        val lower = displayName.lowercase()
+        val mimeType = if (lower.endsWith(".vtt")) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP
+
+        val resumePos = player.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = player.playWhenReady
+
+        val localConfig = Media3Item.SubtitleConfiguration.Builder(uri)
+            .setMimeType(mimeType)
+            .setLabel(displayName)
+            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
+            .build()
+
+        activeSubtitleConfigs = activeSubtitleConfigs.filterNot { it.uri == uri } + localConfig
+
+        val updatedMediaItem = Media3Item.Builder()
+            .setUri(Uri.parse(playback.streamUrl))
+            .setMimeType(playback.mimeType)
+            .setSubtitleConfigurations(activeSubtitleConfigs)
+            .build()
+
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
+
+        player.setMediaItem(updatedMediaItem, if (playback.isLive) C.TIME_UNSET else resumePos)
+        player.prepare()
+        player.playWhenReady = wasPlaying
+
+        _uiState.update {
+            it.copy(
+                localSubtitleName = displayName,
+                selectedSubtitleLabel = displayName,
+            )
+        }
+    }
+
+    fun onHostStop(isInPipMode: Boolean, isChangingConfigurations: Boolean) {
+        if (isInPipMode || isChangingConfigurations || _uiState.value.isAudioOnlyBackground) return
+        persistCurrentProgress()
+        releaseExoPlayer()
+        playerReleasedByStop = true
+    }
+
+    fun onHostStart() {
+        if (playerReleasedByStop) {
+            val playback = resolvedPlayback ?: return
+            prepareSingleExoPlayer(playback, startPositionMs = lastKnownPositionMs)
+        }
+    }
+
+    fun onHostDestroy(isChangingConfigurations: Boolean) {
+        if (isChangingConfigurations) return
+        persistCurrentProgress()
+        releaseExoPlayer()
+        playerReleasedByStop = true
+    }
+
+    private fun refreshEmbeddedTracks(tracks: Tracks) {
+        val subtitleOptions = mutableListOf<EmbeddedSubtitleOption>()
+        val audioOptions = mutableListOf<EmbeddedAudioOption>()
+        val videoOptions = mutableListOf<EmbeddedVideoQualityOption>()
+        var selectedSubLabel: String? = null
+
+        tracks.groups.forEachIndexed { groupIndex, group ->
+            when (group.type) {
+                C.TRACK_TYPE_VIDEO -> {
+                    for (trackIndex in 0 until group.length) {
+                        if (!group.isTrackSupported(trackIndex)) continue
+                        val format = group.getTrackFormat(trackIndex)
+                        val height = format.height
+                        if (height <= 0) continue
+                        val bitrateKbps = format.bitrate.takeIf { it > 0 }?.div(1000)
+                        val bitrateSuffix = bitrateKbps?.let { kbps ->
+                            if (kbps >= 1000) {
+                                String.format(Locale.US, " • %.1f Mbps", kbps / 1000.0)
+                            } else {
+                                " • $kbps kbps"
+                            }
+                        }.orEmpty()
+                        videoOptions.add(
+                            EmbeddedVideoQualityOption(
+                                id = "${groupIndex}_$trackIndex",
+                                label = "${height}p$bitrateSuffix",
+                                width = format.width.coerceAtLeast(0),
+                                height = height,
+                                bitrateKbps = bitrateKbps,
+                                groupIndex = groupIndex,
+                                trackIndex = trackIndex,
+                                selected = explicitVideoTrackSelected && group.isTrackSelected(trackIndex),
+                            ),
+                        )
+                    }
+                }
+
+                C.TRACK_TYPE_TEXT -> {
+                    for (trackIndex in 0 until group.length) {
+                        val format = group.getTrackFormat(trackIndex)
+                        val label = format.label
+                            ?: format.language?.uppercase()
+                            ?: "Subtitle ${subtitleOptions.size + 1}"
+                        val isSelected = group.isTrackSelected(trackIndex)
+                        if (isSelected) selectedSubLabel = label
+                        subtitleOptions.add(
+                            EmbeddedSubtitleOption(
+                                id = "${groupIndex}_$trackIndex",
+                                label = label,
+                                groupIndex = groupIndex,
+                                trackIndex = trackIndex,
+                                selected = isSelected,
+                            ),
+                        )
+                    }
+                }
+
+                C.TRACK_TYPE_AUDIO -> {
+                    for (trackIndex in 0 until group.length) {
+                        val format = group.getTrackFormat(trackIndex)
+                        val langCode = format.language
+                        val label = format.label
+                            ?: langCode?.uppercase()
+                            ?: "Audio ${audioOptions.size + 1}"
+                        audioOptions.add(
+                            EmbeddedAudioOption(
+                                id = "${groupIndex}_$trackIndex",
+                                label = label,
+                                languageCode = langCode,
+                                groupIndex = groupIndex,
+                                trackIndex = trackIndex,
+                                selected = group.isTrackSelected(trackIndex),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        val sortedVideoTracks = videoOptions
+            .sortedWith(compareByDescending<EmbeddedVideoQualityOption> { it.height }.thenByDescending { it.bitrateKbps ?: 0 })
+            .distinctBy { it.height }
+
+        if (!appliedInitialAudioTrackPreference &&
+            !source.isAnime &&
+            preferredAudioPref != AudioLanguagePreference.AUTO &&
+            audioOptions.size > 1
+        ) {
+            appliedInitialAudioTrackPreference = true
+            val match = audioOptions.firstOrNull { opt ->
+                preferredAudioPref.matchesLanguage(opt.languageCode) ||
+                    preferredAudioPref.matchesLanguage(opt.label)
+            }
+            if (match != null && !match.selected) {
+                selectEmbeddedAudioTrack(match)
+            }
+        }
+
+        _uiState.update {
+            it.copy(
+                embeddedVideoTracks = sortedVideoTracks,
+                embeddedAudioTracks = audioOptions,
+                embeddedSubtitles = subtitleOptions,
+                selectedSubtitleLabel = selectedSubLabel,
+            )
+        }
+    }
+
+    private fun startTickers() {
+        if (uiTickerJob?.isActive != true) {
+            uiTickerJob = viewModelScope.launch {
+                while (isActive) {
+                    val player = _playerFlow.value
+                    if (player != null) {
+                        val pos = player.currentPosition.coerceAtLeast(0L)
+                        val buffered = player.bufferedPosition.coerceAtLeast(0L)
+                        val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+                            ?: lastKnownDurationMs
+                        lastKnownPositionMs = pos
+                        lastKnownDurationMs = dur
+                        _uiState.update {
+                            it.copy(
+                                currentPositionMs = pos,
+                                bufferedPositionMs = buffered,
+                                durationMs = dur,
+                                activeStreamUrl = resolvedPlayback?.streamUrl,
+                            )
+                        }
+                        if (player.isPlaying) {
+                            evaluateAutoSkipAtPosition(pos)
+                            // A-B Repeat Loop enforcement
+                            val ab = _uiState.value.abRepeat
+                            if (ab.shouldLoopBackToA(pos)) {
+                                ab.pointAMs?.let { player.seekTo(it) }
+                            }
+                        }
+                        // Zero-restart primary & secondary bilingual subtitle cue updates
+                        if (primaryOverlayCues.isNotEmpty() || secondaryOverlayCues.isNotEmpty()) {
+                            updateZeroRestartSubtitleCues(pos)
+                        }
+                        // Sleep Timer countdown
+                        val deadline = sleepTimerDeadlineMs
+                        if (deadline != null) {
+                            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+                            if (remaining == 0L) {
+                                sleepTimerDeadlineMs = null
+                                player.pause()
+                                _uiState.update {
+                                    it.copy(
+                                        sleepTimerOption = SleepTimerOption.OFF,
+                                        sleepTimerRemainingMs = null,
+                                        snackbarMessage = "Sleep timer paused playback",
+                                    )
+                                }
+                            } else {
+                                _uiState.update { it.copy(sleepTimerRemainingMs = remaining) }
+                            }
+                        }
+                    }
+                    delay(500L)
+                }
+            }
+        }
+
+        if (saveProgressJob?.isActive != true) {
+            saveProgressJob = viewModelScope.launch {
+                while (isActive) {
+                    delay(5_000L)
+                    if (_playerFlow.value?.isPlaying == true) {
+                        persistCurrentProgress()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistCurrentProgress(explicitPosMs: Long? = null) {
+        val player = _playerFlow.value
+        val pos = explicitPosMs ?: player?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
+        val dur = player?.duration?.takeIf { it != C.TIME_UNSET && it > 0L }
+            ?: lastKnownDurationMs.takeIf { it > 0L }
+            ?: (mediaItemForLibrary?.durationSeconds?.times(1000L) ?: 0L)
+        lastKnownPositionMs = pos
+        lastKnownDurationMs = dur
+
+        if (source.isAnime) {
+            val repo = animeRepository ?: return
+            val epNum = (currentEpisodeNumber ?: 1).coerceAtLeast(1)
+            viewModelScope.launch {
+                repo.recordEpisodeProgress(
+                    item = animeItemForCollection,
+                    episodeNumber = epNum,
+                    episodeId = currentAnimeEpisodeId,
+                    positionMs = pos,
+                    durationMs = dur,
+                )
+            }
+            return
+        }
+
+        val item = mediaItemForLibrary ?: return
+        val libRepo = libraryRepository ?: return
+        val isFinalEpisode = source.isSeries && findNextEpisodeTarget() == null && seasonEpisodes.isNotEmpty()
+        viewModelScope.launch {
+            libRepo.savePlaybackProgress(
+                item = item,
+                positionMs = pos,
+                durationMs = dur,
+                seasonNumber = currentSeasonNumber,
+                episodeNumber = currentEpisodeNumber,
+                episodeTitle = currentEpisodeTitle,
+                isFinalEpisode = isFinalEpisode,
+            )
+        }
+    }
+
+    private fun releaseExoPlayer() {
+        uiTickerJob?.cancel()
+        saveProgressJob?.cancel()
+        fallbackSubtitleJob?.cancel()
+        skipSegmentsJob?.cancel()
+        undoToastJob?.cancel()
+        audioDspController.release()
+        val player = _playerFlow.value
+        if (OmniAudioSessionBridge.activePlayer === player) {
+            OmniAudioSessionBridge.activePlayer = null
+        }
+        player?.removeListener(playerListener)
+        OmniCodecResourceCoordinator.releaseSession(codecSessionId, player)
+        _playerFlow.value = null
+    }
+
+    override fun onCleared() {
+        persistCurrentProgress()
+        val recRepo = recommendationRepository
+        val pos = lastKnownPositionMs
+        val dur = lastKnownDurationMs
+        if (recRepo != null && !source.isLive && pos > 0L) {
+            val mediaKey = "${source.name}:$exactId"
+            val genresHint = _uiState.value.genres.joinToString(" ")
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                recRepo.recordPlaybackOutcome(
+                    mediaKey = mediaKey,
+                    genresHint = genresHint,
+                    positionMs = pos,
+                    durationMs = dur,
+                )
+            }
+        }
+        watchPartySyncJob?.cancel()
+        onlineSubtitleSearchJob?.cancel()
+        watchPartyEngine.leaveRoom()
+        lanCastBridge.stop()
+        if (_uiState.value.isAudioOnlyBackground) {
+            OmniAudioSessionBridge.stopAudioBackgroundService(appContext)
+        }
+        releaseExoPlayer()
+        super.onCleared()
+    }
+
+    private fun formatPlayerTitle(
+        baseTitle: String,
+        isAnime: Boolean,
+        season: Int?,
+        episode: Int?,
+        episodeTitle: String?,
+    ): String {
+        if (isAnime && episode != null) {
+            return "$baseTitle • Ep $episode"
+        }
+        if (season == null || episode == null) return baseTitle
+        val code = "S${season} E${episode}"
+        return if (!episodeTitle.isNullOrBlank()) "$baseTitle • $code: $episodeTitle" else "$baseTitle • $code"
+    }
+
+    companion object {
+        const val SKIP_INTRO_DELTA_MS = 85_000L
+        const val AUTO_SKIP_UNDO_TOAST_MS = 3_000L
+
+        @Suppress("DEPRECATION")
+        fun isDeviceOnline(context: Context): Boolean {
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val network = cm.activeNetwork ?: return false
+                    val caps = cm.getNetworkCapabilities(network) ?: return false
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                } else {
+                    cm.activeNetworkInfo?.isConnected == true
+                }
+            } catch (_: Exception) {
+                true
+            }
+        }
+    }
+
+    class Factory(
+        private val appContext: Context,
+        private val mediaHttpClient: OkHttpClient,
+        private val playbackResolver: PlaybackResolver?,
+        private val catalogRepository: CatalogRepository?,
+        private val libraryRepository: LibraryRepository?,
+        private val request: PlaybackRequest,
+        private val settingsStore: SecureSettingsStore? = null,
+        private val animeRepository: AnimeRepository? = null,
+        private val offlineDownloadRepository: OfflineDownloadRepository? = null,
+        private val offlineCache: Cache? = null,
+        private val openSubtitlesClient: OpenSubtitlesV3Client? = null,
+        private val stremioAddonProvidersSupplier: (suspend () -> List<StremioAddonProvider>)? = null,
+        private val skipSegmentsRepository: SkipSegmentsRepository? = null,
+        private val onlineSubtitleSearchRepository: OnlineSubtitleSearchRepository? = null,
+        private val recommendationRepository: RecommendationRepository? = null,
+        private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build(),
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T = PlayerViewModel(
+            appContext = appContext,
+            mediaHttpClient = mediaHttpClient,
+            playbackResolver = playbackResolver,
+            catalogRepository = catalogRepository,
+            libraryRepository = libraryRepository,
+            request = request,
+            settingsStore = settingsStore,
+            animeRepository = animeRepository,
+            offlineDownloadRepository = offlineDownloadRepository,
+            offlineCache = offlineCache,
+            openSubtitlesClient = openSubtitlesClient,
+            stremioAddonProvidersSupplier = stremioAddonProvidersSupplier,
+            skipSegmentsRepository = skipSegmentsRepository,
+            onlineSubtitleSearchRepository = onlineSubtitleSearchRepository,
+            recommendationRepository = recommendationRepository,
+            moshi = moshi,
+        ) as T
+    }
+}
