@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -82,6 +83,7 @@ import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.anime.domain.model.AnimeAudioTrack
 import com.example.domain.model.MediaItem
+import com.example.ui.components.PostWatchReactionPrompt
 import com.example.ui.theme.OmniIcons
 import com.example.ui.theme.rememberAmbientWashColor
 import kotlinx.coroutines.delay
@@ -458,9 +460,10 @@ fun PlayerScreen(
                         )
                     }
 
-                    if (state.isResolving || state.isBuffering || state.isRecoveringStream) {
-                        CircularProgressIndicator(
-                            color = MaterialTheme.colorScheme.primary,
+                    if (state.isResolving || state.isBuffering || state.isRecoveringStream || state.isReconnecting) {
+                        PlayerLoadingStatusOverlay(
+                            isReconnecting = state.isReconnecting,
+                            isWakingServer = state.isWakingServer,
                             modifier = Modifier.align(Alignment.Center),
                         )
                     }
@@ -544,6 +547,23 @@ fun PlayerScreen(
                         onSelectUpNextItem = onSelectUpNextItem,
                     )
 
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.showPostWatchReactionPrompt && !isInPipMode && state.error == null && !state.isPlayingTrailer,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 16.dp),
+                    ) {
+                        PostWatchReactionPrompt(
+                            title = state.baseTitle.ifBlank { state.title },
+                            selectedReaction = state.selectedReaction,
+                            onSelectReaction = viewModel::togglePlayerReaction,
+                            onDismiss = viewModel::dismissPostWatchReactionPrompt,
+                            modifier = Modifier.widthIn(max = 460.dp),
+                        )
+                    }
+
                     if (!state.snackbarMessage.isNullOrBlank()) {
                         Surface(
                             color = Color(0xE6141824),
@@ -602,9 +622,10 @@ fun PlayerScreen(
                     )
                 }
 
-                if (state.isResolving || state.isBuffering || state.isRecoveringStream) {
-                    CircularProgressIndicator(
-                        color = MaterialTheme.colorScheme.primary,
+                if (state.isResolving || state.isBuffering || state.isRecoveringStream || state.isReconnecting) {
+                    PlayerLoadingStatusOverlay(
+                        isReconnecting = state.isReconnecting,
+                        isWakingServer = state.isWakingServer,
                         modifier = Modifier.align(Alignment.Center),
                     )
                 }
@@ -771,6 +792,24 @@ fun PlayerScreen(
                             onUndo = viewModel::undoLastAutoSkip,
                         )
                     }
+                }
+
+                AnimatedVisibility(
+                    visible = state.showPostWatchReactionPrompt && !isInPipMode && state.error == null && !state.isPlayingTrailer,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .safeDrawingPadding()
+                        .padding(horizontal = 20.dp, vertical = 80.dp),
+                ) {
+                    PostWatchReactionPrompt(
+                        title = state.baseTitle.ifBlank { state.title },
+                        selectedReaction = state.selectedReaction,
+                        onSelectReaction = viewModel::togglePlayerReaction,
+                        onDismiss = viewModel::dismissPostWatchReactionPrompt,
+                        modifier = Modifier.widthIn(max = 460.dp),
+                    )
                 }
 
                 AnimatedVisibility(
@@ -945,6 +984,8 @@ fun PlayerScreen(
             onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
             onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
             onResetSubtitleOffset = viewModel::resetSubtitleOffset,
+            onAdjustAudioSyncOffset = viewModel::adjustAudioSyncOffset,
+            onResetAudioSyncOffset = viewModel::resetAudioSyncOffset,
             onSelectSubtitleSize = viewModel::updateSubtitleSize,
             onSelectSubtitleColor = viewModel::updateSubtitleColor,
             onSelectSubtitleBgOpacity = viewModel::updateSubtitleBgOpacity,
@@ -1060,6 +1101,45 @@ fun PlayerScreen(
         },
         onCloseSession = onBack,
     )
+}
+
+@Composable
+internal fun PlayerLoadingStatusOverlay(
+    isReconnecting: Boolean,
+    isWakingServer: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        CircularProgressIndicator(
+            color = MaterialTheme.colorScheme.primary,
+        )
+        val statusText = when {
+            isReconnecting -> stringResource(R.string.player_reconnecting_pill)
+            isWakingServer -> stringResource(R.string.player_waking_server_pill)
+            else -> null
+        }
+        if (statusText != null) {
+            Surface(
+                color = Color(0xD90E1120),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                modifier = Modifier.testTag("player_status_pill"),
+            ) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                )
+            }
+        }
+    }
 }
 
 private tailrec fun Context.findHostActivity(): Activity? = when (this) {

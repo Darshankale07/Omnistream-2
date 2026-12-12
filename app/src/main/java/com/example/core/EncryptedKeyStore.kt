@@ -21,6 +21,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+import com.example.anime.domain.model.AnimeAudioTrack
 import com.example.data.remote.DohProviderOption
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.SubtitleLanguagePreference
@@ -288,16 +289,40 @@ class SecureSettingsStore(
     }
 
     val preferredAudioLanguage: Flow<AudioLanguagePreference> = dataStore.data.map { prefs ->
-        AudioLanguagePreference.fromNameOrDefault(prefs[KEY_PREFERRED_AUDIO_LANG])
+        AudioLanguagePreference.fromNameOrDefault(
+            prefs[KEY_MOVIES_SERIES_AUDIO_LANG] ?: prefs[KEY_PREFERRED_AUDIO_LANG],
+        )
     }
+
+    val moviesSeriesAudioLanguage: Flow<AudioLanguagePreference> = preferredAudioLanguage
 
     suspend fun getPreferredAudioLanguage(): AudioLanguagePreference = withContext(Dispatchers.IO) {
         preferredAudioLanguage.first()
     }
 
+    suspend fun getMoviesSeriesAudioLanguage(): AudioLanguagePreference = getPreferredAudioLanguage()
+
     suspend fun savePreferredAudioLanguage(preference: AudioLanguagePreference) = withContext(Dispatchers.IO) {
         dataStore.edit { prefs ->
             prefs[KEY_PREFERRED_AUDIO_LANG] = preference.name
+            prefs[KEY_MOVIES_SERIES_AUDIO_LANG] = preference.name
+        }
+    }
+
+    suspend fun saveMoviesSeriesAudioLanguage(preference: AudioLanguagePreference) =
+        savePreferredAudioLanguage(preference)
+
+    val animeAudioMode: Flow<AnimeAudioTrack> = dataStore.data.map { prefs ->
+        AnimeAudioTrack.fromNameOrDefault(prefs[KEY_ANIME_AUDIO_MODE])
+    }
+
+    suspend fun getAnimeAudioMode(): AnimeAudioTrack = withContext(Dispatchers.IO) {
+        animeAudioMode.first()
+    }
+
+    suspend fun saveAnimeAudioMode(track: AnimeAudioTrack) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs ->
+            prefs[KEY_ANIME_AUDIO_MODE] = track.name
         }
     }
 
@@ -312,6 +337,22 @@ class SecureSettingsStore(
     suspend fun savePreferredSubtitleLanguage(preference: SubtitleLanguagePreference) = withContext(Dispatchers.IO) {
         dataStore.edit { prefs ->
             prefs[KEY_PREFERRED_SUBTITLE_LANG] = preference.name
+        }
+    }
+
+    val audioSyncOffsetMs: Flow<Long> = dataStore.data.map { prefs ->
+        val raw = prefs[KEY_AUDIO_SYNC_OFFSET_MS]?.toLongOrNull() ?: 0L
+        com.example.ui.player.AudioSyncOffsetHelper.clampOffsetMs(raw)
+    }
+
+    suspend fun getAudioSyncOffsetMs(): Long = withContext(Dispatchers.IO) {
+        audioSyncOffsetMs.first()
+    }
+
+    suspend fun saveAudioSyncOffsetMs(offsetMs: Long) = withContext(Dispatchers.IO) {
+        val clamped = com.example.ui.player.AudioSyncOffsetHelper.clampOffsetMs(offsetMs)
+        dataStore.edit { prefs ->
+            prefs[KEY_AUDIO_SYNC_OFFSET_MS] = clamped.toString()
         }
     }
 
@@ -449,6 +490,22 @@ class SecureSettingsStore(
         val allowed = setOf("Auto", "1080p", "720p", "Data Saver")
         val safe = if (quality in allowed) quality else "Auto"
         dataStore.edit { prefs -> prefs[KEY_DEFAULT_VIDEO_QUALITY] = safe }
+    }
+
+    val autoplayNextEpisode: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_AUTOPLAY_NEXT_EPISODE] ?: true
+    }
+
+    suspend fun setAutoplayNextEpisode(enabled: Boolean) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs -> prefs[KEY_AUTOPLAY_NEXT_EPISODE] = enabled }
+    }
+
+    val skipIntroEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_SKIP_INTRO_ENABLED] ?: true
+    }
+
+    suspend fun setSkipIntroEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs -> prefs[KEY_SKIP_INTRO_ENABLED] = enabled }
     }
 
     val parentalLockEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
@@ -640,5 +697,10 @@ class SecureSettingsStore(
         private val KEY_TRAKT_ACCESS_ENCRYPTED = stringPreferencesKey("trakt_access_aes_gcm")
         private val KEY_TRAKT_REFRESH_ENCRYPTED = stringPreferencesKey("trakt_refresh_aes_gcm")
         private val KEY_CUSTOM_M3U_URLS = stringPreferencesKey("custom_m3u_playlist_urls")
+        private val KEY_AUTOPLAY_NEXT_EPISODE = booleanPreferencesKey("autoplay_next_episode")
+        private val KEY_SKIP_INTRO_ENABLED = booleanPreferencesKey("skip_intro_enabled")
+        private val KEY_AUDIO_SYNC_OFFSET_MS = stringPreferencesKey("player_audio_sync_offset_ms")
+        private val KEY_MOVIES_SERIES_AUDIO_LANG = stringPreferencesKey("movies_series_audio_language")
+        private val KEY_ANIME_AUDIO_MODE = stringPreferencesKey("anime_audio_mode")
     }
 }

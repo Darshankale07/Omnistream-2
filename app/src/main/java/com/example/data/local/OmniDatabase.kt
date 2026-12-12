@@ -15,11 +15,13 @@ import com.example.anime.data.local.entity.AnimeFeedCacheEntity
 import com.example.anime.data.local.entity.AnimeStreamCacheEntity
 import com.example.data.local.dao.AiringScheduleCacheDao
 import com.example.data.local.dao.CatalogCacheDao
+import com.example.data.local.dao.ContentReactionDao
 import com.example.data.local.dao.EpisodeProgressDao
 import com.example.data.local.dao.ImdbChartCacheDao
 import com.example.data.local.dao.MediaCollectionDao
 import com.example.data.local.dao.MediaRatingsCacheDao
 import com.example.data.local.dao.MediaStreamCacheDao
+import com.example.data.local.dao.MirrorHealthDao
 import com.example.data.local.dao.OfflineDownloadDao
 import com.example.data.local.dao.PlaybackHistoryDao
 import com.example.data.local.dao.TelemetryEventDao
@@ -27,11 +29,13 @@ import com.example.data.local.dao.WatchAvailabilityCacheDao
 import com.example.data.local.dao.WatchlistDao
 import com.example.data.local.entity.AiringScheduleCacheEntity
 import com.example.data.local.entity.CachedCatalogEntity
+import com.example.data.local.entity.ContentReactionEntity
 import com.example.data.local.entity.EpisodeProgressEntity
 import com.example.data.local.entity.ImdbChartCacheEntity
 import com.example.data.local.entity.MediaCollectionEntity
 import com.example.data.local.entity.MediaRatingsCacheEntity
 import com.example.data.local.entity.MediaStreamCacheEntity
+import com.example.data.local.entity.MirrorHealthEntity
 import com.example.data.local.entity.OfflineDownloadEntity
 import com.example.data.local.entity.PlaybackHistoryEntity
 import com.example.data.local.entity.TelemetryEventEntity
@@ -56,8 +60,10 @@ import com.example.data.local.entity.WatchlistEntity
         AiringScheduleCacheEntity::class,
         OfflineDownloadEntity::class,
         TelemetryEventEntity::class,
+        ContentReactionEntity::class,
+        MirrorHealthEntity::class,
     ],
-    version = 9,
+    version = 10,
     exportSchema = false,
 )
 abstract class OmniDatabase : RoomDatabase() {
@@ -73,6 +79,8 @@ abstract class OmniDatabase : RoomDatabase() {
     abstract fun airingScheduleCacheDao(): AiringScheduleCacheDao
     abstract fun offlineDownloadDao(): OfflineDownloadDao
     abstract fun telemetryEventDao(): TelemetryEventDao
+    abstract fun contentReactionDao(): ContentReactionDao
+    abstract fun mirrorHealthDao(): MirrorHealthDao
 
     abstract fun animeMetadataCacheDao(): AnimeMetadataCacheDao
     abstract fun animeStreamCacheDao(): AnimeStreamCacheDao
@@ -487,6 +495,50 @@ abstract class OmniDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `content_reactions` (
+                        `mediaId` TEXT NOT NULL,
+                        `mediaType` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `reaction` TEXT NOT NULL,
+                        `genresJson` TEXT NOT NULL,
+                        `language` TEXT NOT NULL,
+                        `studioOrCast` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`mediaId`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_content_reactions_reaction_updatedAt` ON `content_reactions` (`reaction`, `updatedAt`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_content_reactions_updatedAt` ON `content_reactions` (`updatedAt`)",
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `mirror_health` (
+                        `hostKey` TEXT NOT NULL,
+                        `pfrScoreEwma` REAL NOT NULL,
+                        `rebufferScoreEwma` REAL NOT NULL,
+                        `rttScoreEwma` REAL NOT NULL,
+                        `healthScore` REAL NOT NULL,
+                        `sampleCount` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`hostKey`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_mirror_health_updatedAt` ON `mirror_health` (`updatedAt`)",
+                )
+            }
+        }
+
         fun build(context: Context): OmniDatabase = Room.databaseBuilder(
             context.applicationContext,
             OmniDatabase::class.java,
@@ -501,6 +553,7 @@ abstract class OmniDatabase : RoomDatabase() {
                 MIGRATION_6_7,
                 MIGRATION_7_8,
                 MIGRATION_8_9,
+                MIGRATION_9_10,
             )
             .build()
     }

@@ -23,6 +23,9 @@ class OfflineDownloadRepository(
     private val offlineDownloadDao: OfflineDownloadDao,
     private val downloadEngine: OmniDownloadEngine,
     moshi: Moshi,
+    private val availableBytesProvider: () -> Long = {
+        StorageSpaceChecker.getAvailableBytes(downloadEngine.downloadDirectory)
+    },
 ) {
     private val localSubsType = Types.newParameterizedType(List::class.java, DownloadedSubtitleTrack::class.java)
     private val localSubsAdapter = moshi.adapter<List<DownloadedSubtitleTrack>>(localSubsType)
@@ -52,9 +55,25 @@ class OfflineDownloadRepository(
             ?: offlineDownloadDao.getCompletedForMedia(anilistId.toString(), null, episodeNumber)?.toDomain()
     }
 
-    suspend fun enqueueDownload(spec: DownloadRequestSpec): OfflineDownloadItem? = withContext(Dispatchers.IO) {
-        downloadEngine.enqueueDownload(spec)?.toDomain()
-    }
+    suspend fun enqueueDownloadChecked(spec: DownloadRequestSpec): DownloadEnqueueResult =
+        withContext(Dispatchers.IO) {
+            val freeBytes = availableBytesProvider()
+            if (!StorageSpaceChecker.hasEnoughStorage(freeBytes)) {
+                return@withContext DownloadEnqueueResult.InsufficientStorage(
+                    availableBytes = freeBytes,
+                    requiredBytes = StorageSpaceChecker.MIN_REQUIRED_FREE_BYTES,
+                )
+            }
+            val saved = downloadEngine.enqueueDownload(spec)?.toDomain()
+            if (saved != null) {
+                DownloadEnqueueResult.Enqueued(saved)
+            } else {
+                DownloadEnqueueResult.Failed
+            }
+        }
+
+    suspend fun enqueueDownload(spec: DownloadRequestSpec): OfflineDownloadItem? =
+        (enqueueDownloadChecked(spec) as? DownloadEnqueueResult.Enqueued)?.item
 
     suspend fun pauseDownload(downloadId: String) = withContext(Dispatchers.IO) {
         downloadEngine.pauseDownload(downloadId)

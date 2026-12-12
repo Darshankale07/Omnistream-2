@@ -14,6 +14,7 @@ import com.example.data.repository.LibraryRepository
 import com.example.data.repository.RecommendationRepository
 import com.example.data.repository.RepoResult
 import com.example.data.repository.SearchCategory
+import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.ContinueWatchingEntry
 import com.example.domain.model.GenreFilterOption
 import com.example.domain.model.HomeSection
@@ -21,6 +22,8 @@ import com.example.domain.model.IptvLanguageFilter
 import com.example.domain.model.LanguageFilterOption
 import com.example.domain.model.MediaCollectionEntry
 import com.example.domain.model.MediaItem
+import com.example.domain.recommendation.BecauseYouLovedRow
+import com.example.domain.recommendation.HybridRecommendationEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -28,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -78,6 +82,8 @@ data class HomeRegionalRowsState(
 data class HomeUiState(
     val heroItems: List<MediaItem> = emptyList(),
     val top10Today: List<MediaItem> = emptyList(),
+    val becauseYouLovedTitle: String? = null,
+    val becauseYouLovedItems: List<MediaItem> = emptyList(),
     val forYouItems: List<MediaItem> = emptyList(),
     val moreDiscoverItems: List<MediaItem> = emptyList(),
     val isLoadingMore: Boolean = false,
@@ -96,12 +102,21 @@ data class HomeUiState(
     val freeToWatch: HomeSectionState = HomeSectionState(isLoading = true),
     val liveTv: HomeSectionState = HomeSectionState(isLoading = true),
     val liveTvLanguageFilter: IptvLanguageFilter = IptvLanguageFilter.ALL,
+    val preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.AUTO,
+    val isFamilyMode: Boolean = false,
     val isRefreshing: Boolean = false,
 )
 
 private data class SectionNetworkStatus(
     val isLoading: Boolean = false,
     val error: FriendlyError? = null,
+)
+
+private data class HomePersonalizationOverlay(
+    val becauseYouLoved: BecauseYouLovedRow?,
+    val notForMeIds: Set<String>,
+    val preferredAudioLanguage: AudioLanguagePreference,
+    val isFamilyMode: Boolean,
 )
 
 private data class HomeDiscoveryOverlay(
@@ -115,6 +130,7 @@ private data class HomeDiscoveryOverlay(
     val moreDiscover: List<MediaItem>,
     val isLoadingMore: Boolean,
     val hasMorePages: Boolean,
+    val personalization: HomePersonalizationOverlay,
 )
 
 class HomeViewModel(
@@ -134,10 +150,12 @@ class HomeViewModel(
     private val liveTvFilteredSectionFlow = MutableStateFlow<HomeSectionState?>(null)
     private val isRefreshingFlow = MutableStateFlow(false)
     private val rankedForYouFlow = MutableStateFlow<List<MediaItem>>(emptyList())
+    private val becauseYouLovedFlow = MutableStateFlow<BecauseYouLovedRow?>(null)
     private val moreDiscoverFlow = MutableStateFlow<List<MediaItem>>(emptyList())
     private val isLoadingMoreFlow = MutableStateFlow(false)
     private val hasMorePagesFlow = MutableStateFlow(true)
     private var nextDiscoverGenreIdx = 0
+    private var becauseYouLovedRotationSeed = 0
     private var filterJob: Job? = null
     private var liveTvFilterJob: Job? = null
 
@@ -215,6 +233,20 @@ class HomeViewModel(
         Triple(forYou, more, loadingMore to hasMore)
     }
 
+    private val personalizationOverlayFlow = combine(
+        becauseYouLovedFlow,
+        recommendationRepository?.observeNotForMeIds() ?: flowOf(emptySet()),
+        settingsStore.moviesSeriesAudioLanguage,
+        settingsStore.parentalLockEnabled,
+    ) { becauseYouLoved, notForMeIds, preferredLang, isFamilyMode ->
+        HomePersonalizationOverlay(
+            becauseYouLoved = if (isFamilyMode) null else becauseYouLoved,
+            notForMeIds = if (isFamilyMode) emptySet() else notForMeIds,
+            preferredAudioLanguage = preferredLang,
+            isFamilyMode = isFamilyMode,
+        )
+    }
+
     private val discoveryOverlayFlow = combine(
         liveTvFilterFlow,
         liveTvFilteredSectionFlow,
@@ -224,8 +256,13 @@ class HomeViewModel(
             animeRepository.observeFeed(AnimeFeedSection.TRENDING),
             savedKeysFlow,
             paginationOverlayFlow,
-        ) { topAnime, savedKeys, paging -> Triple(topAnime, savedKeys, paging) },
-    ) { liveFilter, filteredSection, refreshing, regional, (topAnime, savedKeys, paging) ->
+            personalizationOverlayFlow,
+        ) { topAnime, savedKeys, paging, personalization ->
+            Pair(topAnime to savedKeys, paging to personalization)
+        },
+    ) { liveFilter, filteredSection, refreshing, regional, combinedTail ->
+        val (topAnime, savedKeys) = combinedTail.first
+        val (paging, personalization) = combinedTail.second
         HomeDiscoveryOverlay(
             liveFilter = liveFilter,
             liveFiltered = filteredSection,
@@ -237,6 +274,7 @@ class HomeViewModel(
             moreDiscover = paging.second,
             isLoadingMore = paging.third.first,
             hasMorePages = paging.third.second,
+            personalization = personalization,
         )
     }
 
@@ -247,8 +285,15 @@ class HomeViewModel(
         sectionStatus,
         discoveryOverlayFlow,
     ) { continueWatching, filterState, cached, statusMap, overlay ->
+        val blocked = overlay.personalization.notForMeIds
+        fun List<MediaItem>.withoutHidden(): List<MediaItem> =
+            HybridRecommendationEngine.filterNotForMe(this, blocked)
+
+        fun HomeSectionState.withoutHidden(): HomeSectionState =
+            copy(items = items.withoutHidden())
+
         fun buildSection(section: HomeSection): HomeSectionState {
-            val items = cached[section].orEmpty()
+            val items = cached[section].orEmpty().withoutHidden()
             val status = statusMap[section] ?: SectionNetworkStatus()
             return HomeSectionState(
                 items = items,
@@ -264,7 +309,8 @@ class HomeViewModel(
         } else {
             overlay.liveFiltered
         }
-        val heroPool = (overlay.rankedForYou + trendingState.items + popularState.items)
+        val cleanForYou = overlay.rankedForYou.withoutHidden()
+        val heroPool = (cleanForYou + trendingState.items + popularState.items)
             .distinctBy { it.mediaKey }
             .filter { !it.backdropUrl.isNullOrBlank() || !it.posterUrl.isNullOrBlank() }
         val heroItems = heroPool.take(6)
@@ -273,11 +319,18 @@ class HomeViewModel(
             .distinctBy { it.mediaKey }
             .take(10)
 
+        val becauseRow = overlay.personalization.becauseYouLoved?.let { row ->
+            val cleanItems = row.items.withoutHidden()
+            if (cleanItems.isEmpty()) null else row.copy(items = cleanItems)
+        }
+
         HomeUiState(
             heroItems = heroItems,
             top10Today = top10Today,
-            forYouItems = overlay.rankedForYou,
-            moreDiscoverItems = overlay.moreDiscover,
+            becauseYouLovedTitle = becauseRow?.sourceTitle,
+            becauseYouLovedItems = becauseRow?.items.orEmpty(),
+            forYouItems = cleanForYou,
+            moreDiscoverItems = overlay.moreDiscover.withoutHidden(),
             isLoadingMore = overlay.isLoadingMore,
             hasMorePages = overlay.hasMorePages,
             savedMediaKeys = overlay.savedMediaKeys,
@@ -285,15 +338,17 @@ class HomeViewModel(
             filterState = filterState,
             trending = trendingState,
             popular = popularState,
-            hindiBollywood = overlay.regional.hindiBollywood,
-            southIndianHits = overlay.regional.southIndianHits,
-            hollywood = overlay.regional.hollywood,
-            kDramas = overlay.regional.kDramas,
+            hindiBollywood = overlay.regional.hindiBollywood.withoutHidden(),
+            southIndianHits = overlay.regional.southIndianHits.withoutHidden(),
+            hollywood = overlay.regional.hollywood.withoutHidden(),
+            kDramas = overlay.regional.kDramas.withoutHidden(),
             topAnime = overlay.topAnime,
             imdbTopCharts = imdbState,
             freeToWatch = buildSection(HomeSection.FREE_TO_WATCH),
             liveTv = effectiveLiveTv,
             liveTvLanguageFilter = overlay.liveFilter,
+            preferredAudioLanguage = overlay.personalization.preferredAudioLanguage,
+            isFamilyMode = overlay.personalization.isFamilyMode,
             isRefreshing = overlay.refreshing,
         )
     }.stateIn(
@@ -320,6 +375,21 @@ class HomeViewModel(
                 previousKeyState = hasKey
             }
         }
+        // Recompute personalization & "Because You Loved" whenever reactions, Family Mode, language, or reset changes
+        if (recommendationRepository != null) {
+            viewModelScope.launch {
+                combine(
+                    recommendationRepository.observeAllReactions(),
+                    recommendationRepository.resetVersion,
+                    settingsStore.parentalLockEnabled,
+                    settingsStore.moviesSeriesAudioLanguage,
+                ) { reactions, resetVer, familyMode, lang ->
+                    Triple(reactions.size to reactions.firstOrNull()?.updatedAt, resetVer, familyMode to lang)
+                }.collect {
+                    recomputeForYouRanking()
+                }
+            }
+        }
     }
 
     fun toggleHeroMyList(item: MediaItem) {
@@ -334,6 +404,24 @@ class HomeViewModel(
     fun onMediaItemOpened(item: MediaItem) {
         viewModelScope.launch {
             recommendationRepository?.recordCardDwell(item, dwellMs = 3_000L)
+        }
+    }
+
+    fun removeContinueWatchingItem(item: HomeContinueWatchingItem) {
+        viewModelScope.launch {
+            when (item) {
+                is HomeContinueWatchingItem.Movie -> {
+                    libraryRepository.removeHistoryItem(item.entry.item.mediaKey)
+                    libraryRepository.removeFromCollection(item.entry.item.mediaKey)
+                }
+                is HomeContinueWatchingItem.Series -> {
+                    libraryRepository.removeHistoryItem(item.entry.mediaKey)
+                    libraryRepository.removeFromCollection(item.entry.mediaKey)
+                }
+                is HomeContinueWatchingItem.Anime -> {
+                    animeRepository.removeFromCollection(item.entry.anilistId)
+                }
+            }
         }
     }
 
@@ -384,6 +472,9 @@ class HomeViewModel(
             coreJobs.awaitAll()
             regionalJob.await()
             animeJob.await()
+            if (userInitiated) {
+                becauseYouLovedRotationSeed++
+            }
             recomputeForYouRanking()
             if (filterStateFlow.value.isActive) {
                 loadFilteredCatalog()
@@ -401,10 +492,22 @@ class HomeViewModel(
                 s.imdbTopCharts.items +
                 s.hollywood.items +
                 s.hindiBollywood.items +
+                s.southIndianHits.items +
                 s.kDramas.items
             ).distinctBy { it.mediaKey }
         if (candidates.size >= 4) {
             rankedForYouFlow.value = repo.rankForHome(candidates, limit = 16)
+        } else {
+            rankedForYouFlow.value = emptyList()
+        }
+        becauseYouLovedFlow.value = if (candidates.isNotEmpty()) {
+            repo.buildBecauseYouLoved(
+                candidates = candidates,
+                rotationSeed = becauseYouLovedRotationSeed,
+                limit = 14,
+            )
+        } else {
+            null
         }
     }
 

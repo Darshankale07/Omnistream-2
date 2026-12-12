@@ -1206,6 +1206,182 @@ object OmniIcons {
         }
     }
 
+    val Bell: ImageVector by lazy {
+        icon("Bell") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 22f)
+                curveTo(13.1f, 22f, 14f, 21.1f, 14f, 20f)
+                horizontalLineTo(10f)
+                curveTo(10f, 21.1f, 10.9f, 22f, 12f, 22f)
+                close()
+                moveTo(18f, 16f)
+                verticalLineTo(11f)
+                curveTo(18f, 7.93f, 16.36f, 5.36f, 13.5f, 4.68f)
+                verticalLineTo(4f)
+                curveTo(13.5f, 3.17f, 12.83f, 2.5f, 12f, 2.5f)
+                curveTo(11.17f, 2.5f, 10.5f, 3.17f, 10.5f, 4f)
+                verticalLineTo(4.68f)
+                curveTo(7.63f, 5.36f, 6f, 7.92f, 6f, 11f)
+                verticalLineTo(16f)
+                lineTo(4f, 18f)
+                verticalLineTo(19f)
+                horizontalLineTo(20f)
+                verticalLineTo(18f)
+                close()
+            }
+        }
+    }
+
+    val TvSeries: ImageVector by lazy {
+        icon("TvSeries") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(21f, 4f)
+                horizontalLineTo(3f)
+                curveTo(1.9f, 4f, 1f, 4.9f, 1f, 6f)
+                verticalLineTo(16f)
+                curveTo(1f, 17.1f, 1.9f, 18f, 3f, 18f)
+                horizontalLineTo(8f)
+                verticalLineTo(20f)
+                horizontalLineTo(16f)
+                verticalLineTo(18f)
+                horizontalLineTo(21f)
+                curveTo(22.1f, 18f, 23f, 17.1f, 23f, 16f)
+                verticalLineTo(6f)
+                curveTo(23f, 4.9f, 22.1f, 4f, 21f, 4f)
+                close()
+                moveTo(21f, 16f)
+                horizontalLineTo(3f)
+                verticalLineTo(6f)
+                horizontalLineTo(21f)
+                close()
+                moveTo(9.5f, 8.2f)
+                verticalLineTo(13.8f)
+                lineTo(15.2f, 11f)
+                close()
+            }
+        }
+    }
+
+    val Flame: ImageVector by lazy {
+        icon("Flame") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(13.5f, 2f)
+                curveTo(13.8f, 5.2f, 11.4f, 7.1f, 9.8f, 8.6f)
+                curveTo(7.4f, 10.8f, 6f, 13.1f, 6f, 15.5f)
+                curveTo(6f, 19.1f, 8.7f, 22f, 12.2f, 22f)
+                curveTo(15.9f, 22f, 18.8f, 19f, 18.8f, 15.2f)
+                curveTo(18.8f, 12f, 17.1f, 9.2f, 15.6f, 7.4f)
+                curveTo(15.5f, 9.4f, 14.2f, 10.6f, 12.8f, 10.6f)
+                curveTo(14.3f, 8.6f, 15.2f, 5.4f, 13.5f, 2f)
+                close()
+            }
+        }
+    }
+
+    val MoreGrid: ImageVector by lazy {
+        icon("MoreGrid") {
+            path(fill = SolidColor(Color.Black)) {
+                // 2x2 rounded grid menu icon
+                moveTo(4f, 4f)
+                horizontalLineTo(10f)
+                verticalLineTo(10f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(14f, 4f)
+                horizontalLineTo(20f)
+                verticalLineTo(10f)
+                horizontalLineTo(14f)
+                close()
+                moveTo(4f, 14f)
+                horizontalLineTo(10f)
+                verticalLineTo(20f)
+                horizontalLineTo(4f)
+                close()
+                moveTo(14f, 14f)
+                horizontalLineTo(20f)
+                verticalLineTo(20f)
+                horizontalLineTo(14f)
+                close()
+            }
+        }
+    }
+
+    val InfoCircle: ImageVector by lazy {
+        icon("InfoCircle") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 2f)
+                curveTo(6.48f, 2f, 2f, 6.48f, 2f, 12f)
+                curveTo(2f, 17.52f, 6.48f, 22f, 12f, 22f)
+                curveTo(17.52f, 22f, 22f, 17.52f, 22f, 12f)
+                curveTo(22f, 6.48f, 17.52f, 2f, 12f, 2f)
+                close()
+                moveTo(13f, 17f)
+                horizontalLineTo(11f)
+                verticalLineTo(11f)
+                horizontalLineTo(13f)
+                close()
+                moveTo(13f, 9f)
+                horizontalLineTo(11f)
+                verticalLineTo(7f)
+                horizontalLineTo(13f)
+                close()
+            }
+        }
+    }
+
+    val Palette: ImageVector by lazy {
+        icon("Palette") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 3f)
+                curveTo(7.03f, 3f, 3f, 7.03f, 3f, 12f)
+                curveTo(3f, 16.97f, 7.03f, 21f, 12f, 21f)
+                curveTo(12.83f, 21f, 13.5f, 20.33f, 13.5f, 19.5f)
+                curveTo(13.5f, 19.11f, 13.35f, 18.76f, 13.11f, 18.49f)
+                curveTo(12.88f, 18.23f, 12.73f, 17.88f, 12.73f, 17.5f)
+                curveTo(12.73f, 16.67f, 13.4f, 16f, 14.23f, 16f)
+                horizontalLineTo(16f)
+                curveTo(18.76f, 16f, 21f, 13.76f, 21f, 11f)
+                curveTo(21f, 6.58f, 16.97f, 3f, 12f, 3f)
+                close()
+            }
+        }
+    }
+
+    val Shield: ImageVector by lazy {
+        icon("Shield") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 2f)
+                lineTo(4f, 5f)
+                verticalLineTo(11.09f)
+                curveTo(4f, 16.14f, 7.41f, 20.85f, 12f, 22f)
+                curveTo(16.59f, 20.85f, 20f, 16.14f, 20f, 11.09f)
+                verticalLineTo(5f)
+                close()
+            }
+        }
+    }
+
+    val Language: ImageVector by lazy {
+        icon("Language") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 3f)
+                arcTo(9f, 9f, 0f, true, true, 12f, 21f)
+                arcTo(9f, 9f, 0f, true, true, 12f, 3f)
+                moveTo(3.5f, 12f)
+                horizontalLineTo(20.5f)
+                moveTo(12f, 3f)
+                curveTo(14.8f, 5.8f, 14.8f, 18.2f, 12f, 21f)
+                moveTo(12f, 3f)
+                curveTo(9.2f, 5.8f, 9.2f, 18.2f, 12f, 21f)
+            }
+        }
+    }
+
     private inline fun icon(
         name: String,
         block: ImageVector.Builder.() -> Unit,

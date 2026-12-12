@@ -7,32 +7,33 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-private val PantherGreyColorScheme = darkColorScheme(
-    primary = CinemaWhiteCta,
-    onPrimary = OnCinemaWhiteCta,
+private val MidnightGlassColorScheme = darkColorScheme(
+    primary = BrandElectricBlue,
+    onPrimary = Color.White,
     primaryContainer = CinemaAccentContainer,
     onPrimaryContainer = OnCinemaAccentContainer,
-    secondary = CinemaAccentBlue,
-    onSecondary = OnSignalTeal,
-    secondaryContainer = ColorTokens.IndigoContainer,
-    onSecondaryContainer = OnCinemaAccentContainer,
+    secondary = BrandVividViolet,
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFF231D46),
+    onSecondaryContainer = Color(0xFFEDE9FE),
     tertiary = LiveCoral,
     onTertiary = OnLiveCoral,
     tertiaryContainer = LiveCoralContainer,
     onTertiaryContainer = OnLiveCoralContainer,
-    background = PantherCanvas,
+    background = MidnightCanvas,
     onBackground = TextPrimary,
-    surface = PantherSurface,
+    surface = MidnightSurface,
     onSurface = TextPrimary,
-    surfaceVariant = PantherCard,
+    surfaceVariant = MidnightCardSolid,
     onSurfaceVariant = TextSecondary,
-    surfaceContainerLowest = PantherCanvas,
-    surfaceContainerLow = PantherSurface,
-    surfaceContainer = PantherCard,
-    surfaceContainerHigh = PantherSheet,
-    surfaceContainerHighest = PantherSheet,
+    surfaceContainerLowest = MidnightCanvas,
+    surfaceContainerLow = MidnightSurface,
+    surfaceContainer = MidnightCardSolid,
+    surfaceContainerHigh = MidnightSheet,
+    surfaceContainerHighest = Color(0xFF222640),
     outline = CinemaHairlineStrong,
     outlineVariant = CinemaHairline,
     error = LiveCoral,
@@ -42,14 +43,14 @@ private val PantherGreyColorScheme = darkColorScheme(
 )
 
 private val PureAmoledColorScheme = darkColorScheme(
-    primary = CinemaWhiteCta,
-    onPrimary = OnCinemaWhiteCta,
+    primary = BrandElectricBlue,
+    onPrimary = Color.White,
     primaryContainer = CinemaAccentContainer,
     onPrimaryContainer = OnCinemaAccentContainer,
-    secondary = CinemaAccentBlue,
-    onSecondary = OnSignalTeal,
-    secondaryContainer = ColorTokens.IndigoContainer,
-    onSecondaryContainer = OnCinemaAccentContainer,
+    secondary = BrandVividViolet,
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFF1D183B),
+    onSecondaryContainer = Color(0xFFEDE9FE),
     tertiary = LiveCoral,
     onTertiary = OnLiveCoral,
     tertiaryContainer = LiveCoralContainer,
@@ -64,7 +65,7 @@ private val PureAmoledColorScheme = darkColorScheme(
     surfaceContainerLow = AmoledSurface,
     surfaceContainer = AmoledCard,
     surfaceContainerHigh = AmoledSheet,
-    surfaceContainerHighest = AmoledSheet,
+    surfaceContainerHighest = Color(0xFF1B1F33),
     outline = CinemaHairlineStrong,
     outlineVariant = CinemaHairline,
     error = LiveCoral,
@@ -73,16 +74,12 @@ private val PureAmoledColorScheme = darkColorScheme(
     onErrorContainer = OnLiveCoralContainer,
 )
 
-private object ColorTokens {
-    val IndigoContainer = androidx.compose.ui.graphics.Color(0xFF1F2347)
-}
-
 private val OmniShapes = Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(18.dp),
-    extraLarge = RoundedCornerShape(26.dp),
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 val LocalAmoledBlackEnabled = staticCompositionLocalOf { false }
@@ -92,7 +89,7 @@ fun OmniStreamTheme(
     amoledPureBlack: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val scheme = if (amoledPureBlack) PureAmoledColorScheme else PantherGreyColorScheme
+    val scheme = if (amoledPureBlack) PureAmoledColorScheme else MidnightGlassColorScheme
     CompositionLocalProvider(LocalAmoledBlackEnabled provides amoledPureBlack) {
         MaterialTheme(
             colorScheme = scheme,

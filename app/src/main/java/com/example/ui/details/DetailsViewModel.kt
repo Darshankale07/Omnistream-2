@@ -5,16 +5,21 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.core.FriendlyError
 import com.example.core.SecureSettingsStore
+import com.example.data.download.DownloadEnqueueResult
 import com.example.data.download.DownloadRequestSpec
 import com.example.data.download.OfflineDownloadItem
 import com.example.data.download.OfflineDownloadRepository
+import com.example.data.download.StorageSpaceChecker
+import com.example.data.local.entity.ContentReactionType
 import com.example.data.repository.CatalogRepository
 import com.example.data.repository.LibraryRepository
+import com.example.data.repository.RecommendationRepository
 import com.example.data.repository.RepoResult
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.MediaCollectionEntry
 import com.example.domain.model.MediaCollectionStatus
 import com.example.domain.model.MediaDetails
+import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.model.SubtitleLanguagePreference
@@ -56,6 +61,7 @@ data class DetailsUiState(
     val preferredSubtitleLanguage: SubtitleLanguagePreference = SubtitleLanguagePreference.ENGLISH,
     val downloads: List<OfflineDownloadItem> = emptyList(),
     val downloadSheetState: DownloadSheetUiState = DownloadSheetUiState.Hidden,
+    val selectedReaction: ContentReactionType? = null,
     val snackbarMessage: String? = null,
 )
 
@@ -67,8 +73,10 @@ class DetailsViewModel(
     private val playbackResolver: PlaybackResolver? = null,
     private val settingsStore: SecureSettingsStore? = null,
     private val offlineDownloadRepository: OfflineDownloadRepository? = null,
+    private val recommendationRepository: RecommendationRepository? = null,
 ) : ViewModel() {
 
+    private val mediaKey: String = MediaItem.buildMediaKey(source, exactId)
     private val loadStateFlow = MutableStateFlow<DetailsLoadState>(DetailsLoadState.Loading)
     private val seasonStateFlow = MutableStateFlow(SeasonEpisodesState())
     private val downloadSheetFlow = MutableStateFlow<DownloadSheetUiState>(DownloadSheetUiState.Hidden)
@@ -80,12 +88,13 @@ class DetailsViewModel(
         libraryRepository.observeIsInWatchlist(source, exactId),
         libraryRepository.observeCollectionEntry(source, exactId),
         libraryRepository.observeResumePositionMs(source, exactId),
-    ) { loadState, inWatchlist, collectionEntry, resumePos ->
-        BaseDetailsMeta(loadState, inWatchlist, collectionEntry, resumePos)
+        recommendationRepository?.observeReaction(mediaKey) ?: flowOf(null),
+    ) { loadState, inWatchlist, collectionEntry, resumePos, reaction ->
+        BaseDetailsMeta(loadState, inWatchlist, collectionEntry, resumePos, reaction)
     }
 
     private val languageAndDownloadsFlow = combine(
-        settingsStore?.preferredAudioLanguage ?: flowOf(AudioLanguagePreference.AUTO),
+        settingsStore?.moviesSeriesAudioLanguage ?: flowOf(AudioLanguagePreference.AUTO),
         settingsStore?.preferredSubtitleLanguage ?: flowOf(SubtitleLanguagePreference.ENGLISH),
         offlineDownloadRepository?.observeDownloadsForMedia(exactId) ?: flowOf(emptyList()),
         downloadSheetFlow,
@@ -107,11 +116,12 @@ class DetailsViewModel(
             resumePositionMs = base.resumePos,
             seasonState = seasonState,
             episodeProgress = epProgress,
-            hasInAppStreamAdapter = source.isPlayableInApp,
+            hasInAppStreamAdapter = true,
             preferredAudioLanguage = extra.audio,
             preferredSubtitleLanguage = extra.sub,
             downloads = extra.downloads,
             downloadSheetState = extra.sheet,
+            selectedReaction = base.reaction,
             snackbarMessage = extra.snackbar,
         )
     }.stateIn(
@@ -267,11 +277,15 @@ class DetailsViewModel(
         val repo = offlineDownloadRepository ?: return
         downloadSheetFlow.value = DownloadSheetUiState.Hidden
         viewModelScope.launch {
-            val saved = repo.enqueueDownload(spec)
-            snackbarMessageFlow.value = if (saved != null) {
-                "Download started. Track progress in Library → Downloads."
-            } else {
-                "Could not start download for this stream."
+            snackbarMessageFlow.value = when (val result = repo.enqueueDownloadChecked(spec)) {
+                is DownloadEnqueueResult.Enqueued ->
+                    "Download started. Track progress in Library → Downloads."
+
+                is DownloadEnqueueResult.InsufficientStorage ->
+                    "Low storage (${StorageSpaceChecker.formatFreeMb(result.availableBytes)} MB free) — at least 500 MB free is required."
+
+                DownloadEnqueueResult.Failed ->
+                    "Could not start download for this stream."
             }
         }
     }
@@ -342,11 +356,30 @@ class DetailsViewModel(
         }
     }
 
+    fun toggleReaction(reaction: ContentReactionType) {
+        val repo = recommendationRepository ?: return
+        val details = (loadStateFlow.value as? DetailsLoadState.Success)?.details ?: return
+        val item = details.item
+        val studioOrCast = details.cast.take(3).joinToString(", ") { it.name }
+        viewModelScope.launch {
+            repo.toggleReaction(
+                mediaId = mediaKey,
+                mediaType = if (item.source.isSeries) "SERIES" else "MOVIE",
+                title = item.title,
+                reaction = reaction,
+                genres = details.genres.ifEmpty { item.genreIds.map { it.toString() } },
+                language = item.originalLanguage.orEmpty(),
+                studioOrCast = studioOrCast,
+            )
+        }
+    }
+
     private data class BaseDetailsMeta(
         val loadState: DetailsLoadState,
         val inWatchlist: Boolean,
         val collectionEntry: MediaCollectionEntry?,
         val resumePos: Long,
+        val reaction: ContentReactionType?,
     )
 
     private data class DetailsExtraState(
@@ -365,6 +398,7 @@ class DetailsViewModel(
         private val playbackResolver: PlaybackResolver? = null,
         private val settingsStore: SecureSettingsStore? = null,
         private val offlineDownloadRepository: OfflineDownloadRepository? = null,
+        private val recommendationRepository: RecommendationRepository? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -376,6 +410,7 @@ class DetailsViewModel(
                 playbackResolver = playbackResolver,
                 settingsStore = settingsStore,
                 offlineDownloadRepository = offlineDownloadRepository,
+                recommendationRepository = recommendationRepository,
             ) as T
     }
 }

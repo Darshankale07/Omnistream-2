@@ -120,6 +120,7 @@ class MovieBoxAndDownloadsTest {
                 OmniDatabase.MIGRATION_6_7,
                 OmniDatabase.MIGRATION_7_8,
                 OmniDatabase.MIGRATION_8_9,
+                OmniDatabase.MIGRATION_9_10,
             )
             .allowMainThreadQueries()
             .build()

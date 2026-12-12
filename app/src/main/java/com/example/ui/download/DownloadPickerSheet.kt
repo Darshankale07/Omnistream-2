@@ -53,6 +53,11 @@ import com.example.R
 import com.example.data.download.DownloadPickerOptions
 import com.example.data.download.DownloadRequestSpec
 import com.example.data.download.formatBytes
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.graphics.Color
+import com.example.ui.theme.BrandPrimaryBrush
+import com.example.ui.theme.MidnightSheet
 import com.example.ui.theme.OmniIcons
 
 sealed interface DownloadSheetUiState {
@@ -93,7 +98,7 @@ fun DownloadPickerBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = modalState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        containerColor = MidnightSheet,
         modifier = Modifier.testTag("download_picker_bottom_sheet"),
     ) {
         Column(
@@ -307,68 +312,78 @@ fun DownloadPickerBottomSheet(
                         )
                     }
 
-                    Button(
-                        onClick = {
-                            val effectiveUrl = if (options.audioChoices.size > 1 && !selectedAudio.streamUrl.isNullOrBlank()) {
-                                selectedAudio.streamUrl!!
-                            } else {
-                                selectedQuality.streamUrl
-                            }
-                            val effectiveMime = if (options.audioChoices.size > 1 && !selectedAudio.mimeType.isNullOrBlank()) {
-                                selectedAudio.mimeType!!
-                            } else {
-                                selectedQuality.mimeType
-                            }
-                            val effectiveHeaders = selectedAudio.headers?.takeIf {
-                                it.toRequestProperties().isNotEmpty()
-                            } ?: options.defaultHeaders
-
-                            val spec = DownloadRequestSpec(
-                                mediaId = options.mediaId,
-                                mediaType = options.mediaType,
-                                mediaSource = options.mediaSource,
-                                title = options.title,
-                                season = options.season,
-                                episode = options.episode,
-                                episodeId = options.episodeId,
-                                posterUrl = options.posterUrl,
-                                streamUrl = effectiveUrl,
-                                mimeType = effectiveMime,
-                                qualityLabel = selectedQuality.label,
-                                audioLanguage = selectedAudio.label,
-                                estimatedBytes = selectedQuality.estimatedBytes ?: 0L,
-                                headers = effectiveHeaders,
-                                subtitles = options.subtitles,
-                            )
-
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.POST_NOTIFICATIONS,
-                                ) != PackageManager.PERMISSION_GRANTED
-                            ) {
-                                pendingSpec = spec
-                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                onConfirmDownload(spec)
-                            }
-                        },
-                        shape = RoundedCornerShape(14.dp),
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BrandPrimaryBrush)
+                            .clickable(role = Role.Button) {
+                                val effectiveUrl = if (options.audioChoices.size > 1 && !selectedAudio.streamUrl.isNullOrBlank()) {
+                                    selectedAudio.streamUrl!!
+                                } else {
+                                    selectedQuality.streamUrl
+                                }
+                                val effectiveMime = if (options.audioChoices.size > 1 && !selectedAudio.mimeType.isNullOrBlank()) {
+                                    selectedAudio.mimeType!!
+                                } else {
+                                    selectedQuality.mimeType
+                                }
+                                val effectiveHeaders = selectedAudio.headers?.takeIf {
+                                    it.toRequestProperties().isNotEmpty()
+                                } ?: options.defaultHeaders
+
+                                val spec = DownloadRequestSpec(
+                                    mediaId = options.mediaId,
+                                    mediaType = options.mediaType,
+                                    mediaSource = options.mediaSource,
+                                    title = options.title,
+                                    season = options.season,
+                                    episode = options.episode,
+                                    episodeId = options.episodeId,
+                                    posterUrl = options.posterUrl,
+                                    streamUrl = effectiveUrl,
+                                    mimeType = effectiveMime,
+                                    qualityLabel = selectedQuality.label,
+                                    audioLanguage = selectedAudio.label,
+                                    estimatedBytes = selectedQuality.estimatedBytes ?: 0L,
+                                    headers = effectiveHeaders,
+                                    subtitles = options.subtitles,
+                                )
+
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.POST_NOTIFICATIONS,
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    pendingSpec = spec
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    onConfirmDownload(spec)
+                                }
+                            }
                             .testTag("download_start_confirm_button"),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = OmniIcons.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(R.string.download_start_cta),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = OmniIcons.Download,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.download_start_cta),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))

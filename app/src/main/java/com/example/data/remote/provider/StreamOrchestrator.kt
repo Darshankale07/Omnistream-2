@@ -172,6 +172,7 @@ class StreamOrchestrator(
     private val streamCacheDao: MediaStreamCacheDao,
     moshi: Moshi,
     val circuitBreaker: ProviderCircuitBreaker = ProviderCircuitBreaker(),
+    val mirrorHealthScorer: MirrorHealthScorer = MirrorHealthScorer(),
     private val cacheTtlMs: Long = MediaStreamCoordinator.DEFAULT_STREAM_CACHE_TTL_MS,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
@@ -201,7 +202,11 @@ class StreamOrchestrator(
             return defaultCleanServerMirrors(activeProviderId = activeProviderId)
         }
 
-        return configuredProviders.mapIndexed { index, provider ->
+        val rankedProviders = configuredProviders.sortedByDescending { provider ->
+            mirrorHealthScorer.effectiveHealthScore(provider.providerId, now)
+        }
+
+        return rankedProviders.mapIndexed { index, provider ->
             val snap = circuitBreaker.snapshot(provider.providerId)
             val isActive = !activeProviderId.isNullOrBlank() &&
                 provider.providerId.equals(activeProviderId, ignoreCase = true)
@@ -239,6 +244,7 @@ class StreamOrchestrator(
         }
 
         val now = clock()
+        mirrorHealthScorer.hydrateIfNeeded()
         val safeSeason = if (isSeries) seasonNumber ?: 1 else 0
         val safeEpisode = if (isSeries) episodeNumber ?: 1 else 0
         val cacheKey = buildCacheKey(source, cleanId, safeSeason, safeEpisode)
@@ -326,12 +332,23 @@ class StreamOrchestrator(
             return@withContext PlaybackResolutionResult.Failure(lastFailure)
         }
 
-        // Partition healthy vs cooldown providers: race all healthy mirrors in parallel first.
-        val healthyBatch = remainingProviders.filterNot { circuitBreaker.isCircuitOpen(it.providerId) }
+        // Partition healthy vs cooldown providers, ordering healthy mirrors by EWMA health score
+        // so reliable servers automatically take priority over recently degraded ones.
+        val healthyBatch = remainingProviders
+            .filterNot { circuitBreaker.isCircuitOpen(it.providerId) }
+            .sortedByDescending { mirrorHealthScorer.effectiveHealthScore(it.providerId, now) }
         val cooldownBatch = remainingProviders.filter { circuitBreaker.isCircuitOpen(it.providerId) }
 
         val batches = buildList {
-            if (healthyBatch.isNotEmpty()) add(healthyBatch)
+            if (healthyBatch.isNotEmpty()) {
+                val topScore = mirrorHealthScorer.effectiveHealthScore(healthyBatch.first().providerId, now)
+                val primaryTier = healthyBatch.filter {
+                    topScore - mirrorHealthScorer.effectiveHealthScore(it.providerId, now) < EWMA_TIER_GAP
+                }
+                val secondaryTier = healthyBatch.filterNot { it in primaryTier }
+                if (primaryTier.isNotEmpty()) add(primaryTier)
+                if (secondaryTier.isNotEmpty()) add(secondaryTier)
+            }
             if (cooldownBatch.isNotEmpty()) add(cooldownBatch)
         }
 
@@ -518,6 +535,7 @@ class StreamOrchestrator(
             else -> null
         }
         circuitBreaker.recordFailure(providerId, simulatedStatus)
+        mirrorHealthScorer.recordPlaybackFailure(providerId)
         AppLogger.w(
             "StreamOrchestrator",
             "Provider $providerId failed ($reason); continuing parallel failover",
@@ -536,11 +554,38 @@ class StreamOrchestrator(
         episodeNumber: Int,
         now: Long,
     ): ResolvedPlayback {
-        val adapted = applyPreferredAudioVariant(
-            playback = playback.copy(
-                providerId = playback.providerId ?: provider.providerId,
+        val resolvedProviderId = playback.providerId ?: provider.providerId
+        val rankedQualities = mirrorHealthScorer.orderQualityMirrors(
+            options = playback.availableQualities,
+            fallbackProviderId = resolvedProviderId,
+            nowMs = now,
+        )
+        val bestQuality = rankedQualities.firstOrNull()
+        val withBestMirror = if (bestQuality != null && bestQuality.streamUrl != playback.streamUrl) {
+            val bestHeaders = if (bestQuality.effectiveHeadersMap().isNotEmpty()) bestQuality.headers else playback.headers
+            val bestHeadersMap = if (bestQuality.effectiveHeadersMap().isNotEmpty()) {
+                bestQuality.effectiveHeadersMap()
+            } else {
+                playback.effectiveHeadersMap()
+            }
+            playback.copy(
+                streamUrl = bestQuality.streamUrl,
+                mimeType = bestQuality.mimeType,
+                headers = bestHeaders,
+                requestHeaders = bestHeadersMap,
+                providerId = resolvedProviderId,
                 availableServers = serverIds,
-            ),
+                availableQualities = rankedQualities,
+            )
+        } else {
+            playback.copy(
+                providerId = resolvedProviderId,
+                availableServers = serverIds,
+                availableQualities = rankedQualities,
+            )
+        }
+        val adapted = applyPreferredAudioVariant(
+            playback = withBestMirror,
             preferredAudioLanguage = preferredAudioLanguage,
         )
         cacheResolvedPlayback(
@@ -579,6 +624,7 @@ class StreamOrchestrator(
         val canRetrySame = wasFromCache && !alreadyRetriedSameProvider && !failedProviderId.isNullOrBlank()
         if (!canRetrySame && !failedProviderId.isNullOrBlank()) {
             circuitBreaker.recordFailure(failedProviderId, httpStatusCode ?: 503)
+            mirrorHealthScorer.recordPlaybackFailure(failedProviderId)
         }
 
         val excluded = if (!canRetrySame && !failedProviderId.isNullOrBlank()) {
@@ -613,6 +659,7 @@ class StreamOrchestrator(
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         streamCacheDao.clearAll()
         circuitBreaker.clearAll()
+        mirrorHealthScorer.clearAll()
     }
 
     private fun restoreFromCache(
@@ -740,6 +787,8 @@ class StreamOrchestrator(
     }.getOrDefault(emptyList())
 
     companion object {
+        private const val EWMA_TIER_GAP = 0.12
+
         fun buildCacheKey(
             source: MediaSource,
             exactId: String,

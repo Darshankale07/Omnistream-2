@@ -1,10 +1,18 @@
 package com.example.ui.home
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,23 +31,29 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,8 +69,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.anime.domain.model.AnimeCollectionEntry
 import com.example.anime.domain.model.AnimeItem
-import com.example.core.DurationUtils
 import com.example.data.repository.SearchCategory
+import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.GenreFilterOption
 import com.example.domain.model.HomeSection
 import com.example.domain.model.IptvLanguageFilter
@@ -65,11 +79,29 @@ import com.example.domain.model.MediaCollectionEntry
 import com.example.domain.model.MediaItem
 import com.example.ui.components.FriendlyErrorBanner
 import com.example.ui.components.LiveChannelCard
+import com.example.ui.components.MidnightFloatingHeader
+import com.example.ui.components.MidnightGlassSurface
+import com.example.ui.components.MidnightGradientProgressBar
 import com.example.ui.components.PixelSizedImage
 import com.example.ui.components.PosterCard
 import com.example.ui.components.ShimmerBox
-import com.example.ui.components.Top10PosterCard
-import com.example.ui.theme.CinemaAccentBlue
+import com.example.ui.components.pressScaleClickable
+import com.example.ui.theme.BrandElectricBlue
+import com.example.ui.theme.BrandPrimaryBrush
+import com.example.ui.theme.GlassSpecularBorderBrush
+import com.example.ui.theme.MidnightSheet
+import com.example.ui.theme.OmniIcons
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+
+enum class HomeFeedFilterChip(val labelRes: Int) {
+    ALL(R.string.home_filter_all),
+    MOVIES(R.string.home_filter_movies),
+    SERIES(R.string.home_filter_series),
+    ANIME(R.string.home_filter_anime),
+    LIVE_TV(R.string.home_filter_live_tv),
+    FREE(R.string.home_filter_free),
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,11 +112,25 @@ fun HomeScreen(
     onResumeAnime: (AnimeCollectionEntry) -> Unit,
     onResumeSeries: (MediaCollectionEntry) -> Unit = { onItemClick(it.toMediaItem()) },
     onOpenAnimeDetail: (Int) -> Unit = {},
-    @Suppress("UNUSED_PARAMETER")
     onOpenSettings: () -> Unit = {},
+    onOpenSearch: () -> Unit = {},
+    onOpenAiringAlerts: () -> Unit = {},
+    onOpenMoviesTab: () -> Unit = {},
+    onOpenSeriesTab: () -> Unit = {},
+    onOpenAnimeTab: () -> Unit = {},
+    onOpenLibrary: () -> Unit = {},
+    onOpenLiveTv: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
+    var activeChip by rememberSaveable { mutableStateOf(HomeFeedFilterChip.ALL) }
+    var showFilterSheet by rememberSaveable { mutableStateOf(false) }
+
+    val isHeaderScrolled by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 72
+        }
+    }
 
     val openTrackedItem: (MediaItem) -> Unit = remember(onItemClick, viewModel) {
         { item ->
@@ -93,13 +139,12 @@ fun HomeScreen(
         }
     }
 
-    // Trigger end-of-scroll pagination smoothly when approaching bottom of the feed
     val shouldLoadMore by remember {
         derivedStateOf {
             val layout = listState.layoutInfo
             val total = layout.totalItemsCount
             val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 6 && lastVisible >= total - 2
+            total > 5 && lastVisible >= total - 2
         }
     }
     LaunchedEffect(shouldLoadMore, state.hasMorePages, state.isLoadingMore) {
@@ -108,392 +153,627 @@ fun HomeScreen(
         }
     }
 
-    PullToRefreshBox(
-        isRefreshing = state.isRefreshing,
-        onRefresh = { viewModel.refreshAll(userInitiated = true) },
+    val hindiAndSouthHits = remember(state.hindiBollywood.items, state.southIndianHits.items) {
+        (state.hindiBollywood.items + state.southIndianHits.items).distinctBy { it.mediaKey }
+    }
+    val trendingRanked = remember(state.top10Today, state.trending.items) {
+        state.top10Today.ifEmpty { state.trending.items }
+    }
+    val forYouFeed = remember(state.forYouItems, state.popular.items, state.imdbTopCharts.items) {
+        state.forYouItems.ifEmpty { (state.popular.items + state.imdbTopCharts.items).distinctBy { it.mediaKey } }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .testTag("home_pull_refresh"),
+            .background(MaterialTheme.colorScheme.background),
     ) {
-        LazyColumn(
-            state = listState,
+        PullToRefreshBox(
+            isRefreshing = state.isRefreshing,
+            onRefresh = { viewModel.refreshAll(userInitiated = true) },
             modifier = Modifier
                 .fillMaxSize()
-                .testTag("home_feed_list"),
-            contentPadding = PaddingValues(top = 10.dp, bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
+                .testTag("home_pull_refresh"),
         ) {
-            // Minimalist Cinema Header
-            item(key = "home_header") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("home_feed_list"),
+                contentPadding = PaddingValues(bottom = 36.dp),
+                verticalArrangement = Arrangement.spacedBy(22.dp),
+            ) {
+                // Full-bleed Hero Featured Billboard
+                item(key = "home_hero_carousel") {
+                    HomeHeroBannerCarousel(
+                        items = state.heroItems,
+                        savedMediaKeys = state.savedMediaKeys,
+                        isLoading = state.trending.isLoading && state.heroItems.isEmpty(),
+                        onWatchNow = { hero ->
+                            viewModel.onMediaItemOpened(hero)
+                            if (hero.source.isSeries) onItemClick(hero) else onResumeMovie(hero)
+                        },
+                        onToggleMyList = viewModel::toggleHeroMyList,
+                        onOpenDetails = openTrackedItem,
+                    )
+                }
+
+                // Floating Frosted Category Filter Bar + Filter Modal trigger
+                item(key = "home_category_filter_bar") {
+                    HomeFloatingCategoryBar(
+                        activeChip = activeChip,
+                        hasModalFilters = state.filterState.isActive,
+                        onSelectChip = { chip ->
+                            activeChip = chip
+                            when (chip) {
+                                HomeFeedFilterChip.MOVIES -> viewModel.onFilterCategorySelected(SearchCategory.MOVIES)
+                                HomeFeedFilterChip.SERIES -> viewModel.onFilterCategorySelected(SearchCategory.TV)
+                                else -> Unit
+                            }
+                        },
+                        onOpenFilterSheet = { showFilterSheet = true },
+                    )
+                }
+
+                // Active modal Language/Genre filtered row
+                if (state.filterState.isActive) {
+                    item(key = "section_filtered_discovery") {
+                        val filterSummary = buildList {
+                            if (state.filterState.language != LanguageFilterOption.ALL) {
+                                add(state.filterState.language.label)
+                            }
+                            if (state.filterState.genre != GenreFilterOption.ALL) {
+                                add(state.filterState.genre.label)
+                            }
+                        }.joinToString(" • ")
+
+                        PosterSectionRow(
+                            title = "$filterSummary Picks",
+                            sectionState = state.filterState.section,
+                            onItemClick = openTrackedItem,
+                            onRetry = viewModel::retryFilteredCatalog,
+                            actionLabel = stringResource(R.string.filter_clear),
+                            onActionClick = viewModel::clearFilters,
+                        )
+                    }
+                }
+
+                // Smoothly filtered swimlanes matching active Category Chip
+                val showAll = activeChip == HomeFeedFilterChip.ALL
+
+                // 1. Trending Now (2:3 posters with flame rank pill #1, #2, #3...)
+                if (showAll || activeChip == HomeFeedFilterChip.MOVIES || activeChip == HomeFeedFilterChip.SERIES) {
+                    item(key = "section_trending") {
+                        AnimatedContent(
+                            targetState = activeChip,
+                            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                            label = "trending_filter_anim",
+                        ) { chip ->
+                            val filtered = remember(trendingRanked, state.trending.items, chip) {
+                                val base = trendingRanked.ifEmpty { state.trending.items }
+                                when (chip) {
+                                    HomeFeedFilterChip.MOVIES -> base.filter { it.source.isMovie }.ifEmpty { base }
+                                    HomeFeedFilterChip.SERIES -> base.filter { it.source.isSeries }.ifEmpty { state.kDramas.items }
+                                    else -> base
+                                }
+                            }
+                            PosterSectionRow(
+                                title = stringResource(R.string.home_section_trending),
+                                sectionState = HomeSectionState(
+                                    items = filtered,
+                                    isLoading = state.trending.isLoading && filtered.isEmpty(),
+                                    error = state.trending.error,
+                                ),
+                                showRankBadges = true,
+                                onItemClick = openTrackedItem,
+                                onRetry = { viewModel.refreshSection(HomeSection.TRENDING) },
+                                actionLabel = stringResource(R.string.home_see_all),
+                                onActionClick = if (chip == HomeFeedFilterChip.SERIES) onOpenSeriesTab else onOpenMoviesTab,
+                            )
+                        }
+                    }
+                }
+
+                // 2. Continue Watching (Wide frosted snapping cards)
+                if (state.continueWatching.isNotEmpty() && (showAll || activeChip in setOf(HomeFeedFilterChip.MOVIES, HomeFeedFilterChip.SERIES, HomeFeedFilterChip.ANIME))) {
+                    item(key = "section_continue_watching") {
+                        ContinueWatchingSectionRow(
+                            items = state.continueWatching,
+                            onResumeMovie = onResumeMovie,
+                            onResumeSeries = onResumeSeries,
+                            onResumeAnime = onResumeAnime,
+                            onOpenDetails = openTrackedItem,
+                            onOpenAnimeDetail = onOpenAnimeDetail,
+                            onRemoveItem = viewModel::removeContinueWatchingItem,
+                            onSeeAll = onOpenLibrary,
+                        )
+                    }
+                }
+
+                // 2.5. Dynamic "Because You Loved [Title]" row (hidden in Family Mode or when empty)
+                val becauseTitle = state.becauseYouLovedTitle
+                if (!state.isFamilyMode &&
+                    !becauseTitle.isNullOrBlank() &&
+                    state.becauseYouLovedItems.isNotEmpty() &&
+                    (showAll || activeChip == HomeFeedFilterChip.MOVIES || activeChip == HomeFeedFilterChip.SERIES)
                 ) {
-                    Text(
-                        text = stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                }
-            }
-
-            // Cinema Swipeable Hero Billboard with 14% Palette Ambient Wash
-            item(key = "home_hero_carousel") {
-                HomeHeroBannerCarousel(
-                    items = state.heroItems,
-                    savedMediaKeys = state.savedMediaKeys,
-                    isLoading = state.trending.isLoading && state.heroItems.isEmpty(),
-                    onWatchNow = { hero ->
-                        viewModel.onMediaItemOpened(hero)
-                        if (hero.source.isSeries) onItemClick(hero) else onResumeMovie(hero)
-                    },
-                    onToggleMyList = viewModel::toggleHeroMyList,
-                    onOpenDetails = openTrackedItem,
-                )
-            }
-
-            // 16:9 Continue Watching Cards
-            if (state.continueWatching.isNotEmpty()) {
-                item(key = "section_continue_watching") {
-                    ContinueWatchingSectionRow(
-                        items = state.continueWatching,
-                        onResumeMovie = onResumeMovie,
-                        onResumeSeries = onResumeSeries,
-                        onResumeAnime = onResumeAnime,
-                    )
-                }
-            }
-
-            // Top 10 Today with Outlined Rank Numerals
-            if (state.top10Today.isNotEmpty()) {
-                item(key = "section_top_10") {
-                    Top10SectionRow(
-                        title = stringResource(R.string.home_section_top_10),
-                        items = state.top10Today,
-                        onItemClick = openTrackedItem,
-                    )
-                }
-            }
-
-            // Personalized "Picked For You" (powered invisibly by hybrid recommender)
-            if (state.forYouItems.isNotEmpty()) {
-                item(key = "section_for_you") {
-                    PosterSectionRow(
-                        title = stringResource(R.string.home_section_for_you),
-                        sectionState = HomeSectionState(items = state.forYouItems, isLoading = false),
-                        onItemClick = openTrackedItem,
-                        onRetry = { viewModel.refreshAll(userInitiated = true) },
-                    )
-                }
-            }
-
-            // Quick Language & Genre Filter Bar
-            item(key = "home_quick_filters") {
-                HomeQuickFilterBar(
-                    filterState = state.filterState,
-                    onCategorySelected = viewModel::onFilterCategorySelected,
-                    onLanguageSelected = viewModel::onLanguageSelected,
-                    onGenreSelected = viewModel::onGenreSelected,
-                    onClearFilters = viewModel::clearFilters,
-                )
-            }
-
-            // Filtered Discovery Row
-            if (state.filterState.isActive) {
-                item(key = "section_filtered_discovery") {
-                    val categoryLabel = if (state.filterState.category == SearchCategory.TV) {
-                        stringResource(R.string.search_tab_tv)
-                    } else {
-                        stringResource(R.string.search_tab_movies)
+                    item(key = "section_because_you_loved") {
+                        PosterSectionRow(
+                            title = stringResource(R.string.home_section_because_you_loved, becauseTitle),
+                            sectionState = HomeSectionState(
+                                items = state.becauseYouLovedItems,
+                                isLoading = false,
+                            ),
+                            onItemClick = openTrackedItem,
+                            onRetry = { viewModel.refreshAll(userInitiated = true) },
+                            modifier = Modifier.testTag("home_because_you_loved_row"),
+                        )
                     }
-                    val filterSummary = buildList {
-                        if (state.filterState.language != LanguageFilterOption.ALL) {
-                            add(state.filterState.language.label)
-                        }
-                        if (state.filterState.genre != GenreFilterOption.ALL) {
-                            add(state.filterState.genre.label)
-                        }
-                    }.joinToString(" • ")
-
-                    PosterSectionRow(
-                        title = "$filterSummary $categoryLabel",
-                        sectionState = state.filterState.section,
-                        onItemClick = openTrackedItem,
-                        onRetry = viewModel::retryFilteredCatalog,
-                    )
                 }
-            }
 
-            // Trending Now
-            item(key = "section_trending") {
-                PosterSectionRow(
-                    title = stringResource(R.string.home_section_trending),
-                    sectionState = state.trending,
-                    onItemClick = openTrackedItem,
-                    onRetry = { viewModel.refreshSection(HomeSection.TRENDING) },
+                // Subtly promote matching regional language row when user prefers Hindi/South Indian/Korean/Japanese audio
+                val prioritizeIndianRow = showAll && state.preferredAudioLanguage in setOf(
+                    AudioLanguagePreference.HINDI,
+                    AudioLanguagePreference.TAMIL,
+                    AudioLanguagePreference.TELUGU,
+                    AudioLanguagePreference.MALAYALAM,
+                    AudioLanguagePreference.KANNADA,
                 )
-            }
+                val prioritizeKoreanRow = showAll && state.preferredAudioLanguage == AudioLanguagePreference.KOREAN
+                val prioritizeJapaneseRow = showAll && state.preferredAudioLanguage == AudioLanguagePreference.JAPANESE
 
-            // Hindi & Bollywood
-            if (state.hindiBollywood.items.isNotEmpty() || state.hindiBollywood.isLoading) {
-                item(key = "section_hindi_bollywood") {
-                    PosterSectionRow(
-                        title = stringResource(R.string.home_section_hindi_bollywood),
-                        sectionState = state.hindiBollywood,
-                        onItemClick = openTrackedItem,
-                        onRetry = viewModel::refreshRegionalRows,
-                    )
-                }
-            }
-
-            // South Indian Hits
-            if (state.southIndianHits.items.isNotEmpty() || state.southIndianHits.isLoading) {
-                item(key = "section_south_indian") {
-                    PosterSectionRow(
-                        title = stringResource(R.string.home_section_south_indian),
-                        sectionState = state.southIndianHits,
-                        onItemClick = openTrackedItem,
-                        onRetry = viewModel::refreshRegionalRows,
-                    )
-                }
-            }
-
-            // Hollywood
-            if (state.hollywood.items.isNotEmpty() || state.hollywood.isLoading) {
-                item(key = "section_hollywood") {
-                    PosterSectionRow(
-                        title = stringResource(R.string.home_section_hollywood),
-                        sectionState = state.hollywood,
-                        onItemClick = openTrackedItem,
-                        onRetry = viewModel::refreshRegionalRows,
-                    )
-                }
-            }
-
-            // K-Dramas
-            if (state.kDramas.items.isNotEmpty() || state.kDramas.isLoading) {
-                item(key = "section_kdramas") {
-                    PosterSectionRow(
-                        title = stringResource(R.string.home_section_kdramas),
-                        sectionState = state.kDramas,
-                        onItemClick = openTrackedItem,
-                        onRetry = viewModel::refreshRegionalRows,
-                    )
-                }
-            }
-
-            // Top Anime
-            if (state.topAnime.isNotEmpty()) {
-                item(key = "section_top_anime") {
-                    TopAnimeSectionRow(
-                        title = stringResource(R.string.home_section_top_anime),
-                        items = state.topAnime,
-                        onAnimeClick = { onOpenAnimeDetail(it.anilistId) },
-                    )
-                }
-            }
-
-            // Acclaimed Classics / Top Rated
-            item(key = "section_imdb_top_charts") {
-                PosterSectionRow(
-                    title = stringResource(R.string.home_section_imdb_top_charts),
-                    sectionState = state.imdbTopCharts,
-                    onItemClick = openTrackedItem,
-                    onRetry = { viewModel.refreshSection(HomeSection.IMDB_TOP_CHARTS) },
-                )
-            }
-
-            // Free Classics (preserving exact key "section_free" for tests)
-            item(key = "section_free") {
-                PosterSectionRow(
-                    title = stringResource(R.string.home_section_free_archive),
-                    sectionState = state.freeToWatch,
-                    onItemClick = openTrackedItem,
-                    onRetry = { viewModel.refreshSection(HomeSection.FREE_TO_WATCH) },
-                )
-            }
-
-            // Live TV Channels
-            item(key = "section_live") {
-                LiveTvSectionRow(
-                    title = stringResource(R.string.home_section_live_iptv),
-                    sectionState = state.liveTv,
-                    selectedLanguageFilter = state.liveTvLanguageFilter,
-                    onLanguageFilterSelected = viewModel::onLiveTvLanguageSelected,
-                    onItemClick = openTrackedItem,
-                    onRetry = { viewModel.refreshSection(HomeSection.LIVE_TV) },
-                )
-            }
-
-            // Paginated "More to Explore"
-            if (state.moreDiscoverItems.isNotEmpty()) {
-                item(key = "section_more_discover") {
-                    PosterSectionRow(
-                        title = stringResource(R.string.home_section_more_discover),
-                        sectionState = HomeSectionState(items = state.moreDiscoverItems, isLoading = false),
-                        onItemClick = openTrackedItem,
-                        onRetry = viewModel::loadMoreCatalog,
-                    )
-                }
-            }
-
-            // End-of-scroll loading footer
-            if (state.isLoadingMore) {
-                item(key = "home_pagination_footer") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 12.dp)
-                            .testTag("home_loading_more"),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = CinemaAccentBlue,
+                if (prioritizeIndianRow && (hindiAndSouthHits.isNotEmpty() || state.hindiBollywood.isLoading)) {
+                    item(key = "section_hindi_south_hits") {
+                        PosterSectionRow(
+                            title = "Hindi & South Indian Hits",
+                            sectionState = HomeSectionState(
+                                items = hindiAndSouthHits,
+                                isLoading = state.hindiBollywood.isLoading && hindiAndSouthHits.isEmpty(),
+                                error = state.hindiBollywood.error,
+                            ),
+                            onItemClick = openTrackedItem,
+                            onRetry = viewModel::refreshRegionalRows,
+                            actionLabel = stringResource(R.string.home_see_all),
+                            onActionClick = onOpenMoviesTab,
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = stringResource(R.string.home_loading_more),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    }
+                } else if (prioritizeKoreanRow && state.kDramas.items.isNotEmpty()) {
+                    item(key = "section_kdramas") {
+                        PosterSectionRow(
+                            title = stringResource(R.string.home_section_kdramas),
+                            sectionState = state.kDramas,
+                            onItemClick = openTrackedItem,
+                            onRetry = viewModel::refreshRegionalRows,
+                            actionLabel = stringResource(R.string.home_see_all),
+                            onActionClick = onOpenSeriesTab,
                         )
+                    }
+                } else if (prioritizeJapaneseRow && state.topAnime.isNotEmpty()) {
+                    item(key = "section_top_anime") {
+                        TopAnimeSectionRow(
+                            title = "Popular Anime",
+                            items = state.topAnime,
+                            onAnimeClick = { onOpenAnimeDetail(it.anilistId) },
+                            onSeeAll = onOpenAnimeTab,
+                        )
+                    }
+                }
+
+                // 3. For You (Clean borderless 2:3 vertical posters)
+                if ((showAll || activeChip == HomeFeedFilterChip.MOVIES || activeChip == HomeFeedFilterChip.SERIES) &&
+                    (forYouFeed.isNotEmpty() || state.popular.isLoading)
+                ) {
+                    item(key = "section_for_you") {
+                        val itemsForTab = remember(forYouFeed, activeChip) {
+                            when (activeChip) {
+                                HomeFeedFilterChip.MOVIES -> forYouFeed.filter { it.source.isMovie }.ifEmpty { forYouFeed }
+                                HomeFeedFilterChip.SERIES -> forYouFeed.filter { it.source.isSeries }.ifEmpty { state.kDramas.items }
+                                else -> forYouFeed
+                            }
+                        }
+                        PosterSectionRow(
+                            title = stringResource(R.string.home_section_for_you),
+                            sectionState = HomeSectionState(
+                                items = itemsForTab,
+                                isLoading = state.popular.isLoading && itemsForTab.isEmpty(),
+                                error = state.popular.error,
+                            ),
+                            onItemClick = openTrackedItem,
+                            onRetry = { viewModel.refreshAll(userInitiated = true) },
+                            actionLabel = stringResource(R.string.home_see_all),
+                            onActionClick = onOpenMoviesTab,
+                        )
+                    }
+                }
+
+                // 4. Hindi & South Indian Hits
+                if (!prioritizeIndianRow &&
+                    (showAll || activeChip == HomeFeedFilterChip.MOVIES) &&
+                    (hindiAndSouthHits.isNotEmpty() || state.hindiBollywood.isLoading)
+                ) {
+                    item(key = "section_hindi_south_hits") {
+                        PosterSectionRow(
+                            title = "Hindi & South Indian Hits",
+                            sectionState = HomeSectionState(
+                                items = hindiAndSouthHits,
+                                isLoading = state.hindiBollywood.isLoading && hindiAndSouthHits.isEmpty(),
+                                error = state.hindiBollywood.error,
+                            ),
+                            onItemClick = openTrackedItem,
+                            onRetry = viewModel::refreshRegionalRows,
+                            actionLabel = stringResource(R.string.home_see_all),
+                            onActionClick = onOpenMoviesTab,
+                        )
+                    }
+                }
+
+                // K-Dramas / Series Highlights when on Series chip or All
+                if (!prioritizeKoreanRow &&
+                    (showAll || activeChip == HomeFeedFilterChip.SERIES) &&
+                    state.kDramas.items.isNotEmpty()
+                ) {
+                    item(key = "section_kdramas") {
+                        PosterSectionRow(
+                            title = stringResource(R.string.home_section_kdramas),
+                            sectionState = state.kDramas,
+                            onItemClick = openTrackedItem,
+                            onRetry = viewModel::refreshRegionalRows,
+                            actionLabel = stringResource(R.string.home_see_all),
+                            onActionClick = onOpenSeriesTab,
+                        )
+                    }
+                }
+
+                // 5. Popular Anime
+                if (!prioritizeJapaneseRow &&
+                    (showAll || activeChip == HomeFeedFilterChip.ANIME) &&
+                    state.topAnime.isNotEmpty()
+                ) {
+                    item(key = "section_top_anime") {
+                        TopAnimeSectionRow(
+                            title = "Popular Anime",
+                            items = state.topAnime,
+                            onAnimeClick = { onOpenAnimeDetail(it.anilistId) },
+                            onSeeAll = onOpenAnimeTab,
+                        )
+                    }
+                }
+
+                // 6. Free to Watch (Archive.org) — keep exact key "section_free" for UI tests
+                if (showAll || activeChip == HomeFeedFilterChip.FREE || activeChip == HomeFeedFilterChip.MOVIES) {
+                    item(key = "section_free") {
+                        PosterSectionRow(
+                            title = stringResource(R.string.home_section_free),
+                            sectionState = state.freeToWatch,
+                            onItemClick = openTrackedItem,
+                            onRetry = { viewModel.refreshSection(HomeSection.FREE_TO_WATCH) },
+                            actionLabel = stringResource(R.string.home_see_all),
+                            onActionClick = onOpenSearch,
+                        )
+                    }
+                }
+
+                // 7. Live TV (IPTV-org)
+                if (showAll || activeChip == HomeFeedFilterChip.LIVE_TV) {
+                    item(key = "section_live") {
+                        LiveTvSectionRow(
+                            title = stringResource(R.string.home_section_live_iptv),
+                            sectionState = state.liveTv,
+                            selectedLanguageFilter = state.liveTvLanguageFilter,
+                            onLanguageFilterSelected = viewModel::onLiveTvLanguageSelected,
+                            onItemClick = openTrackedItem,
+                            onRetry = { viewModel.refreshSection(HomeSection.LIVE_TV) },
+                            onSeeAll = onOpenLiveTv,
+                        )
+                    }
+                }
+
+                // Paginated "More to Explore"
+                if (showAll && state.moreDiscoverItems.isNotEmpty()) {
+                    item(key = "section_more_discover") {
+                        PosterSectionRow(
+                            title = stringResource(R.string.home_section_more_discover),
+                            sectionState = HomeSectionState(items = state.moreDiscoverItems, isLoading = false),
+                            onItemClick = openTrackedItem,
+                            onRetry = viewModel::loadMoreCatalog,
+                        )
+                    }
+                }
+
+                if (showAll && state.isLoadingMore) {
+                    item(key = "home_pagination_footer") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp)
+                                .testTag("home_loading_more"),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = BrandElectricBlue,
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = stringResource(R.string.home_loading_more),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextSecondary,
+                            )
+                        }
                     }
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun Top10SectionRow(
-    title: String,
-    items: List<MediaItem>,
-    onItemClick: (MediaItem) -> Unit,
-) {
-    Column(
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier.testTag("home_top10_section"),
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 18.dp),
+        // Scroll-aware Floating Midnight Glass Top Header
+        MidnightFloatingHeader(
+            isScrolled = isHeaderScrolled,
+            onOpenSearch = onOpenSearch,
+            onOpenAiringAlerts = onOpenAiringAlerts,
+            onOpenProfileMore = onOpenSettings,
+            modifier = Modifier.align(Alignment.TopCenter),
         )
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+    }
+
+    if (showFilterSheet) {
+        HomeLanguageGenreFilterSheet(
+            filterState = state.filterState,
+            onCategorySelected = viewModel::onFilterCategorySelected,
+            onLanguageSelected = viewModel::onLanguageSelected,
+            onGenreSelected = viewModel::onGenreSelected,
+            onClearFilters = viewModel::clearFilters,
+            onDismiss = { showFilterSheet = false },
+        )
+    }
+}
+
+@Composable
+private fun HomeFloatingCategoryBar(
+    activeChip: HomeFeedFilterChip,
+    hasModalFilters: Boolean,
+    onSelectChip: (HomeFeedFilterChip) -> Unit,
+    onOpenFilterSheet: () -> Unit,
+) {
+    MidnightGlassSurface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .testTag("home_quick_filters"),
+        shape = RoundedCornerShape(999.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            itemsIndexed(
-                items = items.take(10),
-                key = { _, item -> "top10_${item.mediaKey}" },
-            ) { index, item ->
-                Top10PosterCard(
-                    rank = index + 1,
-                    item = item,
-                    onClick = { onItemClick(item) },
+            LazyRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(end = 6.dp),
+            ) {
+                items(HomeFeedFilterChip.entries, key = { it.name }) { chip ->
+                    val selected = activeChip == chip
+                    val pillShape = RoundedCornerShape(999.dp)
+                    Box(
+                        modifier = Modifier
+                            .clip(pillShape)
+                            .then(
+                                if (selected) {
+                                    Modifier.background(BrandPrimaryBrush)
+                                } else {
+                                    Modifier.background(Color.Transparent)
+                                },
+                            )
+                            .pressScaleClickable(role = Role.Tab) { onSelectChip(chip) }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .testTag("home_chip_${chip.name.lowercase()}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(chip.labelRes),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) Color.White else TextSecondary,
+                        )
+                    }
+                }
+            }
+
+            // Trailing Filter Icon Button (48.dp touch target)
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (hasModalFilters) BrandElectricBlue.copy(alpha = 0.25f) else Color(0x80191C30),
+                    )
+                    .border(1.dp, GlassSpecularBorderBrush, CircleShape)
+                    .pressScaleClickable(onClick = onOpenFilterSheet)
+                    .testTag("home_filter_sheet_button"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = OmniIcons.Tune,
+                    contentDescription = stringResource(R.string.home_filter_sheet_title),
+                    tint = if (hasModalFilters) BrandElectricBlue else TextPrimary,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun HomeQuickFilterBar(
+private fun HomeLanguageGenreFilterSheet(
     filterState: HomeFilterState,
     onCategorySelected: (SearchCategory) -> Unit,
     onLanguageSelected: (LanguageFilterOption) -> Unit,
     onGenreSelected: (GenreFilterOption) -> Unit,
     onClearFilters: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
-    val chipColors = FilterChipDefaults.filterChipColors(
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        selectedContainerColor = MaterialTheme.colorScheme.primary,
-        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-    )
-    Column(
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.testTag("home_quick_filters"),
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MidnightSheet,
+        contentColor = TextPrimary,
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = filterState.category == SearchCategory.MOVIES,
-                    onClick = { onCategorySelected(SearchCategory.MOVIES) },
-                    label = { Text(stringResource(R.string.search_tab_movies)) },
-                    colors = chipColors,
-                    border = null,
-                    modifier = Modifier.testTag("home_filter_cat_movies"),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.home_filter_sheet_title),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
                 )
-                FilterChip(
-                    selected = filterState.category == SearchCategory.TV,
-                    onClick = { onCategorySelected(SearchCategory.TV) },
-                    label = { Text(stringResource(R.string.search_tab_tv)) },
-                    colors = chipColors,
-                    border = null,
-                    modifier = Modifier.testTag("home_filter_cat_tv"),
-                )
-            }
-            if (filterState.isActive) {
-                TextButton(
-                    onClick = onClearFilters,
-                    modifier = Modifier.testTag("home_clear_filters_button"),
-                ) {
-                    Text(stringResource(R.string.filter_clear))
+                if (filterState.isActive) {
+                    TextButton(
+                        onClick = onClearFilters,
+                        modifier = Modifier.testTag("home_clear_filters_button"),
+                    ) {
+                        Text(stringResource(R.string.filter_clear), color = BrandElectricBlue)
+                    }
                 }
             }
-        }
 
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.testTag("home_language_chips"),
-        ) {
-            items(
-                items = LanguageFilterOption.entries.filter { it != LanguageFilterOption.ALL },
-                key = { "home_lang_${it.name}" },
-            ) { option ->
-                FilterChip(
-                    selected = filterState.language == option,
-                    onClick = { onLanguageSelected(option) },
-                    label = { Text(option.label) },
-                    colors = chipColors,
-                    border = null,
-                    modifier = Modifier.testTag("home_lang_${option.name.lowercase()}"),
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MidnightSheetChip(
+                    label = stringResource(R.string.search_tab_movies),
+                    selected = filterState.category == SearchCategory.MOVIES,
+                    onClick = { onCategorySelected(SearchCategory.MOVIES) },
+                    testTag = "home_filter_cat_movies",
+                )
+                MidnightSheetChip(
+                    label = stringResource(R.string.search_tab_tv),
+                    selected = filterState.category == SearchCategory.TV,
+                    onClick = { onCategorySelected(SearchCategory.TV) },
+                    testTag = "home_filter_cat_tv",
                 )
             }
-        }
 
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.testTag("home_genre_chips"),
-        ) {
-            items(
-                items = GenreFilterOption.entries.filter { it != GenreFilterOption.ALL },
-                key = { "home_genre_${it.name}" },
-            ) { option ->
-                FilterChip(
-                    selected = filterState.genre == option,
-                    onClick = { onGenreSelected(option) },
-                    label = { Text(option.label) },
-                    colors = chipColors,
-                    border = null,
-                    modifier = Modifier.testTag("home_genre_${option.name.lowercase()}"),
+            Text(
+                text = "Language",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextSecondary,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.testTag("home_language_chips"),
+            ) {
+                LanguageFilterOption.entries
+                    .filter { it != LanguageFilterOption.ALL }
+                    .forEach { lang ->
+                        MidnightSheetChip(
+                            label = lang.label,
+                            selected = filterState.language == lang,
+                            onClick = { onLanguageSelected(lang) },
+                            testTag = "home_lang_${lang.name.lowercase()}",
+                        )
+                    }
+            }
+
+            Text(
+                text = "Genre",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextSecondary,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.testTag("home_genre_chips"),
+            ) {
+                GenreFilterOption.entries
+                    .filter { it != GenreFilterOption.ALL }
+                    .forEach { genre ->
+                        MidnightSheetChip(
+                            label = genre.label,
+                            selected = filterState.genre == genre,
+                            onClick = { onGenreSelected(genre) },
+                            testTag = "home_genre_${genre.name.lowercase()}",
+                        )
+                    }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MidnightSheetChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .then(
+                if (selected) {
+                    Modifier.background(BrandPrimaryBrush)
+                } else {
+                    Modifier
+                        .background(Color(0xD9121423))
+                        .border(1.dp, GlassSpecularBorderBrush, shape)
+                },
+            )
+            .pressScaleClickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 9.dp)
+            .testTag(testTag),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) Color.White else TextSecondary,
+        )
+    }
+}
+
+@Composable
+private fun SectionHeaderRow(
+    title: String,
+    actionLabel: String? = null,
+    onActionClick: (() -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp, end = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            color = TextPrimary,
+        )
+        if (actionLabel != null && onActionClick != null) {
+            TextButton(onClick = onActionClick) {
+                Text(
+                    text = "$actionLabel →",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = BrandElectricBlue,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
         }
@@ -506,22 +786,29 @@ private fun ContinueWatchingSectionRow(
     onResumeMovie: (MediaItem) -> Unit,
     onResumeSeries: (MediaCollectionEntry) -> Unit,
     onResumeAnime: (AnimeCollectionEntry) -> Unit,
+    onOpenDetails: (MediaItem) -> Unit,
+    onOpenAnimeDetail: (Int) -> Unit,
+    onRemoveItem: (HomeContinueWatchingItem) -> Unit,
+    onSeeAll: () -> Unit,
 ) {
+    val rowState = rememberLazyListState()
+    val snapBehavior = rememberSnapFlingBehavior(lazyListState = rowState)
+
     Column(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.testTag("home_continue_watching_section"),
     ) {
-        Text(
-            text = stringResource(R.string.home_section_continue_watching),
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 18.dp),
+        SectionHeaderRow(
+            title = stringResource(R.string.home_section_continue_watching),
+            actionLabel = stringResource(R.string.home_see_all),
+            onActionClick = onSeeAll,
         )
 
         LazyRow(
+            state = rowState,
+            flingBehavior = snapBehavior,
             contentPadding = PaddingValues(horizontal = 18.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             items(
                 items = items,
@@ -530,16 +817,21 @@ private fun ContinueWatchingSectionRow(
                 when (cwItem) {
                     is HomeContinueWatchingItem.Movie -> {
                         val entry = cwItem.entry
-                        ContinueWatchingWideCard(
+                        val remainingMin = ((entry.durationMs - entry.positionMs).coerceAtLeast(0L) / 60_000L).toInt()
+                        val subtitle = if (entry.durationMs > 0L && remainingMin > 0) {
+                            "$remainingMin min left"
+                        } else {
+                            "In progress"
+                        }
+                        ContinueWatchingGlassCard(
                             title = entry.item.title,
-                            subtitle = stringResource(
-                                R.string.library_resume_at,
-                                DurationUtils.formatDurationMs(entry.positionMs),
-                            ),
+                            subtitle = subtitle,
                             imageUrl = entry.item.backdropUrl ?: entry.item.posterUrl,
-                            progressFraction = entry.progressFraction.takeIf { it > 0f },
+                            progressFraction = entry.progressFraction.coerceIn(0.05f, 1f),
                             testTag = "home_cw_movie_${entry.item.exactId}",
-                            onClick = { onResumeMovie(entry.item) },
+                            onResume = { onResumeMovie(entry.item) },
+                            onDetails = { onOpenDetails(entry.item) },
+                            onRemove = { onRemoveItem(cwItem) },
                         )
                     }
 
@@ -547,36 +839,42 @@ private fun ContinueWatchingSectionRow(
                         val entry = cwItem.entry
                         val season = entry.lastWatchedSeason.coerceAtLeast(1)
                         val ep = entry.lastWatchedEpisode.coerceAtLeast(1)
-                        val resumeText = if (entry.lastPositionMs > 0L) {
-                            "S$season E$ep • ${DurationUtils.formatDurationMs(entry.lastPositionMs)}"
+                        val remainingMin = ((entry.lastDurationMs - entry.lastPositionMs).coerceAtLeast(0L) / 60_000L).toInt()
+                        val subtitle = if (entry.lastDurationMs > 0L && remainingMin > 0) {
+                            "S$season • E$ep  •  $remainingMin min left"
                         } else {
-                            "Season $season • Episode $ep"
+                            "S$season • E$ep"
                         }
-                        ContinueWatchingWideCard(
+                        ContinueWatchingGlassCard(
                             title = entry.title,
-                            subtitle = resumeText,
+                            subtitle = subtitle,
                             imageUrl = entry.backdropUrl ?: entry.posterUrl,
-                            progressFraction = entry.progressFraction.takeIf { it > 0f },
+                            progressFraction = entry.progressFraction.coerceIn(0.05f, 1f),
                             testTag = "home_cw_series_${entry.exactId}",
-                            onClick = { onResumeSeries(entry) },
+                            onResume = { onResumeSeries(entry) },
+                            onDetails = { onOpenDetails(entry.toMediaItem()) },
+                            onRemove = { onRemoveItem(cwItem) },
                         )
                     }
 
                     is HomeContinueWatchingItem.Anime -> {
                         val entry = cwItem.entry
                         val epNum = entry.lastWatchedEpisodeNumber.coerceAtLeast(1)
-                        val resumeText = if (entry.lastPositionMs > 0L) {
-                            "Ep $epNum • ${DurationUtils.formatDurationMs(entry.lastPositionMs)}"
+                        val totalEps = entry.totalEpisodes
+                        val subtitle = if (totalEps != null && totalEps > 0) {
+                            "Ep $epNum of $totalEps"
                         } else {
                             "Episode $epNum"
                         }
-                        ContinueWatchingWideCard(
+                        ContinueWatchingGlassCard(
                             title = entry.title,
-                            subtitle = resumeText,
+                            subtitle = subtitle,
                             imageUrl = entry.bannerImageUrl ?: entry.coverImageUrl,
-                            progressFraction = null,
+                            progressFraction = 0.45f,
                             testTag = "home_cw_anime_${entry.anilistId}",
-                            onClick = { onResumeAnime(entry) },
+                            onResume = { onResumeAnime(entry) },
+                            onDetails = { onOpenAnimeDetail(entry.anilistId) },
+                            onRemove = { onRemoveItem(cwItem) },
                         )
                     }
                 }
@@ -586,88 +884,161 @@ private fun ContinueWatchingSectionRow(
 }
 
 @Composable
-private fun ContinueWatchingWideCard(
+private fun ContinueWatchingGlassCard(
     title: String,
     subtitle: String,
     imageUrl: String?,
-    progressFraction: Float?,
+    progressFraction: Float,
     testTag: String,
-    onClick: () -> Unit,
+    onResume: () -> Unit,
+    onDetails: () -> Unit,
+    onRemove: () -> Unit,
 ) {
-    Column(
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    MidnightGlassSurface(
         modifier = Modifier
-            .width(232.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(role = Role.Button, onClick = onClick)
+            .width(296.dp)
+            .pressScaleClickable(role = Role.Button, onClick = onResume)
             .testTag(testTag),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        shape = RoundedCornerShape(18.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainer),
-        ) {
-            PixelSizedImage(
-                url = imageUrl,
-                contentDescription = "$title resume artwork",
-                width = 232.dp,
-                height = 130.dp,
-                modifier = Modifier.fillMaxSize(),
-            )
+        Column {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color(0x220F1014), Color(0xCC0F1014)),
-                        ),
-                    ),
-            )
-            Surface(
-                color = Color(0xCC0F1014),
-                shape = CircleShape,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(42.dp),
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(MaterialTheme.colorScheme.surfaceContainer),
             ) {
-                Box(contentAlignment = Alignment.Center) {
+                PixelSizedImage(
+                    url = imageUrl,
+                    contentDescription = "$title artwork",
+                    width = 296.dp,
+                    height = 166.dp,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color(0x1A07070F), Color(0xCC07070F)),
+                            ),
+                        ),
+                )
+                // Centered translucent play circle
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xB80B0D18))
+                        .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Icon(
                         imageVector = Icons.Filled.PlayArrow,
                         contentDescription = "Resume $title",
                         tint = Color.White,
-                        modifier = Modifier.size(24.dp),
+                        modifier = Modifier.size(26.dp),
                     )
                 }
             }
-            if (progressFraction != null) {
-                LinearProgressIndicator(
-                    progress = { progressFraction.coerceIn(0f, 1f) },
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.size(40.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "More actions for $title",
+                                tint = TextSecondary,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                            containerColor = MidnightSheet,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.home_hero_details), color = TextPrimary) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDetails()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.home_continue_remove), color = MaterialTheme.colorScheme.error) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemove()
+                                },
+                            )
+                        }
+                    }
+                }
+
+                MidnightGradientProgressBar(progress = progressFraction, height = 4.dp)
+
+                // Frosted Resume pill button
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                        .align(Alignment.BottomCenter),
-                    color = CinemaAccentBlue,
-                    trackColor = Color.White.copy(alpha = 0.22f),
-                )
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0x99191C30))
+                        .border(1.dp, GlassSpecularBorderBrush, RoundedCornerShape(999.dp))
+                        .pressScaleClickable(onClick = onResume)
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.home_continue_resume),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+                    }
+                }
             }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
     }
 }
@@ -678,14 +1049,16 @@ private fun PosterSectionRow(
     sectionState: HomeSectionState,
     onItemClick: (MediaItem) -> Unit,
     onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    showRankBadges: Boolean = false,
+    actionLabel: String? = null,
+    onActionClick: (() -> Unit)? = null,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 18.dp),
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionHeaderRow(
+            title = title,
+            actionLabel = actionLabel,
+            onActionClick = onActionClick,
         )
 
         if (sectionState.error != null && sectionState.items.isEmpty()) {
@@ -695,7 +1068,6 @@ private fun PosterSectionRow(
                 modifier = Modifier.padding(horizontal = 18.dp),
             )
         } else if (sectionState.isLoading) {
-            // Aspect-ratio matched 2:3 shimmer skeletons
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 18.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -705,19 +1077,9 @@ private fun PosterSectionRow(
                     Column(modifier = Modifier.width(124.dp)) {
                         ShimmerBox(modifier = Modifier.size(width = 124.dp, height = 186.dp), cornerRadius = 12.dp)
                         Spacer(modifier = Modifier.height(7.dp))
-                        ShimmerBox(
-                            modifier = Modifier
-                                .fillMaxWidth(0.82f)
-                                .height(13.dp),
-                            cornerRadius = 5.dp,
-                        )
+                        ShimmerBox(modifier = Modifier.fillMaxWidth(0.82f).height(13.dp), cornerRadius = 5.dp)
                         Spacer(modifier = Modifier.height(5.dp))
-                        ShimmerBox(
-                            modifier = Modifier
-                                .fillMaxWidth(0.50f)
-                                .height(10.dp),
-                            cornerRadius = 5.dp,
-                        )
+                        ShimmerBox(modifier = Modifier.fillMaxWidth(0.50f).height(10.dp), cornerRadius = 5.dp)
                     }
                 }
             }
@@ -725,28 +1087,22 @@ private fun PosterSectionRow(
             Text(
                 text = stringResource(R.string.search_no_results),
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = TextSecondary,
                 modifier = Modifier.padding(horizontal = 18.dp),
             )
         } else {
-            if (sectionState.error != null) {
-                FriendlyErrorBanner(
-                    messageRes = sectionState.error.messageRes,
-                    onRetry = onRetry,
-                    modifier = Modifier.padding(horizontal = 18.dp),
-                )
-            }
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 18.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(
+                itemsIndexed(
                     items = sectionState.items,
-                    key = { it.mediaKey },
-                ) { item ->
+                    key = { _, item -> item.mediaKey },
+                ) { idx, item ->
                     PosterCard(
                         item = item,
                         onClick = { onItemClick(item) },
+                        rankBadge = if (showRankBadges && idx < 10) idx + 1 else null,
                     )
                 }
             }
@@ -762,14 +1118,13 @@ private fun LiveTvSectionRow(
     onLanguageFilterSelected: (IptvLanguageFilter) -> Unit,
     onItemClick: (MediaItem) -> Unit,
     onRetry: () -> Unit,
+    onSeeAll: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 18.dp),
+        SectionHeaderRow(
+            title = title,
+            actionLabel = stringResource(R.string.home_see_all),
+            onActionClick = onSeeAll,
         )
 
         LazyRow(
@@ -781,19 +1136,31 @@ private fun LiveTvSectionRow(
                 items = IptvLanguageFilter.entries,
                 key = { "iptv_lang_${it.name}" },
             ) { option ->
-                FilterChip(
-                    selected = selectedLanguageFilter == option,
-                    onClick = { onLanguageFilterSelected(option) },
-                    label = { Text(option.label) },
-                    border = null,
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                    ),
-                    modifier = Modifier.testTag("home_iptv_lang_${option.name.lowercase()}"),
-                )
+                val selected = selectedLanguageFilter == option
+                val shape = RoundedCornerShape(999.dp)
+                Box(
+                    modifier = Modifier
+                        .clip(shape)
+                        .then(
+                            if (selected) {
+                                Modifier.background(BrandPrimaryBrush)
+                            } else {
+                                Modifier
+                                    .background(Color(0xD9121423))
+                                    .border(1.dp, GlassSpecularBorderBrush, shape)
+                            },
+                        )
+                        .pressScaleClickable { onLanguageFilterSelected(option) }
+                        .padding(horizontal = 13.dp, vertical = 7.dp)
+                        .testTag("home_iptv_lang_${option.name.lowercase()}"),
+                ) {
+                    Text(
+                        text = option.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (selected) Color.White else TextSecondary,
+                    )
+                }
             }
         }
 
@@ -811,8 +1178,8 @@ private fun LiveTvSectionRow(
             ) {
                 items(count = 4, key = { "skeleton_live_$it" }) {
                     ShimmerBox(
-                        modifier = Modifier.size(width = 188.dp, height = 160.dp),
-                        cornerRadius = 12.dp,
+                        modifier = Modifier.size(width = 188.dp, height = 158.dp),
+                        cornerRadius = 16.dp,
                     )
                 }
             }
@@ -820,7 +1187,7 @@ private fun LiveTvSectionRow(
             Text(
                 text = stringResource(R.string.search_no_results),
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = TextSecondary,
                 modifier = Modifier.padding(horizontal = 18.dp),
             )
         } else {
@@ -847,17 +1214,16 @@ private fun TopAnimeSectionRow(
     title: String,
     items: List<AnimeItem>,
     onAnimeClick: (AnimeItem) -> Unit,
+    onSeeAll: () -> Unit,
 ) {
     Column(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.testTag("home_top_anime_section"),
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 18.dp),
+        SectionHeaderRow(
+            title = title,
+            actionLabel = stringResource(R.string.home_see_all),
+            onActionClick = onSeeAll,
         )
         LazyRow(
             contentPadding = PaddingValues(horizontal = 18.dp),
@@ -871,14 +1237,15 @@ private fun TopAnimeSectionRow(
                     modifier = Modifier
                         .width(124.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .clickable(role = Role.Button, onClick = { onAnimeClick(anime) })
+                        .pressScaleClickable(role = Role.Button) { onAnimeClick(anime) }
                         .testTag("home_anime_card_${anime.anilistId}"),
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Box(
                         modifier = Modifier
                             .size(width = 124.dp, height = 186.dp)
-                            .clip(RoundedCornerShape(12.dp)),
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(0.75.dp, GlassSpecularBorderBrush, RoundedCornerShape(12.dp)),
                     ) {
                         PixelSizedImage(
                             url = anime.coverImageUrl,
@@ -889,8 +1256,8 @@ private fun TopAnimeSectionRow(
                         )
                         anime.averageScore?.let { score ->
                             Surface(
-                                color = Color(0xCC0F1014),
-                                shape = RoundedCornerShape(6.dp),
+                                color = Color(0xCC07070F),
+                                shape = RoundedCornerShape(7.dp),
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
                                     .padding(7.dp),
@@ -908,7 +1275,7 @@ private fun TopAnimeSectionRow(
                     Text(
                         text = anime.title,
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )

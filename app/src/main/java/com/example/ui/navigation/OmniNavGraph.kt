@@ -2,26 +2,22 @@ package com.example.ui.navigation
 
 import android.net.Uri
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -69,6 +66,7 @@ import com.example.ui.home.HomeViewModel
 import com.example.ui.library.LibraryScreen
 import com.example.ui.library.LibraryViewModel
 import com.example.ui.player.ActiveWatchSessionController
+import com.example.ui.player.DeviceConnectivityMonitor
 import com.example.ui.player.PlayerScreen
 import com.example.ui.player.PlayerViewModel
 import com.example.ui.player.WatchPresentationMode
@@ -77,30 +75,40 @@ import com.example.ui.search.SearchViewModel
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
 import com.example.ui.splash.VectorSplashOverlay
-import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.HorizontalDivider
 import com.example.data.local.LocalVideoItem
+import com.example.data.repository.SearchCategory
+import com.example.ui.catalog.CategoryCatalogScreen
+import com.example.ui.catalog.CategoryCatalogViewModel
 import com.example.ui.clips.ClipsScreen
 import com.example.ui.clips.ClipsViewModel
+import com.example.ui.library.MySpaceSection
 import com.example.ui.livetv.EpgChannelEntry
 import com.example.ui.livetv.LiveTvEpgScreen
 import com.example.ui.livetv.LiveTvEpgViewModel
-import com.example.ui.theme.HairlineDivider
+import com.example.ui.schedule.AiringScheduleScreen
+import com.example.ui.schedule.AiringScheduleViewModel
 import com.example.ui.theme.OmniIcons
 
 object OmniRoutes {
     const val HOME = "home"
+    const val MOVIES = "movies"
+    const val SERIES = "series"
     const val ANIME = "anime"
+    const val MORE = "more"
     const val SEARCH = "search"
+    const val AIRING_SCHEDULE = "airing_schedule"
     const val CLIPS = "clips"
     const val LIVE_TV = "live_tv"
-    const val LIBRARY = "library"
+    const val LIBRARY = "library?section={section}"
     const val SETTINGS = "settings"
     const val DETAILS = "details/{source}/{exactId}"
     const val PLAYER =
         "player/{source}/{exactId}?title={title}&durationSec={durationSec}&season={season}&episode={episode}&episodeTitle={episodeTitle}"
     const val ANIME_DETAILS = "anime_details/{anilistId}"
     const val ANIME_PLAYER = "anime_player/{anilistId}/{episodeNumber}/{episodeId}?audio={audio}&title={title}"
+
+    fun library(section: MySpaceSection = MySpaceSection.WATCHLIST): String =
+        "library?section=${section.name}"
 
     fun details(source: MediaSource, exactId: String): String =
         "details/${source.name}/${Uri.encode(exactId)}"
@@ -140,18 +148,13 @@ object OmniRoutes {
     }
 }
 
-private enum class TopTab(
-    val route: String,
-    val labelRes: Int,
-    val icon: ImageVector,
-    val tag: String,
-) {
-    HOME(OmniRoutes.HOME, R.string.nav_home, Icons.Filled.Home, "nav_tab_home"),
-    SEARCH(OmniRoutes.SEARCH, R.string.nav_search, Icons.Filled.Search, "nav_tab_search"),
-    ANIME(OmniRoutes.ANIME, R.string.nav_anime, OmniIcons.AnimeSpark, "nav_tab_anime"),
-    LIBRARY(OmniRoutes.LIBRARY, R.string.nav_library, OmniIcons.Library, "nav_tab_library"),
-    SETTINGS(OmniRoutes.SETTINGS, R.string.nav_settings, Icons.Filled.Settings, "nav_tab_settings"),
-}
+private val MIDNIGHT_BOTTOM_TABS = listOf(
+    MidnightNavTabItem(OmniRoutes.HOME, R.string.nav_home, Icons.Filled.Home, "nav_tab_home"),
+    MidnightNavTabItem(OmniRoutes.MOVIES, R.string.nav_movies, OmniIcons.Movie, "nav_tab_movies"),
+    MidnightNavTabItem(OmniRoutes.SERIES, R.string.nav_series, OmniIcons.TvSeries, "nav_tab_series"),
+    MidnightNavTabItem(OmniRoutes.ANIME, R.string.nav_anime, OmniIcons.AnimeSpark, "nav_tab_anime"),
+    MidnightNavTabItem(OmniRoutes.MORE, R.string.nav_more, OmniIcons.MoreGrid, "nav_tab_more"),
+)
 
 @Composable
 fun OmniStreamRoot(
@@ -194,10 +197,10 @@ private fun OmniMainAppShell(
 
     val showBottomBar = currentRoute in setOf(
         OmniRoutes.HOME,
-        OmniRoutes.SEARCH,
+        OmniRoutes.MOVIES,
+        OmniRoutes.SERIES,
         OmniRoutes.ANIME,
-        OmniRoutes.LIBRARY,
-        OmniRoutes.SETTINGS,
+        OmniRoutes.MORE,
     ) && (!watchSession.isActive || watchSession.presentationMode == WatchPresentationMode.MINI_PLAYER)
 
     fun navigateToTab(route: String) {
@@ -388,64 +391,71 @@ private fun OmniMainAppShell(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            contentWindowInsets = if (showBottomBar) WindowInsets.safeDrawing else WindowInsets(0, 0, 0, 0),
-            bottomBar = {
-                if (showBottomBar) {
-                    Column {
-                        HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
-                        NavigationBar(
-                            containerColor = MaterialTheme.colorScheme.surface,
-                            tonalElevation = 0.dp,
-                            windowInsets = WindowInsets.navigationBars,
-                        ) {
-                            TopTab.entries.forEach { tab ->
-                                val selected = currentRoute == tab.route
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = {
-                                        if (!selected) {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                        navigateToTab(tab.route)
-                                    },
-                                    icon = {
-                                        Icon(
-                                            imageVector = tab.icon,
-                                            contentDescription = stringResource(tab.labelRes),
-                                        )
-                                    },
-                                    label = { Text(stringResource(tab.labelRes), maxLines = 1) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = MaterialTheme.colorScheme.onBackground,
-                                        selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                                        indicatorColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    ),
-                                    modifier = Modifier.testTag(tab.tag),
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-        ) { innerPadding ->
-            val extraMiniPadding = if (watchSession.isActive && watchSession.presentationMode == WatchPresentationMode.MINI_PLAYER) {
-                76.dp
-            } else {
-                0.dp
+    val appContext = LocalContext.current
+    val connectivityMonitor = remember(appContext) { DeviceConnectivityMonitor(appContext) }
+    DisposableEffect(connectivityMonitor) {
+        connectivityMonitor.start()
+        onDispose { connectivityMonitor.stop() }
+    }
+    val isOnline by connectivityMonitor.isOnline.collectAsState()
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavigationRail = maxWidth >= 600.dp
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (showBottomBar && useNavigationRail) {
+                MidnightGlassNavigationRail(
+                    tabs = MIDNIGHT_BOTTOM_TABS,
+                    currentRoute = currentRoute,
+                    onSelectTab = ::navigateToTab,
+                )
             }
-            NavHost(
-                navController = navController,
-                startDestination = OmniRoutes.HOME,
+
+            Scaffold(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(bottom = extraMiniPadding),
-            ) {
+                    .weight(1f)
+                    .fillMaxSize(),
+                containerColor = MaterialTheme.colorScheme.background,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                bottomBar = {
+                    if (showBottomBar && !useNavigationRail) {
+                        MidnightGlassBottomBar(
+                            tabs = MIDNIGHT_BOTTOM_TABS,
+                            currentRoute = currentRoute,
+                            onSelectTab = ::navigateToTab,
+                        )
+                    }
+                },
+            ) { innerPadding ->
+                val extraMiniPadding = if (watchSession.isActive && watchSession.presentationMode == WatchPresentationMode.MINI_PLAYER) {
+                    76.dp
+                } else {
+                    0.dp
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = innerPadding.calculateBottomPadding() + extraMiniPadding),
+                ) {
+                    val showOfflineBanner = !isOnline &&
+                        (!watchSession.isActive || watchSession.presentationMode == WatchPresentationMode.MINI_PLAYER)
+                    if (showOfflineBanner) {
+                        OfflineModeBanner(
+                            onViewDownloads = {
+                                navController.navigate(OmniRoutes.library(MySpaceSection.DOWNLOADS)) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            modifier = Modifier.statusBarsPadding(),
+                        )
+                    }
+                    NavHost(
+                        navController = navController,
+                        startDestination = OmniRoutes.HOME,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize(),
+                    ) {
                 composable(OmniRoutes.HOME) {
                     val vm: HomeViewModel = viewModel(
                         factory = HomeViewModel.Factory(
@@ -465,7 +475,52 @@ private fun OmniMainAppShell(
                         onOpenAnimeDetail = { anilistId ->
                             navController.navigate(OmniRoutes.animeDetails(anilistId))
                         },
-                        onOpenSettings = { navController.navigate(OmniRoutes.SETTINGS) },
+                        onOpenSettings = { navigateToTab(OmniRoutes.MORE) },
+                        onOpenSearch = { navController.navigate(OmniRoutes.SEARCH) },
+                        onOpenAiringAlerts = { navController.navigate(OmniRoutes.AIRING_SCHEDULE) },
+                        onOpenMoviesTab = { navigateToTab(OmniRoutes.MOVIES) },
+                        onOpenSeriesTab = { navigateToTab(OmniRoutes.SERIES) },
+                        onOpenAnimeTab = { navigateToTab(OmniRoutes.ANIME) },
+                        onOpenLibrary = { navController.navigate(OmniRoutes.library(MySpaceSection.WATCHLIST)) },
+                        onOpenLiveTv = { navController.navigate(OmniRoutes.LIVE_TV) },
+                    )
+                }
+
+                composable(OmniRoutes.MOVIES) {
+                    val vm: CategoryCatalogViewModel = viewModel(
+                        key = "catalog_movies",
+                        factory = CategoryCatalogViewModel.Factory(
+                            category = SearchCategory.MOVIES,
+                            catalogRepository = container.catalogRepository,
+                        ),
+                    )
+                    CategoryCatalogScreen(
+                        title = stringResource(R.string.nav_movies),
+                        subtitle = "Trending films, regional blockbusters & classics",
+                        viewModel = vm,
+                        onItemClick = ::openDetails,
+                        onOpenSearch = { navController.navigate(OmniRoutes.SEARCH) },
+                        onOpenAiringAlerts = { navController.navigate(OmniRoutes.AIRING_SCHEDULE) },
+                        onOpenMore = { navigateToTab(OmniRoutes.MORE) },
+                    )
+                }
+
+                composable(OmniRoutes.SERIES) {
+                    val vm: CategoryCatalogViewModel = viewModel(
+                        key = "catalog_series",
+                        factory = CategoryCatalogViewModel.Factory(
+                            category = SearchCategory.TV,
+                            catalogRepository = container.catalogRepository,
+                        ),
+                    )
+                    CategoryCatalogScreen(
+                        title = stringResource(R.string.nav_series),
+                        subtitle = "Top TV dramas, web series & trending seasons",
+                        viewModel = vm,
+                        onItemClick = ::openDetails,
+                        onOpenSearch = { navController.navigate(OmniRoutes.SEARCH) },
+                        onOpenAiringAlerts = { navController.navigate(OmniRoutes.AIRING_SCHEDULE) },
+                        onOpenMore = { navigateToTab(OmniRoutes.MORE) },
                     )
                 }
 
@@ -482,6 +537,41 @@ private fun OmniMainAppShell(
                             navController.navigate(OmniRoutes.animeDetails(anilistId))
                         },
                         onResumeAnimeEpisode = ::resumeAnimeOrOpenDetails,
+                        onOpenSearch = { navController.navigate(OmniRoutes.SEARCH) },
+                        onOpenAiringAlerts = { navController.navigate(OmniRoutes.AIRING_SCHEDULE) },
+                        onOpenMore = { navigateToTab(OmniRoutes.MORE) },
+                    )
+                }
+
+                composable(OmniRoutes.MORE) {
+                    val vm: SettingsViewModel = viewModel(
+                        factory = SettingsViewModel.Factory(container = container),
+                    )
+                    SettingsScreen(
+                        viewModel = vm,
+                        isRootTab = true,
+                        onBack = { navigateToTab(OmniRoutes.HOME) },
+                        onOpenAiringSchedule = { navController.navigate(OmniRoutes.AIRING_SCHEDULE) },
+                        onOpenLibrary = { navController.navigate(OmniRoutes.library(MySpaceSection.WATCHLIST)) },
+                        onOpenWatchHistory = { navController.navigate(OmniRoutes.library(MySpaceSection.HISTORY)) },
+                        onOpenMyList = { navController.navigate(OmniRoutes.library(MySpaceSection.WATCHLIST)) },
+                        onOpenDownloads = { navController.navigate(OmniRoutes.library(MySpaceSection.DOWNLOADS)) },
+                    )
+                }
+
+                composable(OmniRoutes.AIRING_SCHEDULE) {
+                    val vm: AiringScheduleViewModel = viewModel(
+                        factory = AiringScheduleViewModel.Factory(
+                            airingScheduleRepository = container.airingScheduleRepository,
+                            libraryRepository = container.libraryRepository,
+                        ),
+                    )
+                    AiringScheduleScreen(
+                        viewModel = vm,
+                        onBack = { navController.popBackStack() },
+                        onOpenAnimeDetail = { anilistId ->
+                            navController.navigate(OmniRoutes.animeDetails(anilistId))
+                        },
                     )
                 }
 
@@ -497,7 +587,8 @@ private fun OmniMainAppShell(
                     SearchScreen(
                         viewModel = vm,
                         onItemClick = ::openDetails,
-                        onOpenSettings = { navController.navigate(OmniRoutes.SETTINGS) },
+                        onOpenSettings = { navigateToTab(OmniRoutes.MORE) },
+                        onBack = { navController.popBackStack() },
                     )
                 }
 
@@ -510,7 +601,7 @@ private fun OmniMainAppShell(
                     )
                     ClipsScreen(
                         viewModel = vm,
-                        onOpenFullTitle = { _ -> navigateToTab(OmniRoutes.SEARCH) },
+                        onOpenFullTitle = { _ -> navController.navigate(OmniRoutes.SEARCH) },
                     )
                 }
 
@@ -528,7 +619,19 @@ private fun OmniMainAppShell(
                     )
                 }
 
-                composable(OmniRoutes.LIBRARY) {
+                composable(
+                    route = OmniRoutes.LIBRARY,
+                    arguments = listOf(
+                        navArgument("section") {
+                            type = NavType.StringType
+                            defaultValue = MySpaceSection.WATCHLIST.name
+                        },
+                    ),
+                ) { entry ->
+                    val rawSection = entry.arguments?.getString("section")
+                    val initialSection = MySpaceSection.entries.firstOrNull {
+                        it.name.equals(rawSection, ignoreCase = true)
+                    } ?: MySpaceSection.WATCHLIST
                     val vm: LibraryViewModel = viewModel(
                         factory = LibraryViewModel.Factory(
                             libraryRepository = container.libraryRepository,
@@ -550,7 +653,9 @@ private fun OmniMainAppShell(
                         onPlayDownload = ::playOfflineDownload,
                         onPlayLocalVideo = ::playLocalVideo,
                         onPlayDirectUrl = ::playDirectUrl,
-                        onOpenSettings = { navController.navigate(OmniRoutes.SETTINGS) },
+                        onOpenSettings = { navigateToTab(OmniRoutes.MORE) },
+                        initialSection = initialSection,
+                        onBack = { navController.popBackStack() },
                     )
                 }
 
@@ -560,11 +665,17 @@ private fun OmniMainAppShell(
                     )
                     SettingsScreen(
                         viewModel = vm,
+                        isRootTab = false,
                         onBack = {
                             if (!navController.popBackStack()) {
                                 navigateToTab(OmniRoutes.HOME)
                             }
                         },
+                        onOpenAiringSchedule = { navController.navigate(OmniRoutes.AIRING_SCHEDULE) },
+                        onOpenLibrary = { navController.navigate(OmniRoutes.library(MySpaceSection.WATCHLIST)) },
+                        onOpenWatchHistory = { navController.navigate(OmniRoutes.library(MySpaceSection.HISTORY)) },
+                        onOpenMyList = { navController.navigate(OmniRoutes.library(MySpaceSection.WATCHLIST)) },
+                        onOpenDownloads = { navController.navigate(OmniRoutes.library(MySpaceSection.DOWNLOADS)) },
                     )
                 }
 
@@ -588,6 +699,7 @@ private fun OmniMainAppShell(
                             playbackResolver = container.playbackResolver,
                             settingsStore = container.settingsStore,
                             offlineDownloadRepository = container.offlineDownloadRepository,
+                            recommendationRepository = container.recommendationRepository,
                         ),
                     )
                     DetailsScreen(
@@ -667,6 +779,8 @@ private fun OmniMainAppShell(
                             stremioAddonProvidersSupplier = { container.getStremioAddonProviders() },
                             skipSegmentsRepository = container.skipSegmentsRepository,
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
+                            recommendationRepository = container.recommendationRepository,
+                            mirrorHealthScorer = container.mirrorHealthScorer,
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -690,6 +804,8 @@ private fun OmniMainAppShell(
                             anilistId = anilistId,
                             animeRepository = container.animeRepository,
                             offlineDownloadRepository = container.offlineDownloadRepository,
+                            recommendationRepository = container.recommendationRepository,
+                            settingsStore = container.settingsStore,
                         ),
                     )
                     AnimeDetailScreen(
@@ -752,6 +868,8 @@ private fun OmniMainAppShell(
                             stremioAddonProvidersSupplier = { container.getStremioAddonProviders() },
                             skipSegmentsRepository = container.skipSegmentsRepository,
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
+                            recommendationRepository = container.recommendationRepository,
+                            mirrorHealthScorer = container.mirrorHealthScorer,
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -763,6 +881,8 @@ private fun OmniMainAppShell(
                     )
                 }
             }
+        }
+        }
         }
 
         // Persistent Dual-Mode Watch Screen & Floating Mini-Player Overlay
@@ -799,6 +919,7 @@ private fun OmniMainAppShell(
                             skipSegmentsRepository = container.skipSegmentsRepository,
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
                             recommendationRepository = container.recommendationRepository,
+                            mirrorHealthScorer = container.mirrorHealthScorer,
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -806,7 +927,10 @@ private fun OmniMainAppShell(
                         Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(bottom = if (showBottomBar) 80.dp else 8.dp)
+                            .padding(
+                                start = if (showBottomBar && useNavigationRail) 96.dp else 0.dp,
+                                bottom = if (showBottomBar && !useNavigationRail) 80.dp else 8.dp,
+                            )
                     } else {
                         Modifier.fillMaxSize()
                     }

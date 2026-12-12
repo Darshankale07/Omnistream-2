@@ -37,6 +37,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             val amoledPureBlack by container.settingsStore.amoledPureBlack
                 .collectAsStateWithLifecycle(initialValue = false)
+            androidx.compose.runtime.SideEffect {
+                val bgColor = if (amoledPureBlack) Color.BLACK else 0xFF07070F.toInt()
+                window.decorView.setBackgroundColor(bgColor)
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+                    navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+                )
+            }
             OmniStreamTheme(amoledPureBlack = amoledPureBlack) {
                 OmniStreamRoot(
                     container = container,

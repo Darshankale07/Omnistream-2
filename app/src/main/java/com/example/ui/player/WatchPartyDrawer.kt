@@ -84,7 +84,7 @@ fun WatchPartyModalSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = com.example.ui.theme.MidnightSheet,
         modifier = Modifier.testTag("watch_party_modal_sheet"),
     ) {
         Column(

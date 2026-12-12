@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -29,6 +30,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -77,6 +79,7 @@ fun SearchScreen(
     onItemClick: (MediaItem) -> Unit,
     @Suppress("UNUSED_PARAMETER")
     onOpenSettings: () -> Unit = {},
+    onBack: (() -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -117,134 +120,153 @@ fun SearchScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(top = 12.dp),
+            .statusBarsPadding()
+            .then(if (onBack != null) Modifier.padding(top = 8.dp) else Modifier.padding(top = 12.dp)),
     ) {
-        // Minimalist 48dp rounded pill search bar (Voice Mic + Clear X)
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(24.dp),
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .height(48.dp),
+                .padding(start = if (onBack != null) 6.dp else 16.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = 16.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Search,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterStart,
+            if (onBack != null) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("search_back_button"),
                 ) {
-                    if (state.query.isEmpty()) {
-                        Text(
-                            text = stringResource(R.string.search_placeholder),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = state.query,
-                        onValueChange = viewModel::onQueryChange,
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(
-                            onSearch = {
-                                focusManager.clearFocus()
-                                viewModel.submitQuery(state.query)
-                            },
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("search_input"),
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = stringResource(R.string.details_back_cd),
+                        tint = MaterialTheme.colorScheme.onSurface,
                     )
                 }
-
-                if (state.query.isNotEmpty()) {
-                    IconButton(
-                        onClick = { viewModel.onQueryChange("") },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("search_clear_button"),
+            }
+            com.example.ui.components.MidnightGlassSurface(
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Clear,
-                            contentDescription = stringResource(R.string.search_clear_cd),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        if (state.query.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.search_placeholder),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = state.query,
+                            onValueChange = viewModel::onQueryChange,
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = MaterialTheme.colorScheme.onSurface,
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    focusManager.clearFocus()
+                                    viewModel.submitQuery(state.query)
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("search_input"),
                         )
                     }
-                } else {
-                    IconButton(
-                        onClick = {
-                            if (hasVoiceActivity) {
-                                runCatching { voiceSearchLauncher.launch(voiceIntent) }
-                            }
-                        },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("search_voice_button"),
-                    ) {
-                        Icon(
-                            imageVector = OmniIcons.Mic,
-                            contentDescription = stringResource(R.string.search_voice_cd),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+
+                    if (state.query.isNotEmpty()) {
+                        IconButton(
+                            onClick = { viewModel.onQueryChange("") },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("search_clear_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Clear,
+                                contentDescription = stringResource(R.string.search_clear_cd),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                if (hasVoiceActivity) {
+                                    runCatching { voiceSearchLauncher.launch(voiceIntent) }
+                                }
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("search_voice_button"),
+                        ) {
+                            Icon(
+                                imageVector = OmniIcons.Mic,
+                                contentDescription = stringResource(R.string.search_voice_cd),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Active search clean 4-tab bar: All | Movies | Series | Anime
+        // Midnight Glass 5-tab bar: All | Movies | Series | Anime | Free
         if (state.query.isNotBlank() || state.hasSearched) {
             Spacer(modifier = Modifier.height(12.dp))
-            Row(
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
                     .testTag("search_category_pills"),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SearchResultTab.entries.forEach { tab ->
+                items(SearchResultTab.entries, key = { it.name }) { tab ->
                     val selected = state.selectedTab == tab
-                    Surface(
-                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(20.dp),
+                    val pillShape = RoundedCornerShape(999.dp)
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .height(36.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .clickable(role = Role.Tab) { viewModel.onTabSelected(tab) }
-                            .testTag("search_tab_${tab.name.lowercase()}"),
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        ) {
-                            Text(
-                                text = tab.label,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.onPrimary
+                            .height(38.dp)
+                            .clip(pillShape)
+                            .then(
+                                if (selected) {
+                                    Modifier.background(com.example.ui.theme.BrandPrimaryBrush)
                                 } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                    Modifier.background(Color(0xD9121423))
                                 },
                             )
-                        }
+                            .clickable(role = Role.Tab) { viewModel.onTabSelected(tab) }
+                            .padding(horizontal = 16.dp)
+                            .testTag("search_tab_${tab.name.lowercase()}"),
+                    ) {
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }

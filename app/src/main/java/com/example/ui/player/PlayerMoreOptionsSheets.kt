@@ -92,7 +92,7 @@ fun PlayerMoreOptionsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = com.example.ui.theme.MidnightSheet,
         modifier = Modifier.testTag("player_more_options_sheet"),
     ) {
         Column(
@@ -523,6 +523,8 @@ fun UpgradedAudioSubtitlesSheet(
     onPickLocalSubtitle: () -> Unit,
     onAdjustSubtitleOffset: (Long) -> Unit,
     onResetSubtitleOffset: () -> Unit,
+    onAdjustAudioSyncOffset: (Long) -> Unit = {},
+    onResetAudioSyncOffset: () -> Unit = {},
     onSelectSubtitleSize: (SubtitleSizeOption) -> Unit,
     onSelectSubtitleColor: (SubtitleColorOption) -> Unit,
     onSelectSubtitleBgOpacity: (SubtitleBgOpacityOption) -> Unit,
@@ -535,7 +537,7 @@ fun UpgradedAudioSubtitlesSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surface,
+        containerColor = com.example.ui.theme.MidnightSheet,
         modifier = Modifier.testTag("upgraded_audio_subtitles_sheet"),
     ) {
         Column(
@@ -743,30 +745,98 @@ fun UpgradedAudioSubtitlesSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    val syncPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 6.dp)
                     OutlinedButton(
                         onClick = { onAdjustSubtitleOffset(-500L) },
+                        contentPadding = syncPadding,
                         modifier = Modifier.weight(1f),
-                    ) { Text("-500ms") }
+                    ) { Text("-500ms", maxLines = 1, softWrap = false, overflow = TextOverflow.Clip) }
                     OutlinedButton(
                         onClick = { onAdjustSubtitleOffset(-100L) },
+                        contentPadding = syncPadding,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("subtitle_offset_minus_100"),
-                    ) { Text("-100ms") }
+                    ) { Text("-100ms", maxLines = 1, softWrap = false, overflow = TextOverflow.Clip) }
                     OutlinedButton(
                         onClick = onResetSubtitleOffset,
-                        modifier = Modifier.weight(0.8f),
-                    ) { Text("0") }
+                        contentPadding = syncPadding,
+                        modifier = Modifier.weight(0.75f),
+                    ) { Text("0", maxLines = 1, softWrap = false) }
                     OutlinedButton(
                         onClick = { onAdjustSubtitleOffset(100L) },
+                        contentPadding = syncPadding,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("subtitle_offset_plus_100"),
-                    ) { Text("+100ms") }
+                    ) { Text("+100ms", maxLines = 1, softWrap = false, overflow = TextOverflow.Clip) }
                     OutlinedButton(
                         onClick = { onAdjustSubtitleOffset(500L) },
+                        contentPadding = syncPadding,
                         modifier = Modifier.weight(1f),
-                    ) { Text("+500ms") }
+                    ) { Text("+500ms", maxLines = 1, softWrap = false, overflow = TextOverflow.Clip) }
+                }
+            }
+
+            // Compact Bluetooth Audio Sync Offset (-500ms to +500ms in 50ms steps)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.player_audio_sync_label),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = AudioSyncOffsetHelper.formatOffsetLabel(state.audioSyncOffsetMs),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("audio_sync_offset_ms_value"),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val syncPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                    OutlinedButton(
+                        onClick = { onAdjustAudioSyncOffset(-100L) },
+                        contentPadding = syncPadding,
+                        modifier = Modifier.weight(1f),
+                    ) { Text("-100", maxLines = 1, softWrap = false) }
+                    OutlinedButton(
+                        onClick = { onAdjustAudioSyncOffset(-AudioSyncOffsetHelper.STEP_MS) },
+                        contentPadding = syncPadding,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("audio_sync_minus_50"),
+                    ) { Text("-50", maxLines = 1, softWrap = false) }
+                    OutlinedButton(
+                        onClick = onResetAudioSyncOffset,
+                        contentPadding = syncPadding,
+                        modifier = Modifier
+                            .weight(0.75f)
+                            .testTag("audio_sync_reset"),
+                    ) { Text("0", maxLines = 1, softWrap = false) }
+                    OutlinedButton(
+                        onClick = { onAdjustAudioSyncOffset(AudioSyncOffsetHelper.STEP_MS) },
+                        contentPadding = syncPadding,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("audio_sync_plus_50"),
+                    ) { Text("+50", maxLines = 1, softWrap = false) }
+                    OutlinedButton(
+                        onClick = { onAdjustAudioSyncOffset(100L) },
+                        contentPadding = syncPadding,
+                        modifier = Modifier.weight(1f),
+                    ) { Text("+100", maxLines = 1, softWrap = false) }
                 }
             }
 

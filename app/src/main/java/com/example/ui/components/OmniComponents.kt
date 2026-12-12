@@ -136,7 +136,7 @@ fun ShimmerBox(
         initialValue = -300f,
         targetValue = 900f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart,
         ),
         label = "shimmer_x",
@@ -146,7 +146,7 @@ fun ShimmerBox(
     val brush = Brush.linearGradient(
         colors = listOf(baseColor, highlightColor, baseColor),
         start = Offset(offsetX, 0f),
-        end = Offset(offsetX + 300f, 180f),
+        end = Offset(offsetX + 320f, 180f),
     )
     Box(
         modifier = modifier
@@ -162,9 +162,11 @@ fun PosterCard(
     modifier: Modifier = Modifier,
     width: Dp = 124.dp,
     posterHeight: Dp = 186.dp,
+    rankBadge: Int? = null,
 ) {
-    val cardDescription = remember(item.title, item.subtitle, item.rating) {
+    val cardDescription = remember(item.title, item.subtitle, item.rating, rankBadge) {
         buildString {
+            if (rankBadge != null) append("Rank $rankBadge, ")
             append(item.title)
             if (item.subtitle.isNotBlank()) append(", ${item.subtitle}")
             item.rating?.let { append(", rated ${String.format(Locale.US, "%.1f", it)}") }
@@ -175,14 +177,19 @@ fun PosterCard(
         modifier = modifier
             .width(width)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(role = Role.Button, onClick = onClick)
+            .pressScaleClickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = cardDescription }
             .testTag("poster_card_${item.mediaKey}"),
     ) {
         Box(
             modifier = Modifier
                 .size(width = width, height = posterHeight)
-                .clip(RoundedCornerShape(12.dp)),
+                .clip(RoundedCornerShape(12.dp))
+                .border(
+                    width = 0.75.dp,
+                    brush = com.example.ui.theme.GlassSpecularBorderBrush,
+                    shape = RoundedCornerShape(12.dp),
+                ),
         ) {
             PixelSizedImage(
                 url = item.posterUrl,
@@ -191,32 +198,63 @@ fun PosterCard(
                 height = posterHeight,
             )
 
-            // Subtle cinema bottom gradient
+            // Subtle midnight bottom vignette
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp)
+                    .height(48.dp)
                     .align(Alignment.BottomCenter)
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color(0xBB0F1014)),
+                            colors = listOf(Color.Transparent, Color(0xCC07070F)),
                         ),
                     ),
             )
 
-            if (item.source == MediaSource.ARCHIVE_MOVIE) {
+            if (rankBadge != null) {
+                Surface(
+                    color = Color(0xD90B0D18),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(0.75.dp, Color(0x38FFFFFF)),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            imageVector = OmniIcons.Flame,
+                            contentDescription = null,
+                            tint = com.example.ui.theme.RankFlameOrange,
+                            modifier = Modifier.size(11.dp),
+                        )
+                        Text(
+                            text = "#$rankBadge",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            } else if (item.source == MediaSource.ARCHIVE_MOVIE) {
                 SourcePill(
                     text = "FREE",
-                    containerColor = Color(0xD9181A20),
+                    containerColor = Color(0xD9121423),
                     contentColor = Color.White,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(7.dp),
                 )
-            } else if (item.rating != null && item.rating > 0.0) {
+            }
+
+            if (item.rating != null && item.rating > 0.0) {
                 Surface(
-                    color = Color(0xCC0F1014),
-                    shape = RoundedCornerShape(6.dp),
+                    color = Color(0xCC07070F),
+                    shape = RoundedCornerShape(7.dp),
+                    border = BorderStroke(0.5.dp, Color(0x24FFFFFF)),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(7.dp),
@@ -229,7 +267,7 @@ fun PosterCard(
                         Icon(
                             imageVector = Icons.Filled.Star,
                             contentDescription = null,
-                            tint = Color(0xFFF5C518),
+                            tint = com.example.ui.theme.RatingGold,
                             modifier = Modifier.size(11.dp),
                         )
                         Text(
@@ -239,6 +277,30 @@ fun PosterCard(
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
+                }
+            }
+
+            val microBadge = remember(item.source, item.originalLanguage, item.subtitle) {
+                resolvePosterMicroBadge(item)
+            }
+            if (microBadge != null) {
+                Surface(
+                    color = Color(0xCC07070F),
+                    shape = RoundedCornerShape(7.dp),
+                    border = BorderStroke(0.5.dp, Color(0x28FFFFFF)),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(7.dp)
+                        .testTag("poster_micro_badge_${item.mediaKey}"),
+                ) {
+                    Text(
+                        text = microBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp),
+                    )
                 }
             }
         }
@@ -252,10 +314,13 @@ fun PosterCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        if (item.subtitle.isNotBlank()) {
+        val cleanSubtitle = remember(item.subtitle, item.source) {
+            sanitizePosterSubtitle(item)
+        }
+        if (cleanSubtitle.isNotBlank()) {
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = item.subtitle,
+                text = cleanSubtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -265,9 +330,47 @@ fun PosterCard(
     }
 }
 
+internal fun resolvePosterMicroBadge(item: MediaItem): String? {
+    val subLower = item.subtitle.lowercase(Locale.US)
+    val isReturningSeries = item.source.isSeries && (
+        subLower.contains("new season") ||
+            subLower.contains("returning") ||
+            subLower.contains("airing") ||
+            Regex("""s\d{2,}|season\s*[2-9]""").containsMatchIn(subLower)
+        )
+    if (isReturningSeries) return "New Season"
+
+    return resolveConciseLanguageBadge(item.originalLanguage)
+}
+
+internal fun resolveConciseLanguageBadge(rawLang: String?): String? {
+    val code = rawLang?.trim()?.lowercase(Locale.US)?.substringBefore("-")?.substringBefore("_")
+        ?: return null
+    return when (code) {
+        "hi", "hin", "hindi" -> "Hindi"
+        "ta", "tam", "tamil" -> "Tamil"
+        "te", "tel", "telugu" -> "Telugu"
+        "ml", "mal", "malayalam" -> "Malayalam"
+        "kn", "kan", "kannada" -> "Kannada"
+        "ko", "kor", "korean" -> "Korean"
+        "ja", "jpn", "japanese" -> "Japanese"
+        "mr", "mar", "marathi" -> "Marathi"
+        "bn", "ben", "bengali" -> "Bengali"
+        else -> null
+    }
+}
+
+private fun sanitizePosterSubtitle(item: MediaItem): String {
+    val raw = item.subtitle.trim()
+    if (raw.isEmpty()) return ""
+    if (item.source.isSeries && Regex("""(?i)\b(ep|episode)\s*\d+\b""").containsMatchIn(raw)) {
+        return "New Season"
+    }
+    return raw
+}
+
 /**
- * Cinema Top 10 poster card featuring a bold outlined rank numeral tucked along the left edge
- * of a borderless 2:3 poster.
+ * Midnight Glass Ranked Poster Card (kept compatible with Top10PosterCard callers).
  */
 @Composable
 fun Top10PosterCard(
@@ -276,78 +379,14 @@ fun Top10PosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val posterWidth = 118.dp
-    val posterHeight = 177.dp
-    Box(
-        modifier = modifier
-            .width(152.dp)
-            .height(posterHeight + 8.dp)
-            .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = "Number $rank, ${item.title}" }
-            .testTag("top10_card_${rank}_${item.mediaKey}"),
-    ) {
-        // Outlined cinema rank numeral
-        val rankStr = rank.toString()
-        val numeralStyle = MaterialTheme.typography.displayLarge.copy(
-            fontWeight = FontWeight.Black,
-            fontSize = androidx.compose.ui.unit.TextUnit(74f, androidx.compose.ui.unit.TextUnitType.Sp),
-        )
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(bottom = 2.dp),
-        ) {
-            Text(
-                text = rankStr,
-                style = numeralStyle.copy(
-                    drawStyle = androidx.compose.ui.graphics.drawscope.Stroke(width = 4.5f),
-                ),
-                color = Color.White.copy(alpha = 0.72f),
-            )
-            Text(
-                text = rankStr,
-                style = numeralStyle,
-                color = MaterialTheme.colorScheme.background,
-            )
-        }
-
-        // Borderless 2:3 poster offset right so rank numeral peeks cleanly
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .size(width = posterWidth, height = posterHeight)
-                .clip(RoundedCornerShape(12.dp)),
-        ) {
-            PixelSizedImage(
-                url = item.posterUrl,
-                contentDescription = null,
-                width = posterWidth,
-                height = posterHeight,
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color(0xD90F1014)),
-                        ),
-                    ),
-            )
-            Text(
-                text = item.title,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(horizontal = 8.dp, vertical = 7.dp),
-            )
-        }
-    }
+    PosterCard(
+        item = item,
+        onClick = onClick,
+        modifier = modifier.testTag("top10_card_${rank}_${item.mediaKey}"),
+        width = 128.dp,
+        posterHeight = 192.dp,
+        rankBadge = rank,
+    )
 }
 
 @Composable
@@ -356,20 +395,16 @@ fun LiveChannelCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     width: Dp = 188.dp,
-    height: Dp = 112.dp,
+    height: Dp = 106.dp,
 ) {
     val desc = "${item.title}, Live TV channel, ${item.subtitle}"
-    Card(
-        onClick = onClick,
+    MidnightGlassSurface(
         modifier = modifier
             .width(width)
+            .pressScaleClickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = desc }
             .testTag("live_channel_card_${item.exactId}"),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shape = RoundedCornerShape(16.dp),
     ) {
         Column {
             Box(
@@ -391,7 +426,7 @@ fun LiveChannelCard(
                         url = item.posterUrl,
                         contentDescription = null,
                         width = 120.dp,
-                        height = 64.dp,
+                        height = 60.dp,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.padding(12.dp),
                     )
@@ -399,15 +434,15 @@ fun LiveChannelCard(
                     Icon(
                         imageVector = OmniIcons.LiveTv,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(36.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(34.dp),
                     )
                 }
 
                 // LIVE pill
                 Surface(
                     color = MaterialTheme.colorScheme.tertiaryContainer,
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(7.dp),
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(8.dp),
@@ -443,7 +478,7 @@ fun LiveChannelCard(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = item.subtitle.ifBlank { "Public Broadcast" },
+                    text = item.subtitle.ifBlank { "Live Broadcast" },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

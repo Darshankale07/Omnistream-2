@@ -35,9 +35,13 @@ import com.example.core.AppLogger
 import com.example.core.FriendlyError
 import com.example.core.SecureSettingsStore
 import com.example.core.UrlSecurity
+import com.example.data.download.DownloadEnqueueResult
 import com.example.data.download.DownloadMediaType
 import com.example.data.download.DownloadRequestSpec
 import com.example.data.download.OfflineDownloadRepository
+import com.example.data.download.StorageSpaceChecker
+import com.example.data.local.entity.ContentReactionType
+import com.example.data.remote.provider.MirrorHealthScorer
 import com.example.data.remote.provider.ServerHealthBadge
 import com.example.data.remote.provider.ServerStatusItem
 import com.example.data.remote.provider.StremioAddonProvider
@@ -105,6 +109,9 @@ data class PlayerUiState(
     val supportsServerSwitch: Boolean = false,
     val isResolving: Boolean = true,
     val isRecoveringStream: Boolean = false,
+    val isReconnecting: Boolean = false,
+    val reconnectAttempt: Int = 0,
+    val isWakingServer: Boolean = false,
     val isBuffering: Boolean = false,
     val isPlaying: Boolean = false,
     val currentPositionMs: Long = 0L,
@@ -146,6 +153,7 @@ data class PlayerUiState(
     val localSubtitleName: String? = null,
     val subtitleStyle: SubtitleStylePreferences = SubtitleStylePreferences(),
     val subtitleOffsetMs: Long = 0L,
+    val audioSyncOffsetMs: Long = 0L,
     val isFetchingFallbackSubtitles: Boolean = false,
     // Dual-Mode Watch Screen metadata & quick actions
     val baseTitle: String = "",
@@ -174,6 +182,8 @@ data class PlayerUiState(
     val activeStreamUrl: String? = null,
     val lanCastUrl: String? = null,
     val watchParty: WatchPartyState = WatchPartyState(),
+    val selectedReaction: ContentReactionType? = null,
+    val showPostWatchReactionPrompt: Boolean = false,
     val snackbarMessage: String? = null,
 ) {
     val hasEpisodesDrawer: Boolean
@@ -213,6 +223,7 @@ class PlayerViewModel(
     private val skipSegmentsRepository: SkipSegmentsRepository? = null,
     private val onlineSubtitleSearchRepository: OnlineSubtitleSearchRepository? = null,
     private val recommendationRepository: RecommendationRepository? = null,
+    private val mirrorHealthScorer: MirrorHealthScorer? = null,
 ) : ViewModel() {
 
     private val source: MediaSource = request.source
@@ -286,7 +297,17 @@ class PlayerViewModel(
     private var excludedProvidersForSession: MutableSet<String> = mutableSetOf()
     private var preferredProviderId: String? = null
     private var appliedInitialAudioTrackPreference: Boolean = false
+    private var appliedInitialSubtitleTrackPreference: Boolean = false
     private var explicitVideoTrackSelected: Boolean = false
+    private var activeSelectedOnlineSubtitle: ExternalSubtitleTrack? = null
+
+    private val reconnectController = NetworkReconnectController()
+    private var reconnectJob: Job? = null
+    private var wakingServerJob: Job? = null
+    private val connectivityMonitor = DeviceConnectivityMonitor(
+        context = appContext,
+        onNetworkBecameAvailable = ::onConnectivityRestored,
+    )
 
     private var uiTickerJob: Job? = null
     private var saveProgressJob: Job? = null
@@ -307,6 +328,18 @@ class PlayerViewModel(
     private var onlineSubtitleSearchJob: Job? = null
     private var resolvedImdbId: String? = exactId.takeIf { it.startsWith("tt", ignoreCase = true) }
 
+    // On-device EWMA Mirror Health telemetry + post-watch reaction prompt state
+    @Volatile
+    private var playAttemptStartMs: Long = 0L
+    @Volatile
+    private var reachedFirstFrameForAttempt: Boolean = false
+    @Volatile
+    private var midPlaybackRebufferCount: Int = 0
+    @Volatile
+    private var activeMirrorHostKey: String? = null
+    private var postWatchPromptDismissed: Boolean = false
+    private var userSwitchedAnimeTrackInSession: Boolean = false
+
     private val effectiveOnlineSubtitleRepo: OnlineSubtitleSearchRepository?
         get() = onlineSubtitleSearchRepository ?: openSubtitlesClient?.let {
             OnlineSubtitleSearchRepository(
@@ -323,9 +356,39 @@ class PlayerViewModel(
             val duration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: lastKnownDurationMs
             val buffered = player.bufferedPosition.coerceAtLeast(0L)
             lastKnownDurationMs = duration
+            if (playbackState == Player.STATE_READY) {
+                reconnectJob?.cancel()
+                reconnectController.onPlaybackRecovered()
+                if (!reachedFirstFrameForAttempt) {
+                    reachedFirstFrameForAttempt = true
+                    val rttMs = if (playAttemptStartMs > 0L) {
+                        (System.currentTimeMillis() - playAttemptStartMs).coerceAtLeast(1L)
+                    } else {
+                        800L
+                    }
+                    activeMirrorHostKey?.let { hostKey ->
+                        mirrorHealthScorer?.recordPlaybackSuccess(
+                            hostOrProvider = hostKey,
+                            startupRttMs = rttMs,
+                            rebufferStalls = 0,
+                        )
+                    }
+                }
+            } else if (playbackState == Player.STATE_BUFFERING && reachedFirstFrameForAttempt) {
+                midPlaybackRebufferCount += 1
+                activeMirrorHostKey?.let { hostKey ->
+                    mirrorHealthScorer?.recordRebufferStall(
+                        hostOrProvider = hostKey,
+                        stallsInSession = midPlaybackRebufferCount,
+                    )
+                }
+            }
             _uiState.update {
                 it.copy(
                     isBuffering = buffering,
+                    isReconnecting = if (playbackState == Player.STATE_READY) false else it.isReconnecting,
+                    reconnectAttempt = if (playbackState == Player.STATE_READY) 0 else it.reconnectAttempt,
+                    isWakingServer = if (playbackState == Player.STATE_READY) false else it.isWakingServer,
                     durationMs = duration,
                     bufferedPositionMs = buffered,
                     isPlaying = player.isPlaying,
@@ -333,6 +396,7 @@ class PlayerViewModel(
             }
             if (playbackState == Player.STATE_ENDED) {
                 persistCurrentProgress()
+                evaluatePostWatchReactionPrompt(posMs = duration.coerceAtLeast(1L), durationMs = duration.coerceAtLeast(1L))
                 if (_uiState.value.sleepTimerOption == SleepTimerOption.END_OF_EPISODE) {
                     player.pause()
                     _uiState.update {
@@ -361,6 +425,59 @@ class PlayerViewModel(
 
         override fun onPlayerError(error: PlaybackException) {
             AppLogger.w("PlayerViewModel", "ExoPlayer error code=${error.errorCode}", error)
+            if (!reachedFirstFrameForAttempt) {
+                val elapsedMs = if (playAttemptStartMs > 0L) {
+                    (System.currentTimeMillis() - playAttemptStartMs).coerceAtLeast(1L)
+                } else {
+                    null
+                }
+                activeMirrorHostKey?.let { hostKey ->
+                    mirrorHealthScorer?.recordPlaybackFailure(
+                        hostOrProvider = hostKey,
+                        timeoutOrRttMs = elapsedMs,
+                    )
+                }
+            }
+            val currentPlayback = resolvedPlayback
+            if (currentPlayback != null &&
+                !currentPlayback.isOfflinePlayback &&
+                NetworkReconnectPolicy.isTransientNetworkError(error)
+            ) {
+                val resumePos = _playerFlow.value?.currentPosition
+                    ?.coerceAtLeast(0L)
+                    ?.takeIf { it > 0L }
+                    ?: lastKnownPositionMs
+                lastKnownPositionMs = resumePos
+                when (
+                    val decision = reconnectController.onTransientError(
+                        currentPositionMs = resumePos,
+                        isCurrentlyOnline = isNetworkAvailableProvider(),
+                    )
+                ) {
+                    is ReconnectDecision.ScheduleRetry -> {
+                        _uiState.update {
+                            it.copy(
+                                isReconnecting = true,
+                                reconnectAttempt = decision.attemptNumber,
+                                isBuffering = true,
+                                isPlaying = false,
+                                error = null,
+                            )
+                        }
+                        reconnectJob?.cancel()
+                        if (!decision.waitForConnectivity) {
+                            reconnectJob = viewModelScope.launch {
+                                delay(decision.delayMs)
+                                retryCurrentPlaybackFrom(resumePos)
+                            }
+                        }
+                        return
+                    }
+                    ReconnectDecision.Exhausted -> {
+                        _uiState.update { it.copy(isReconnecting = false, reconnectAttempt = 0) }
+                    }
+                }
+            }
             val recoverableHttp = AnimeHttpDataSourceBuilder.extractRecoverableHttpStatusCode(error)
             if (recoverableHttp != null && source.supportsStreamAdapter && !attemptedFallbackRecovery) {
                 attemptHttpErrorRecovery(recoverableHttp)
@@ -372,6 +489,9 @@ class PlayerViewModel(
                     isBuffering = false,
                     isPlaying = false,
                     isRecoveringStream = false,
+                    isReconnecting = false,
+                    reconnectAttempt = 0,
+                    isWakingServer = false,
                     error = FriendlyError.PLAYBACK_FAILED,
                 )
             }
@@ -379,6 +499,7 @@ class PlayerViewModel(
     }
 
     init {
+        connectivityMonitor.start()
         if (settingsStore != null) {
             viewModelScope.launch {
                 settingsStore.subtitleStyle.collect { style ->
@@ -386,13 +507,31 @@ class PlayerViewModel(
                 }
             }
             viewModelScope.launch {
-                settingsStore.preferredAudioLanguage.collect { pref ->
+                settingsStore.moviesSeriesAudioLanguage.collect { pref ->
                     preferredAudioPref = pref
                 }
             }
             viewModelScope.launch {
                 settingsStore.preferredSubtitleLanguage.collect { pref ->
                     preferredSubtitlePref = pref
+                }
+            }
+            viewModelScope.launch {
+                settingsStore.audioSyncOffsetMs.collect { offsetMs ->
+                    val clamped = AudioSyncOffsetHelper.clampOffsetMs(offsetMs)
+                    _uiState.update { it.copy(audioSyncOffsetMs = clamped) }
+                }
+            }
+        }
+        recommendationRepository?.let { recRepo ->
+            viewModelScope.launch {
+                recRepo.observeReaction(reactionMediaKey()).collect { reaction ->
+                    _uiState.update {
+                        it.copy(
+                            selectedReaction = reaction,
+                            showPostWatchReactionPrompt = if (reaction != null) false else it.showPostWatchReactionPrompt,
+                        )
+                    }
                 }
             }
         }
@@ -406,6 +545,26 @@ class PlayerViewModel(
         resolveAndPrepare()
     }
 
+    private fun onConnectivityRestored() {
+        if (reconnectController.onNetworkAvailable()) {
+            val resumePos = reconnectController.pendingResumePositionMs
+            reconnectJob?.cancel()
+            reconnectJob = viewModelScope.launch {
+                retryCurrentPlaybackFrom(resumePos)
+            }
+        }
+    }
+
+    private fun retryCurrentPlaybackFrom(resumePositionMs: Long) {
+        val playback = resolvedPlayback ?: return
+        val targetPos = if (playback.isLive) 0L else resumePositionMs.coerceAtLeast(0L)
+        prepareSingleExoPlayer(
+            playback = playback,
+            startPositionMs = targetPos,
+            playWhenReady = true,
+        )
+    }
+
     fun resolveAndPrepare(
         forceRefresh: Boolean = false,
         explicitStartPosMs: Long? = null,
@@ -416,18 +575,31 @@ class PlayerViewModel(
                 retriedExpiredStream = false
                 attemptedFallbackRecovery = false
             }
+            reconnectJob?.cancel()
+            wakingServerJob?.cancel()
+            reconnectController.reset()
             appliedInitialAudioTrackPreference = false
+            appliedInitialSubtitleTrackPreference = false
             fallbackSubtitleJob?.cancel()
 
             if (settingsStore != null) {
-                preferredAudioPref = settingsStore.preferredAudioLanguage.first()
+                preferredAudioPref = settingsStore.moviesSeriesAudioLanguage.first()
                 preferredSubtitlePref = settingsStore.preferredSubtitleLanguage.first()
+                if (source.isAnime && !userSwitchedAnimeTrackInSession && currentAnimeEpisodeId.isBlank()) {
+                    val savedAnimeMode = settingsStore.animeAudioMode.first()
+                    if (savedAnimeMode != _uiState.value.animeAudioTrack) {
+                        _uiState.update { it.copy(animeAudioTrack = savedAnimeMode) }
+                    }
+                }
             }
 
             _uiState.update {
                 it.copy(
                     isResolving = true,
                     isRecoveringStream = forceRefresh,
+                    isReconnecting = false,
+                    reconnectAttempt = 0,
+                    isWakingServer = false,
                     error = null,
                     isOfflineError = false,
                     seasonNumber = currentSeasonNumber,
@@ -440,6 +612,14 @@ class PlayerViewModel(
                         episodeTitle = currentEpisodeTitle,
                     ),
                 )
+            }
+            if (source.isAnime && request.effectiveStreamUrl.isNullOrBlank()) {
+                wakingServerJob = viewModelScope.launch {
+                    delay(RENDER_COLD_START_HINT_DELAY_MS)
+                    if (_uiState.value.isResolving) {
+                        _uiState.update { it.copy(isWakingServer = true) }
+                    }
+                }
             }
 
             val directUri = request.effectiveStreamUrl?.trim()?.takeIf { it.isNotBlank() }
@@ -758,6 +938,7 @@ class PlayerViewModel(
         defaultError: FriendlyError,
         allowTrailerFallback: Boolean,
     ) {
+        wakingServerJob?.cancel()
         val offline = !isNetworkAvailableProvider()
         _playerFlow.value?.pause()
 
@@ -768,6 +949,9 @@ class PlayerViewModel(
                     it.copy(
                         isResolving = false,
                         isRecoveringStream = false,
+                        isReconnecting = false,
+                        reconnectAttempt = 0,
+                        isWakingServer = false,
                         isBuffering = false,
                         isPlaying = false,
                         connectingServerName = null,
@@ -786,6 +970,9 @@ class PlayerViewModel(
             it.copy(
                 isResolving = false,
                 isRecoveringStream = false,
+                isReconnecting = false,
+                reconnectAttempt = 0,
+                isWakingServer = false,
                 isBuffering = false,
                 isPlaying = false,
                 connectingServerName = null,
@@ -968,6 +1155,7 @@ class PlayerViewModel(
                 ?: "Server 1 • Auto"
         }
 
+        wakingServerJob?.cancel()
         skipSegmentsJob?.cancel()
         autoSkippedSegmentIds.clear()
 
@@ -996,6 +1184,9 @@ class PlayerViewModel(
                 activeProviderQualityUrl = matchingProviderQuality?.streamUrl?.takeIf { playback.availableQualities.size > 1 },
                 isResolving = false,
                 isRecoveringStream = false,
+                isReconnecting = false,
+                reconnectAttempt = 0,
+                isWakingServer = false,
                 connectingServerName = null,
                 fallbackTrailerYoutubeId = null,
                 embedWebUrl = null,
@@ -1329,8 +1520,10 @@ class PlayerViewModel(
         lastKnownPositionMs = exactPos
         retriedExpiredStream = false
         attemptedFallbackRecovery = false
+        userSwitchedAnimeTrackInSession = true
 
         viewModelScope.launch {
+            settingsStore?.saveAnimeAudioMode(track)
             _uiState.update {
                 it.copy(
                     animeAudioTrack = track,
@@ -1369,7 +1562,7 @@ class PlayerViewModel(
 
         val matchingPref = AudioLanguagePreference.fromCodeOrDefault(variant.languageCode)
         preferredAudioPref = matchingPref
-        viewModelScope.launch { settingsStore?.savePreferredAudioLanguage(matchingPref) }
+        viewModelScope.launch { settingsStore?.saveMoviesSeriesAudioLanguage(matchingPref) }
 
         val effectiveHeaders = if (variant.effectiveHeadersMap().isNotEmpty()) variant.headers else current.headers
         val effectiveMap = if (variant.effectiveHeadersMap().isNotEmpty()) {
@@ -1399,9 +1592,9 @@ class PlayerViewModel(
             .addOverride(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
             .build()
         val matchingPref = AudioLanguagePreference.fromCodeOrDefault(option.languageCode)
-        if (option.languageCode != null) {
+        if (option.languageCode != null && !source.isAnime) {
             preferredAudioPref = matchingPref
-            viewModelScope.launch { settingsStore?.savePreferredAudioLanguage(matchingPref) }
+            viewModelScope.launch { settingsStore?.saveMoviesSeriesAudioLanguage(matchingPref) }
         }
     }
 
@@ -1530,6 +1723,26 @@ class PlayerViewModel(
         }
     }
 
+    /**
+     * Adjusts Bluetooth audio sync latency compensation in 50ms increments clamped to [-500ms, +500ms],
+     * persisted in DataStore and synchronized with subtitle cue timing.
+     */
+    fun adjustAudioSyncOffset(deltaMs: Long) {
+        val current = _uiState.value.audioSyncOffsetMs
+        val next = AudioSyncOffsetHelper.clampOffsetMs(current + deltaMs)
+        if (next == current) return
+        _uiState.update { it.copy(audioSyncOffsetMs = next) }
+        viewModelScope.launch { settingsStore?.saveAudioSyncOffsetMs(next) }
+        updateZeroRestartSubtitleCues(lastKnownPositionMs)
+    }
+
+    fun resetAudioSyncOffset() {
+        if (_uiState.value.audioSyncOffsetMs == 0L) return
+        _uiState.update { it.copy(audioSyncOffsetMs = 0L) }
+        viewModelScope.launch { settingsStore?.saveAudioSyncOffsetMs(0L) }
+        updateZeroRestartSubtitleCues(lastKnownPositionMs)
+    }
+
     private fun reattachCurrentMediaPreservingPosition(enableSubtitles: Boolean) {
         val playback = resolvedPlayback ?: return
         val player = _playerFlow.value ?: return
@@ -1566,6 +1779,14 @@ class PlayerViewModel(
         activeRequestHeaders = sanitizedHeadersMap
         lastPreparedStartPositionMs = startPositionMs
         lastPreparedHeaders = sanitizedHeadersMap
+        playAttemptStartMs = System.currentTimeMillis()
+        reachedFirstFrameForAttempt = false
+        midPlaybackRebufferCount = 0
+        activeMirrorHostKey = if (playback.isOfflinePlayback) {
+            null
+        } else {
+            MirrorHealthScorer.extractHostKeyFromUrl(playback.streamUrl) ?: playback.providerId
+        }
 
         val existingPlayer = _playerFlow.value
         val player = existingPlayer ?: createExoPlayer(sanitizedHeadersMap)
@@ -1627,25 +1848,24 @@ class PlayerViewModel(
             appContext = appContext,
             headersProvider = { activeRequestHeaders },
             offlineCache = offlineCache,
-            subtitleOffsetMsProvider = { _uiState.value.subtitleOffsetMs },
+            subtitleOffsetMsProvider = { _uiState.value.subtitleOffsetMs + _uiState.value.audioSyncOffsetMs },
         )
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
-        return ExoPlayer.Builder(appContext)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .setLoadControl(DefaultLoadControl())
-            .build()
-            .apply {
-                addListener(playerListener)
-                trackSelectionParameters = trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                    .build()
-                OmniAudioSessionBridge.activePlayer = this
-                val sessionId = audioSessionId
-                if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
-                    audioDspController.attachToSession(sessionId, _uiState.value.audioDsp)
-                }
+        return ExoPlayerHardeningConfig.buildHardenedExoPlayer(
+            context = appContext,
+            mediaSourceFactory = mediaSourceFactory,
+        ).apply {
+            addListener(playerListener)
+            trackSelectionParameters = trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+            OmniAudioSessionBridge.activePlayer = this
+            val sessionId = audioSessionId
+            if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+                audioDspController.attachToSession(sessionId, _uiState.value.audioDsp)
             }
+        }
     }
 
     fun cycleAspectRatio() {
@@ -1784,6 +2004,10 @@ class PlayerViewModel(
                 source.isSeries -> DownloadMediaType.SERIES
                 else -> DownloadMediaType.MOVIE
             }
+            val mergedSubtitles = buildList {
+                activeSelectedOnlineSubtitle?.let { add(it) }
+                addAll(playback.externalSubtitles)
+            }.distinctBy { it.url }
             val spec = DownloadRequestSpec(
                 mediaId = exactId,
                 mediaType = mediaType,
@@ -1798,14 +2022,34 @@ class PlayerViewModel(
                 qualityLabel = _uiState.value.selectedQualityLabel,
                 audioLanguage = if (source.isAnime) _uiState.value.animeAudioTrack.name else "Auto",
                 headers = playback.headers,
-                subtitles = playback.externalSubtitles,
+                subtitles = mergedSubtitles,
             )
-            val result = repo.enqueueDownload(spec)
-            _uiState.update {
-                it.copy(
-                    isDownloadEnqueued = result != null,
-                    snackbarMessage = if (result != null) "Download started" else "Unable to start download",
-                )
+            when (val result = repo.enqueueDownloadChecked(spec)) {
+                is DownloadEnqueueResult.Enqueued -> {
+                    _uiState.update {
+                        it.copy(
+                            isDownloadEnqueued = true,
+                            snackbarMessage = "Download started",
+                        )
+                    }
+                }
+                is DownloadEnqueueResult.InsufficientStorage -> {
+                    val freeMb = StorageSpaceChecker.formatFreeMb(result.availableBytes)
+                    _uiState.update {
+                        it.copy(
+                            isDownloadEnqueued = false,
+                            snackbarMessage = "Not enough storage ($freeMb MB free). Free at least 500 MB to download.",
+                        )
+                    }
+                }
+                is DownloadEnqueueResult.Failed -> {
+                    _uiState.update {
+                        it.copy(
+                            isDownloadEnqueued = false,
+                            snackbarMessage = "Unable to start download",
+                        )
+                    }
+                }
             }
         }
     }
@@ -2002,11 +2246,20 @@ class PlayerViewModel(
                 }
             } else {
                 primaryOverlayCues = cues
+                activeSelectedOnlineSubtitle = track
                 // Disable ExoPlayer built-in text renderer to prevent duplicate primary captions
                 _playerFlow.value?.let { p ->
                     p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                         .build()
+                }
+                val matchedPref = SubtitleLanguagePreference.entries.firstOrNull { pref ->
+                    pref != SubtitleLanguagePreference.OFF &&
+                        (pref.matchesLanguage(track.language) || pref.matchesLanguage(track.label))
+                }
+                if (matchedPref != null) {
+                    preferredSubtitlePref = matchedPref
+                    settingsStore?.savePreferredSubtitleLanguage(matchedPref)
                 }
                 _uiState.update {
                     it.copy(
@@ -2030,7 +2283,7 @@ class PlayerViewModel(
     }
 
     private fun updateZeroRestartSubtitleCues(positionMs: Long) {
-        val offset = _uiState.value.subtitleOffsetMs
+        val offset = _uiState.value.subtitleOffsetMs + _uiState.value.audioSyncOffsetMs
         val primaryText = SrtVttCueParser.activeCueTextAt(primaryOverlayCues, positionMs, offset)
         val secondaryText = SrtVttCueParser.activeCueTextAt(secondaryOverlayCues, positionMs, offset)
         if (primaryText != _uiState.value.primaryOverlayCueText ||
@@ -2453,8 +2706,12 @@ class PlayerViewModel(
             )
         }
         val langCode = group.getTrackFormat(option.trackIndex).language
-        if (!langCode.isNullOrBlank()) {
-            val matched = SubtitleLanguagePreference.fromCodeOrDefault(langCode)
+        val matched = SubtitleLanguagePreference.entries.firstOrNull { pref ->
+            pref != SubtitleLanguagePreference.OFF &&
+                (pref.matchesLanguage(langCode) || pref.matchesLanguage(option.label))
+        }
+        if (matched != null) {
+            preferredSubtitlePref = matched
             viewModelScope.launch { settingsStore?.savePreferredSubtitleLanguage(matched) }
         }
     }
@@ -2633,12 +2890,31 @@ class PlayerViewModel(
             }
         }
 
+        if (!appliedInitialSubtitleTrackPreference &&
+            preferredSubtitlePref != SubtitleLanguagePreference.OFF &&
+            subtitleOptions.isNotEmpty() &&
+            primaryOverlayCues.isEmpty()
+        ) {
+            appliedInitialSubtitleTrackPreference = true
+            val subMatch = subtitleOptions.firstOrNull { opt ->
+                val trackLang = tracks.groups.getOrNull(opt.groupIndex)
+                    ?.getTrackFormat(opt.trackIndex)
+                    ?.language
+                preferredSubtitlePref.matchesLanguage(trackLang) ||
+                    preferredSubtitlePref.matchesLanguage(opt.label)
+            }
+            if (subMatch != null && !subMatch.selected) {
+                selectEmbeddedSubtitle(subMatch)
+                selectedSubLabel = subMatch.label
+            }
+        }
+
         _uiState.update {
             it.copy(
                 embeddedVideoTracks = sortedVideoTracks,
                 embeddedAudioTracks = audioOptions,
                 embeddedSubtitles = subtitleOptions,
-                selectedSubtitleLabel = selectedSubLabel,
+                selectedSubtitleLabel = selectedSubLabel ?: it.selectedSubtitleLabel,
             )
         }
     }
@@ -2665,6 +2941,7 @@ class PlayerViewModel(
                         }
                         if (player.isPlaying) {
                             evaluateAutoSkipAtPosition(pos)
+                            evaluatePostWatchReactionPrompt(posMs = pos, durationMs = dur)
                             // A-B Repeat Loop enforcement
                             val ab = _uiState.value.abRepeat
                             if (ab.shouldLoopBackToA(pos)) {
@@ -2801,6 +3078,9 @@ class PlayerViewModel(
                 )
             }
         }
+        reconnectJob?.cancel()
+        wakingServerJob?.cancel()
+        connectivityMonitor.stop()
         watchPartySyncJob?.cancel()
         onlineSubtitleSearchJob?.cancel()
         watchPartyEngine.leaveRoom()
@@ -2830,6 +3110,7 @@ class PlayerViewModel(
     companion object {
         const val SKIP_INTRO_DELTA_MS = 85_000L
         const val AUTO_SKIP_UNDO_TOAST_MS = 3_000L
+        const val RENDER_COLD_START_HINT_DELAY_MS = 2_500L
         const val MIRROR_SERVER_PREFIX = "mirror:"
 
         @Suppress("DEPRECATION")
@@ -2850,6 +3131,62 @@ class PlayerViewModel(
         }
     }
 
+    private fun reactionMediaKey(): String = if (source.isAnime) {
+        "ANIME:$anilistId"
+    } else {
+        "${source.name}:$exactId"
+    }
+
+    private fun evaluatePostWatchReactionPrompt(posMs: Long, durationMs: Long) {
+        if (source.isLive || postWatchPromptDismissed || recommendationRepository == null) return
+        if (_uiState.value.selectedReaction != null || _uiState.value.showPostWatchReactionPrompt) return
+        if (durationMs > 0L && (posMs.toDouble() / durationMs.toDouble()) >= 0.85) {
+            _uiState.update { it.copy(showPostWatchReactionPrompt = true) }
+        }
+    }
+
+    fun dismissPostWatchReactionPrompt() {
+        postWatchPromptDismissed = true
+        _uiState.update { it.copy(showPostWatchReactionPrompt = false) }
+    }
+
+    fun togglePlayerReaction(reaction: ContentReactionType) {
+        val repo = recommendationRepository ?: return
+        val state = _uiState.value
+        val mediaType = when {
+            source.isAnime -> "ANIME"
+            source.isSeries -> "SERIES"
+            else -> "MOVIE"
+        }
+        val title = state.baseTitle.ifBlank { initialTitle }
+        val language = when {
+            source.isAnime -> "Japanese"
+            else -> mediaItemForLibrary?.originalLanguage.orEmpty()
+        }
+        val studioOrCast = when {
+            source.isAnime -> animeItemForCollection.studio.orEmpty()
+            else -> mediaItemForLibrary?.subtitle.orEmpty()
+        }
+        viewModelScope.launch {
+            val saved = repo.toggleReaction(
+                mediaId = reactionMediaKey(),
+                mediaType = mediaType,
+                title = title,
+                reaction = reaction,
+                genres = state.genres,
+                language = language,
+                studioOrCast = studioOrCast,
+            )
+            postWatchPromptDismissed = true
+            _uiState.update {
+                it.copy(
+                    selectedReaction = saved,
+                    showPostWatchReactionPrompt = false,
+                )
+            }
+        }
+    }
+
     class Factory(
         private val appContext: Context,
         private val mediaHttpClient: OkHttpClient,
@@ -2866,6 +3203,7 @@ class PlayerViewModel(
         private val skipSegmentsRepository: SkipSegmentsRepository? = null,
         private val onlineSubtitleSearchRepository: OnlineSubtitleSearchRepository? = null,
         private val recommendationRepository: RecommendationRepository? = null,
+        private val mirrorHealthScorer: MirrorHealthScorer? = null,
         private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build(),
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -2885,6 +3223,7 @@ class PlayerViewModel(
             skipSegmentsRepository = skipSegmentsRepository,
             onlineSubtitleSearchRepository = onlineSubtitleSearchRepository,
             recommendationRepository = recommendationRepository,
+            mirrorHealthScorer = mirrorHealthScorer,
             moshi = moshi,
         ) as T
     }

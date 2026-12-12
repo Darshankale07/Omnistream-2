@@ -209,9 +209,9 @@ fun OttScrubBar(
     ) {
         if (isScrubbing) {
             Surface(
-                color = Color(0xDD090B10),
+                color = com.example.ui.theme.MidnightSheet.copy(alpha = 0.94f),
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)),
                 modifier = Modifier
                     .padding(bottom = 4.dp)
                     .testTag("player_scrub_timestamp_preview"),
@@ -825,7 +825,7 @@ fun OttSwitchServerBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        containerColor = com.example.ui.theme.MidnightSheet,
         modifier = Modifier.testTag("player_switch_server_sheet"),
     ) {
         Column(

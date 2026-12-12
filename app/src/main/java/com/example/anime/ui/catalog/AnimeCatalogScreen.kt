@@ -92,17 +92,16 @@ private val ANIME_GENRES = listOf(
     "Thriller",
 )
 
-private val ANIME_MODE_TABS = listOf(
-    R.string.anime_tab_discover,
-    R.string.anime_tab_schedule,
-    R.string.anime_tab_search,
-    R.string.anime_tab_collection,
-)
-
 private val ANIME_STATUS_FILTERS = listOf(
     AnimeStatus.RELEASING to "Airing",
     AnimeStatus.FINISHED to "Finished",
     AnimeStatus.NOT_YET_RELEASED to "Upcoming",
+)
+
+private val ANIME_SEGMENT_LABELS = listOf(
+    "Discover",
+    "Schedule (IST)",
+    "My Anime",
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -111,61 +110,84 @@ fun AnimeCatalogScreen(
     viewModel: AnimeCatalogViewModel,
     onOpenAnimeDetail: (Int) -> Unit,
     onResumeAnimeEpisode: (AnimeCollectionEntry) -> Unit,
+    onOpenSearch: (() -> Unit)? = null,
+    onOpenAiringAlerts: (() -> Unit)? = null,
+    onOpenMore: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var showInlineAnimeSearch by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(top = 12.dp),
+            .background(MaterialTheme.colorScheme.background),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 20.dp)) {
-            Text(
-                text = stringResource(R.string.nav_anime),
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Text(
-                text = stringResource(R.string.anime_subtitle_header),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        com.example.ui.components.MidnightFloatingHeader(
+            isScrolled = true,
+            onOpenSearch = {
+                if (onOpenSearch != null) onOpenSearch() else showInlineAnimeSearch = !showInlineAnimeSearch
+            },
+            onOpenAiringAlerts = {
+                if (onOpenAiringAlerts != null) onOpenAiringAlerts() else selectedTab = 1
+            },
+            onOpenProfileMore = onOpenMore,
+        )
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(6.dp))
 
-        TabRow(
-            selectedTabIndex = selectedTab,
-            containerColor = MaterialTheme.colorScheme.background,
-            contentColor = MaterialTheme.colorScheme.primary,
+        // Clean Midnight Glass 3-segment switcher: Discover | Schedule (IST) | My Anime
+        com.example.ui.components.MidnightGlassSurface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(999.dp),
         ) {
-            ANIME_MODE_TABS.forEachIndexed { index, labelRes ->
-                Tab(
-                    selected = selectedTab == index,
-                    onClick = { selectedTab = index },
-                    text = { Text(stringResource(labelRes)) },
-                    modifier = Modifier.testTag("anime_mode_tab_$index"),
-                )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ANIME_SEGMENT_LABELS.forEachIndexed { index, label ->
+                    val selected = !showInlineAnimeSearch && selectedTab == index
+                    val pillShape = RoundedCornerShape(999.dp)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(pillShape)
+                            .then(
+                                if (selected) {
+                                    Modifier.background(com.example.ui.theme.BrandPrimaryBrush)
+                                } else {
+                                    Modifier.background(Color.Transparent)
+                                },
+                            )
+                            .clickable(role = Role.Tab) {
+                                showInlineAnimeSearch = false
+                                selectedTab = index
+                            }
+                            .padding(vertical = 10.dp)
+                            .testTag("anime_mode_tab_$index"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
 
-        when (selectedTab) {
-            0 -> AnimeDiscoverTab(
-                state = state,
-                onRefresh = { viewModel.refreshFeeds(forceRefresh = true) },
-                onRetrySection = viewModel::retrySection,
-                onOpenAnimeDetail = onOpenAnimeDetail,
-            )
+        Spacer(modifier = Modifier.height(6.dp))
 
-            1 -> AnimeAiringScheduleTab(
-                state = state.schedule,
-                onSelectDay = viewModel::onScheduleDaySelected,
-                onRefresh = { viewModel.loadSchedule(forceRefresh = true) },
-                onOpenAnimeDetail = onOpenAnimeDetail,
-            )
-
-            2 -> AnimeSearchTab(
+        if (showInlineAnimeSearch) {
+            AnimeSearchTab(
                 state = state.search,
                 onQueryChange = viewModel::onSearchQueryChange,
                 onGenreChange = viewModel::onGenreFilterChange,
@@ -173,13 +195,29 @@ fun AnimeCatalogScreen(
                 onRetry = viewModel::retrySearch,
                 onOpenAnimeDetail = onOpenAnimeDetail,
             )
+        } else {
+            when (selectedTab) {
+                0 -> AnimeDiscoverTab(
+                    state = state,
+                    onRefresh = { viewModel.refreshFeeds(forceRefresh = true) },
+                    onRetrySection = viewModel::retrySection,
+                    onOpenAnimeDetail = onOpenAnimeDetail,
+                )
 
-            else -> AnimeCollectionTab(
-                entries = state.collection,
-                onOpenAnimeDetail = onOpenAnimeDetail,
-                onResumeEpisode = onResumeAnimeEpisode,
-                onRemove = viewModel::removeFromCollection,
-            )
+                1 -> AnimeAiringScheduleTab(
+                    state = state.schedule,
+                    onSelectDay = viewModel::onScheduleDaySelected,
+                    onRefresh = { viewModel.loadSchedule(forceRefresh = true) },
+                    onOpenAnimeDetail = onOpenAnimeDetail,
+                )
+
+                else -> AnimeCollectionTab(
+                    entries = state.collection,
+                    onOpenAnimeDetail = onOpenAnimeDetail,
+                    onResumeEpisode = onResumeAnimeEpisode,
+                    onRemove = viewModel::removeFromCollection,
+                )
+            }
         }
     }
 }

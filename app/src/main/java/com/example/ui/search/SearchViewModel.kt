@@ -30,6 +30,7 @@ enum class SearchResultTab(val label: String) {
     MOVIES("Movies"),
     SERIES("Series"),
     ANIME("Anime"),
+    FREE("Free"),
 }
 
 data class SearchUiState(
@@ -56,6 +57,7 @@ data class SearchUiState(
             SearchResultTab.MOVIES -> results.filter { it.source.isMovie }
             SearchResultTab.SERIES -> results.filter { it.source.isSeries }
             SearchResultTab.ANIME -> results.filter { it.source == MediaSource.ANIME }
+            SearchResultTab.FREE -> results.filter { it.source == MediaSource.ARCHIVE_MOVIE }
         }
 
     companion object {
@@ -150,6 +152,7 @@ class SearchViewModel(
             SearchResultTab.MOVIES -> SearchCategory.MOVIES
             SearchResultTab.SERIES -> SearchCategory.TV
             SearchResultTab.ANIME -> SearchCategory.MOVIES
+            SearchResultTab.FREE -> SearchCategory.FREE
         }
         _uiState.update {
             it.copy(
@@ -176,7 +179,7 @@ class SearchViewModel(
         val mappedTab = when (category) {
             SearchCategory.MOVIES -> SearchResultTab.MOVIES
             SearchCategory.TV -> SearchResultTab.SERIES
-            SearchCategory.FREE -> SearchResultTab.ALL
+            SearchCategory.FREE -> SearchResultTab.FREE
         }
         _uiState.update {
             it.copy(
@@ -309,6 +312,7 @@ class SearchViewModel(
                 try {
                     val effectiveCategory = when (tab) {
                         SearchResultTab.SERIES -> SearchCategory.TV
+                        SearchResultTab.FREE -> SearchCategory.FREE
                         else -> category
                     }
                     engine.searchProgressively(

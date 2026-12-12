@@ -30,8 +30,9 @@ import com.example.data.local.LocalVideoItem
 import com.example.data.local.LocalVideoScanner
 
 enum class MySpaceSection(val label: String) {
+    WATCHLIST("My List"),
+    HISTORY("History"),
     DOWNLOADS("Downloads"),
-    WATCHLIST("Watchlist"),
     LOCAL_FILES("Local Files"),
 }
 
@@ -40,6 +41,7 @@ enum class LibraryCategoryTab {
     MOVIES,
     SERIES,
     ANIME,
+    HISTORY,
     DOWNLOADS,
     LOCAL_FILES,
 }
@@ -257,7 +259,8 @@ class LibraryViewModel(
         activeSectionFlow.value = section
         selectedTabFlow.value = when (section) {
             MySpaceSection.DOWNLOADS -> LibraryCategoryTab.DOWNLOADS
-            MySpaceSection.WATCHLIST -> if (selectedTabFlow.value in setOf(LibraryCategoryTab.DOWNLOADS, LibraryCategoryTab.LOCAL_FILES)) {
+            MySpaceSection.HISTORY -> LibraryCategoryTab.HISTORY
+            MySpaceSection.WATCHLIST -> if (selectedTabFlow.value in setOf(LibraryCategoryTab.DOWNLOADS, LibraryCategoryTab.LOCAL_FILES, LibraryCategoryTab.HISTORY)) {
                 LibraryCategoryTab.ALL
             } else {
                 selectedTabFlow.value
@@ -274,6 +277,7 @@ class LibraryViewModel(
         activeSectionFlow.value = when (tab) {
             LibraryCategoryTab.DOWNLOADS -> MySpaceSection.DOWNLOADS
             LibraryCategoryTab.LOCAL_FILES -> MySpaceSection.LOCAL_FILES
+            LibraryCategoryTab.HISTORY -> MySpaceSection.HISTORY
             else -> MySpaceSection.WATCHLIST
         }
     }
@@ -372,6 +376,12 @@ class LibraryViewModel(
     fun removeFromHistory(mediaKey: String) {
         viewModelScope.launch {
             libraryRepository.removeHistoryItem(mediaKey)
+        }
+    }
+
+    fun clearWatchHistory() {
+        viewModelScope.launch {
+            libraryRepository.clearHistory()
         }
     }
 

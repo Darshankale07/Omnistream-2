@@ -91,3 +91,16 @@
 -keep class com.example.data.local.dao.** { *; }
 -keep class com.example.anime.data.local.entity.** { *; }
 -keep class com.example.anime.data.local.dao.** { *; }
+-keepclassmembers enum com.example.data.local.entity.ContentReactionType {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Keep on-device recommendation & EWMA mirror health models
+-keep class com.example.domain.recommendation.** { *; }
+-keepclassmembers enum com.example.domain.recommendation.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keep class com.example.data.remote.provider.MirrorHealthScorer { *; }
+-keep class com.example.data.remote.provider.MirrorHealthScorer$** { *; }

@@ -1,15 +1,12 @@
 package com.example.ui.settings
 
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,35 +15,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,51 +42,67 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.R
-import com.example.anime.domain.model.ProviderHealthStatus
-import com.example.core.DebridServiceType
 import com.example.data.download.formatBytes
-import com.example.data.remote.DohProviderOption
-import com.example.domain.model.AudioLanguagePreference
-import com.example.domain.model.SubtitleLanguagePreference
-import com.example.ui.theme.CinemaCtaBg
-import com.example.ui.theme.CinemaCtaText
+import com.example.ui.components.MidnightCircularGlassButton
+import com.example.ui.components.MidnightGlassSurface
+import com.example.ui.components.OmniStreamBrandLockup
+import com.example.ui.components.pressScaleClickable
+import com.example.ui.theme.BrandDiagonalBrush
+import com.example.ui.theme.BrandElectricBlue
+import com.example.ui.theme.BrandMagentaPurple
+import com.example.ui.theme.BrandVividViolet
 import com.example.ui.theme.HairlineDivider
+import com.example.ui.theme.MidnightSheet
 import com.example.ui.theme.OmniIcons
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.launch
 
-private enum class SettingsSubView {
-    MAIN,
-    VIDEO_QUALITY,
-    AUDIO_SUBTITLES,
-    DOWNLOADS,
-    PARENTAL_LOCK,
-    APP_PREFERENCES,
+private enum class MoreSubView {
+    HUB,
+    PLAYBACK_SUBTITLES,
+    LANGUAGE_REGION,
+    APPEARANCE,
+    DOWNLOADS_STORAGE,
+    CONTENT_PRIVACY,
     ADVANCED_TECH,
+    ABOUT,
 }
 
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     onBack: () -> Unit = {},
+    isRootTab: Boolean = false,
+    onOpenAiringSchedule: () -> Unit = {},
+    onOpenLibrary: () -> Unit = {},
+    onOpenWatchHistory: () -> Unit = {},
+    onOpenMyList: () -> Unit = {},
+    onOpenDownloads: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    var activeView by rememberSaveable { mutableStateOf(SettingsSubView.MAIN) }
+    var activeView by rememberSaveable { mutableStateOf(MoreSubView.HUB) }
 
-    BackHandler(enabled = activeView != SettingsSubView.MAIN) {
-        activeView = SettingsSubView.MAIN
+    BackHandler(enabled = activeView != MoreSubView.HUB) {
+        activeView = MoreSubView.HUB
     }
 
     val showToast: (String) -> Unit = { msg ->
@@ -114,23 +116,137 @@ fun SettingsScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(bottom = innerPadding.calculateBottomPadding())
+                .statusBarsPadding()
+                .testTag("more_hub_screen"),
         ) {
-            // Top bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(
-                    onClick = {
-                        if (activeView != SettingsSubView.MAIN) {
-                            activeView = SettingsSubView.MAIN
-                        } else {
-                            onBack()
-                        }
+            if (activeView == MoreSubView.HUB) {
+                MoreHubTopBar(
+                    showBackButton = !isRootTab,
+                    onBack = onBack,
+                    onOpenAiringSchedule = onOpenAiringSchedule,
+                )
+            } else {
+                MoreSubScreenTopBar(
+                    title = when (activeView) {
+                        MoreSubView.PLAYBACK_SUBTITLES -> stringResource(R.string.more_row_playback_subtitles)
+                        MoreSubView.LANGUAGE_REGION -> stringResource(R.string.more_row_language_region)
+                        MoreSubView.APPEARANCE -> stringResource(R.string.more_row_appearance)
+                        MoreSubView.DOWNLOADS_STORAGE -> stringResource(R.string.more_row_downloads_storage)
+                        MoreSubView.CONTENT_PRIVACY -> stringResource(R.string.more_row_content_privacy)
+                        MoreSubView.ADVANCED_TECH -> stringResource(R.string.more_row_advanced_dev)
+                        MoreSubView.ABOUT -> stringResource(R.string.more_row_about)
+                        MoreSubView.HUB -> stringResource(R.string.nav_more)
                     },
+                    onBack = { activeView = MoreSubView.HUB },
+                )
+            }
+
+            when (activeView) {
+                MoreSubView.HUB -> MoreHubLevel1(
+                    state = state,
+                    onOpenLibrary = onOpenLibrary,
+                    onOpenWatchHistory = onOpenWatchHistory,
+                    onOpenMyList = onOpenMyList,
+                    onOpenDownloads = onOpenDownloads,
+                    onOpenAiringSchedule = onOpenAiringSchedule,
+                    onSelectSubView = { activeView = it },
+                )
+
+                MoreSubView.PLAYBACK_SUBTITLES -> PlaybackAndSubtitlesSubScreen(
+                    state = state,
+                    onSelectQuality = {
+                        viewModel.setDefaultVideoQuality(it)
+                        showToast("Default quality set to $it")
+                    },
+                    onSelectAudio = viewModel::selectPreferredAudioLanguage,
+                    onSelectSubtitle = viewModel::selectPreferredSubtitleLanguage,
+                    onSelectSubtitleSize = viewModel::setSubtitleSize,
+                    onSelectSubtitleColor = viewModel::setSubtitleColor,
+                    onSelectSubtitleBgOpacity = viewModel::setSubtitleBgOpacity,
+                    onToggleAutoplayNext = viewModel::setAutoplayNextEpisode,
+                    onToggleSkipIntro = viewModel::setSkipIntroEnabled,
+                )
+
+                MoreSubView.LANGUAGE_REGION -> LanguageRegionSubScreen(
+                    state = state,
+                    onSelectRegion = {
+                        viewModel.selectWatchRegion(it)
+                        showToast("Region updated to $it")
+                    },
+                    onSelectAudio = viewModel::selectPreferredAudioLanguage,
+                    onSelectSubtitle = viewModel::selectPreferredSubtitleLanguage,
+                )
+
+                MoreSubView.APPEARANCE -> AppearanceSubScreen(
+                    state = state,
+                    onToggleAmoled = viewModel::setAmoledPureBlack,
+                )
+
+                MoreSubView.DOWNLOADS_STORAGE -> DownloadsStorageSubScreen(
+                    state = state,
+                    onToggleWifiOnly = viewModel::setWifiOnlyDownloads,
+                    onClearCache = { viewModel.clearCache { showToast("Cache cleared") } },
+                    onDeleteAllDownloads = {
+                        viewModel.deleteAllDownloads { showToast("All offline downloads deleted") }
+                    },
+                )
+
+                MoreSubView.CONTENT_PRIVACY -> {
+                    val resetToastText = stringResource(R.string.settings_recommendations_reset_toast)
+                    ContentPrivacySubScreen(
+                        state = state,
+                        onSavePin = { pin ->
+                            viewModel.saveParentalPin(pin) { ok ->
+                                showToast(if (ok) "Parental PIN lock enabled" else "Enter 4 to 8 digits")
+                            }
+                        },
+                        onDisableWithPin = { pin ->
+                            viewModel.disableParentalLockWithPin(pin) { ok ->
+                                showToast(if (ok) "Parental lock disabled" else "Incorrect PIN")
+                            }
+                        },
+                        onResetRecommendations = {
+                            viewModel.resetRecommendations { showToast(resetToastText) }
+                        },
+                        onClearHistory = {
+                            viewModel.clearHistory { showToast("Watch history cleared") }
+                        },
+                    )
+                }
+
+                MoreSubView.ADVANCED_TECH -> AdvancedDeveloperSubScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    onToast = showToast,
+                )
+
+                MoreSubView.ABOUT -> AboutOmniStreamSubScreen()
+            }
+        }
+    }
+}
+
+@Composable
+private fun MoreHubTopBar(
+    showBackButton: Boolean,
+    onBack: () -> Unit,
+    onOpenAiringSchedule: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (showBackButton) {
+                IconButton(
+                    onClick = onBack,
                     modifier = Modifier
                         .size(48.dp)
                         .testTag("settings_back_button"),
@@ -138,258 +254,22 @@ fun SettingsScreen(
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = stringResource(R.string.details_back_cd),
-                        tint = MaterialTheme.colorScheme.onBackground,
-                    )
-                }
-                Text(
-                    text = when (activeView) {
-                        SettingsSubView.MAIN -> stringResource(R.string.nav_settings)
-                        SettingsSubView.VIDEO_QUALITY -> stringResource(R.string.settings_row_video_quality)
-                        SettingsSubView.AUDIO_SUBTITLES -> stringResource(R.string.settings_row_audio_subtitles)
-                        SettingsSubView.DOWNLOADS -> stringResource(R.string.settings_row_downloads)
-                        SettingsSubView.PARENTAL_LOCK -> stringResource(R.string.settings_row_parental)
-                        SettingsSubView.APP_PREFERENCES -> stringResource(R.string.settings_row_app_prefs)
-                        SettingsSubView.ADVANCED_TECH -> stringResource(R.string.settings_row_advanced_tech)
-                    },
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
-
-            when (activeView) {
-                SettingsSubView.MAIN -> MainSettingsLevel1(
-                    state = state,
-                    onSelectView = { activeView = it },
-                )
-
-                SettingsSubView.VIDEO_QUALITY -> VideoQualitySubScreen(
-                    selected = state.defaultVideoQuality,
-                    onSelect = {
-                        viewModel.setDefaultVideoQuality(it)
-                        showToast("Default video quality set to $it")
-                    },
-                )
-
-                SettingsSubView.AUDIO_SUBTITLES -> AudioSubtitlesSubScreen(
-                    state = state,
-                    onSelectAudio = viewModel::selectPreferredAudioLanguage,
-                    onSelectSubtitle = viewModel::selectPreferredSubtitleLanguage,
-                    onSelectRegion = viewModel::selectWatchRegion,
-                )
-
-                SettingsSubView.DOWNLOADS -> DownloadsSubScreen(
-                    state = state,
-                    onToggleWifiOnly = viewModel::setWifiOnlyDownloads,
-                    onDeleteAll = {
-                        viewModel.deleteAllDownloads {
-                            showToast("All offline downloads deleted")
-                        }
-                    },
-                )
-
-                SettingsSubView.PARENTAL_LOCK -> ParentalLockSubScreen(
-                    state = state,
-                    onSavePin = { pin ->
-                        viewModel.saveParentalPin(pin) { ok ->
-                            showToast(if (ok) "Parental PIN lock enabled" else "Enter 4 to 8 digits")
-                        }
-                    },
-                    onDisableWithPin = { pin ->
-                        viewModel.disableParentalLockWithPin(pin) { ok ->
-                            showToast(if (ok) "Parental lock disabled" else "Incorrect PIN")
-                        }
-                    },
-                )
-
-                SettingsSubView.APP_PREFERENCES -> AppPreferencesSubScreen(
-                    state = state,
-                    onToggleAmoled = viewModel::setAmoledPureBlack,
-                    onClearCache = { viewModel.clearCache { showToast("Cache cleared") } },
-                    onClearHistory = { viewModel.clearHistory { showToast("Watch history cleared") } },
-                )
-
-                SettingsSubView.ADVANCED_TECH -> AdvancedTechnicalSubScreen(
-                    state = state,
-                    viewModel = viewModel,
-                    onToast = showToast,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MainSettingsLevel1(
-    state: SettingsUiState,
-    onSelectView: (SettingsSubView) -> Unit,
-) {
-    LazyColumn(
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier
-            .fillMaxSize()
-            .testTag("settings_list"),
-    ) {
-        item(key = "row_video_quality") {
-            SettingsConsumerRow(
-                icon = OmniIcons.Movie,
-                title = stringResource(R.string.settings_row_video_quality),
-                subtitle = state.defaultVideoQuality,
-                testTag = "settings_row_video_quality",
-                onClick = { onSelectView(SettingsSubView.VIDEO_QUALITY) },
-            )
-        }
-        item(key = "row_audio_subs") {
-            SettingsConsumerRow(
-                icon = OmniIcons.Subtitles,
-                title = stringResource(R.string.settings_row_audio_subtitles),
-                subtitle = "${state.preferredAudioLanguage.label} • ${state.preferredSubtitleLanguage.label}",
-                testTag = "settings_row_audio_subs",
-                onClick = { onSelectView(SettingsSubView.AUDIO_SUBTITLES) },
-            )
-        }
-        item(key = "row_downloads") {
-            val dlSummary = if (state.wifiOnlyDownloads) {
-                "Wi-Fi only • ${formatBytes(state.downloadBytes)}"
-            } else {
-                "Wi-Fi & Mobile • ${formatBytes(state.downloadBytes)}"
-            }
-            SettingsConsumerRow(
-                icon = OmniIcons.Download,
-                title = stringResource(R.string.settings_row_downloads),
-                subtitle = dlSummary,
-                testTag = "settings_row_downloads",
-                onClick = { onSelectView(SettingsSubView.DOWNLOADS) },
-            )
-        }
-        item(key = "row_parental") {
-            SettingsConsumerRow(
-                icon = OmniIcons.Lock,
-                title = stringResource(R.string.settings_row_parental),
-                subtitle = if (state.parentalLockEnabled) {
-                    stringResource(R.string.settings_parental_enabled)
-                } else {
-                    stringResource(R.string.settings_parental_disabled)
-                },
-                testTag = "settings_row_parental",
-                onClick = { onSelectView(SettingsSubView.PARENTAL_LOCK) },
-            )
-        }
-        item(key = "row_app_prefs") {
-            SettingsConsumerRow(
-                icon = Icons.Filled.Settings,
-                title = stringResource(R.string.settings_row_app_prefs),
-                subtitle = if (state.amoledPureBlack) "Pure AMOLED Black • Storage" else "Panther Grey • Storage",
-                testTag = "settings_row_app_prefs",
-                onClick = { onSelectView(SettingsSubView.APP_PREFERENCES) },
-            )
-        }
-
-        // Muted bottom row for Technical Users
-        item(key = "row_advanced_divider") {
-            Spacer(modifier = Modifier.height(10.dp))
-            HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
-            Spacer(modifier = Modifier.height(10.dp))
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.65f),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(role = Role.Button) { onSelectView(SettingsSubView.ADVANCED_TECH) }
-                    .testTag("settings_row_advanced_tech"),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.settings_row_advanced_tech),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = stringResource(R.string.settings_row_advanced_tech_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-                        )
-                    }
-                    Icon(
-                        imageVector = OmniIcons.ChevronRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp),
+                        tint = TextPrimary,
                     )
                 }
             }
+            OmniStreamBrandLockup(logoSize = 26.dp)
         }
-    }
-}
 
-@Composable
-private fun SettingsConsumerRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    testTag: String,
-    onClick: () -> Unit,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(role = Role.Button, onClick = onClick)
-            .testTag(testTag),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 15.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        MidnightCircularGlassButton(
+            onClick = onOpenAiringSchedule,
+            contentDescription = stringResource(R.string.airing_schedule_title),
+            modifier = Modifier.testTag("more_header_bell_button"),
         ) {
             Icon(
-                imageVector = icon,
+                imageVector = OmniIcons.Bell,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(22.dp),
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Icon(
-                imageVector = OmniIcons.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = TextPrimary,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -397,796 +277,408 @@ private fun SettingsConsumerRow(
 }
 
 @Composable
-private fun VideoQualitySubScreen(
-    selected: String,
-    onSelect: (String) -> Unit,
+private fun MoreSubScreenTopBar(
+    title: String,
+    onBack: () -> Unit,
+) {
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("settings_back_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = stringResource(R.string.details_back_cd),
+                    tint = TextPrimary,
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+    }
+}
+
+@Composable
+private fun MoreHubLevel1(
+    state: SettingsUiState,
+    onOpenLibrary: () -> Unit,
+    onOpenWatchHistory: () -> Unit,
+    onOpenMyList: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    onOpenAiringSchedule: () -> Unit,
+    onSelectSubView: (MoreSubView) -> Unit,
 ) {
     LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("settings_list"),
     ) {
-        items(SettingsViewModel.VIDEO_QUALITY_OPTIONS.size) { idx ->
-            val option = SettingsViewModel.VIDEO_QUALITY_OPTIONS[idx]
-            val isSelected = option == selected
-            val desc = when (option) {
-                "Auto" -> "Automatically picks the sharpest stream for your connection"
-                "1080p" -> "Crisp Full HD playback"
-                "720p" -> "Balanced HD playback"
-                else -> "Uses less mobile data while watching"
-            }
-            Surface(
-                color = if (isSelected) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
-                shape = RoundedCornerShape(12.dp),
+        // 1. Frosted Wave Glass Library Summary Card
+        item(key = "more_library_card") {
+            LibrarySummaryWaveCard(
+                watchlistCount = state.watchlistCount,
+                downloadCount = state.downloadCount,
+                onClick = onOpenLibrary,
+            )
+        }
+
+        // 2. 3-Column Quick Action Card (Watch History | My List | Downloads)
+        item(key = "more_quick_actions") {
+            MidnightGlassSurface(
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable { onSelect(option) },
+                    .testTag("more_quick_actions_card"),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
+                        .height(82.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(option, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (isSelected) {
-                        Text("Active", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AudioSubtitlesSubScreen(
-    state: SettingsUiState,
-    onSelectAudio: (AudioLanguagePreference) -> Unit,
-    onSelectSubtitle: (SubtitleLanguagePreference) -> Unit,
-    onSelectRegion: (String) -> Unit,
-) {
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.settings_audio_language_label), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AudioLanguagePreference.entries.forEach { lang ->
-                        FilterChip(
-                            selected = state.preferredAudioLanguage == lang,
-                            onClick = { onSelectAudio(lang) },
-                            label = { Text(lang.label) },
-                        )
-                    }
-                }
-            }
-        }
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.settings_subtitle_language_label), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SubtitleLanguagePreference.entries.forEach { sub ->
-                        FilterChip(
-                            selected = state.preferredSubtitleLanguage == sub,
-                            onClick = { onSelectSubtitle(sub) },
-                            label = { Text(sub.label) },
-                        )
-                    }
-                }
-            }
-        }
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Content Region", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SettingsViewModel.SUPPORTED_WATCH_REGIONS.forEach { (code, label) ->
-                        FilterChip(
-                            selected = state.watchRegion.equals(code, ignoreCase = true),
-                            onClick = { onSelectRegion(code) },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DownloadsSubScreen(
-    state: SettingsUiState,
-    onToggleWifiOnly: (Boolean) -> Unit,
-    onDeleteAll: () -> Unit,
-) {
-    var confirmDelete by remember { mutableStateOf(false) }
-
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.settings_wifi_only_downloads), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text(stringResource(R.string.settings_wifi_only_downloads_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Switch(
-                        checked = state.wifiOnlyDownloads,
-                        onCheckedChange = onToggleWifiOnly,
-                        modifier = Modifier.testTag("settings_wifi_only_switch"),
+                    QuickActionCell(
+                        icon = OmniIcons.History,
+                        label = stringResource(R.string.more_watch_history),
+                        onClick = onOpenWatchHistory,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("more_quick_history"),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(0.5.dp)
+                            .height(42.dp)
+                            .background(HairlineDivider),
+                    )
+                    QuickActionCell(
+                        icon = OmniIcons.Library,
+                        label = stringResource(R.string.more_my_list),
+                        onClick = onOpenMyList,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("more_quick_my_list"),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(0.5.dp)
+                            .height(42.dp)
+                            .background(HairlineDivider),
+                    )
+                    QuickActionCell(
+                        icon = OmniIcons.Download,
+                        label = stringResource(R.string.more_downloads),
+                        onClick = onOpenDownloads,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("more_quick_downloads"),
                     )
                 }
             }
         }
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = RoundedCornerShape(12.dp),
+
+        // 3. YOUR EXPERIENCE
+        item(key = "more_group_experience") {
+            SettingsGroupSection(header = stringResource(R.string.more_group_experience)) {
+                MoreGroupRow(
+                    icon = OmniIcons.Subtitles,
+                    title = stringResource(R.string.more_row_playback_subtitles),
+                    trailingBadge = state.defaultVideoQuality,
+                    testTag = "settings_row_playback_subtitles",
+                    onClick = { onSelectSubView(MoreSubView.PLAYBACK_SUBTITLES) },
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider, modifier = Modifier.padding(horizontal = 16.dp))
+                MoreGroupRow(
+                    icon = OmniIcons.Bell,
+                    title = stringResource(R.string.more_row_airing_schedule),
+                    trailingBadge = "IST",
+                    testTag = "settings_row_airing_schedule",
+                    onClick = onOpenAiringSchedule,
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider, modifier = Modifier.padding(horizontal = 16.dp))
+                MoreGroupRow(
+                    icon = OmniIcons.Language,
+                    title = stringResource(R.string.more_row_language_region),
+                    trailingBadge = "${state.preferredAudioLanguage.label} • ${state.watchRegion}",
+                    testTag = "settings_row_language_region",
+                    onClick = { onSelectSubView(MoreSubView.LANGUAGE_REGION) },
+                )
+            }
+        }
+
+        // 4. APP PREFERENCES
+        item(key = "more_group_preferences") {
+            SettingsGroupSection(header = stringResource(R.string.more_group_preferences)) {
+                MoreGroupRow(
+                    icon = OmniIcons.Palette,
+                    title = stringResource(R.string.more_row_appearance),
+                    trailingBadge = if (state.amoledPureBlack) "AMOLED" else "Midnight",
+                    testTag = "settings_row_appearance",
+                    onClick = { onSelectSubView(MoreSubView.APPEARANCE) },
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider, modifier = Modifier.padding(horizontal = 16.dp))
+                MoreGroupRow(
+                    icon = OmniIcons.Download,
+                    title = stringResource(R.string.more_row_downloads_storage),
+                    trailingBadge = formatBytes(state.downloadBytes),
+                    testTag = "settings_row_downloads",
+                    onClick = { onSelectSubView(MoreSubView.DOWNLOADS_STORAGE) },
+                )
+            }
+        }
+
+        // 5. SAFETY & SYSTEM
+        item(key = "more_group_safety") {
+            SettingsGroupSection(header = stringResource(R.string.more_group_safety)) {
+                MoreGroupRow(
+                    icon = OmniIcons.Shield,
+                    title = stringResource(R.string.more_row_content_privacy),
+                    trailingBadge = if (state.parentalLockEnabled) "PIN On" else "Standard",
+                    testTag = "settings_row_parental",
+                    onClick = { onSelectSubView(MoreSubView.CONTENT_PRIVACY) },
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider, modifier = Modifier.padding(horizontal = 16.dp))
+                MoreGroupRow(
+                    icon = Icons.Filled.Settings,
+                    title = stringResource(R.string.more_row_advanced_dev),
+                    trailingBadge = null,
+                    testTag = "settings_row_advanced_tech",
+                    onClick = { onSelectSubView(MoreSubView.ADVANCED_TECH) },
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider, modifier = Modifier.padding(horizontal = 16.dp))
+                MoreGroupRow(
+                    icon = OmniIcons.InfoCircle,
+                    title = stringResource(R.string.more_row_about),
+                    trailingBadge = "v${BuildConfig.VERSION_NAME}",
+                    testTag = "settings_row_about",
+                    onClick = { onSelectSubView(MoreSubView.ABOUT) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibrarySummaryWaveCard(
+    watchlistCount: Int,
+    downloadCount: Int,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(18.dp)
+    MidnightGlassSurface(
+        shape = shape,
+        modifier = Modifier
+            .fillMaxWidth()
+            .pressScaleClickable(role = Role.Button, onClick = onClick)
+            .testTag("more_library_summary_card"),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                BrandVividViolet.copy(alpha = 0.24f),
+                                BrandElectricBlue.copy(alpha = 0.12f),
+                                Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.12f, size.height * 0.25f),
+                            radius = size.width * 0.65f,
+                        ),
+                        center = Offset(size.width * 0.12f, size.height * 0.25f),
+                        radius = size.width * 0.65f,
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                BrandMagentaPurple.copy(alpha = 0.18f),
+                                Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.92f, size.height * 0.9f),
+                            radius = size.width * 0.5f,
+                        ),
+                        center = Offset(size.width * 0.92f, size.height * 0.9f),
+                        radius = size.width * 0.5f,
+                    )
+                }
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+        ) {
+            Row(
                 modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(BrandDiagonalBrush)
+                        .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape),
+                    contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "${state.downloadCount} saved • ${formatBytes(state.downloadBytes)} used",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
+                        text = "D",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
                     )
-                    OutlinedButton(
-                        onClick = { confirmDelete = true },
-                        enabled = state.downloadCount > 0,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(stringResource(R.string.settings_delete_all_downloads))
-                    }
                 }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.more_library_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary,
+                    )
+                    Text(
+                        text = "$watchlistCount in My List • $downloadCount Downloads • Offline Ready",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Icon(
+                    imageVector = OmniIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = TextSecondary,
+                    modifier = Modifier.size(22.dp),
+                )
             }
         }
     }
+}
 
-    if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text(stringResource(R.string.settings_delete_all_downloads_confirm_title)) },
-            text = { Text(stringResource(R.string.settings_delete_all_downloads_desc)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmDelete = false
-                    onDeleteAll()
-                }) { Text(stringResource(R.string.action_confirm)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.action_cancel)) }
-            },
+@Composable
+private fun QuickActionCell(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = TextPrimary,
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
 @Composable
-private fun ParentalLockSubScreen(
-    state: SettingsUiState,
-    onSavePin: (String) -> Unit,
-    onDisableWithPin: (String) -> Unit,
-) {
-    var pinInput by remember { mutableStateOf("") }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = if (state.parentalLockEnabled) "Parental PIN Lock is Active" else "Set a Parental PIN",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "Protect mature content and advanced settings with a locally hashed 4-to-8 digit PIN.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedTextField(
-                    value = pinInput,
-                    onValueChange = { if (it.length <= 8 && it.all(Char::isDigit)) pinInput = it },
-                    label = { Text(if (state.parentalLockEnabled) "Enter current PIN to turn off" else "New 4–8 digit PIN") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (state.parentalLockEnabled) {
-                    OutlinedButton(
-                        onClick = {
-                            onDisableWithPin(pinInput)
-                            pinInput = ""
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Turn Off Parental Lock")
-                    }
-                } else {
-                    Button(
-                        onClick = {
-                            onSavePin(pinInput)
-                            pinInput = ""
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = CinemaCtaBg, contentColor = CinemaCtaText),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Enable PIN Lock", fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AppPreferencesSubScreen(
-    state: SettingsUiState,
-    onToggleAmoled: (Boolean) -> Unit,
-    onClearCache: () -> Unit,
-    onClearHistory: () -> Unit,
-) {
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.settings_amoled_black_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = stringResource(R.string.settings_amoled_black_desc),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = state.amoledPureBlack,
-                        onCheckedChange = onToggleAmoled,
-                        modifier = Modifier.testTag("settings_amoled_switch"),
-                    )
-                }
-            }
-        }
-
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = "${state.watchlistCount} saved • ${state.historyCount} watched • ${state.cachedItemCount} cached",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onClick = onClearCache, modifier = Modifier.weight(1f)) {
-                            Text("Clear Cache")
-                        }
-                        OutlinedButton(onClick = onClearHistory, modifier = Modifier.weight(1f)) {
-                            Text("Clear History")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AdvancedTechnicalSubScreen(
-    state: SettingsUiState,
-    viewModel: SettingsViewModel,
-    onToast: (String) -> Unit,
-) {
-    var stremioInput by remember { mutableStateOf("") }
-    var m3uInput by remember { mutableStateOf("") }
-    var tmdbKeyInput by remember { mutableStateOf("") }
-    var fanartKeyInput by remember { mutableStateOf("") }
-    var openSubKeyInput by remember { mutableStateOf("") }
-    var debridServiceSelected by remember { mutableStateOf(DebridServiceType.REAL_DEBRID) }
-    var debridTokenInput by remember { mutableStateOf("") }
-    var traktClientId by remember { mutableStateOf("") }
-    var traktClientSecret by remember { mutableStateOf("") }
-
-    var tmdbProxyInput by remember { mutableStateOf(state.advancedProviders.tmdbProxyOverrideUrl) }
-    var moviesTvInput by remember { mutableStateOf(state.advancedProviders.moviesAndTvOverrideUrl) }
-    var anivexaInput by remember { mutableStateOf(state.advancedProviders.anivexaOverrideUrl) }
-    var miruroInput by remember { mutableStateOf(state.advancedProviders.miruroOverrideUrl) }
-
-    LaunchedEffect(state.advancedProviders) {
-        if (tmdbProxyInput.isEmpty()) tmdbProxyInput = state.advancedProviders.tmdbProxyOverrideUrl
-        if (moviesTvInput.isEmpty()) moviesTvInput = state.advancedProviders.moviesAndTvOverrideUrl
-        if (anivexaInput.isEmpty()) anivexaInput = state.advancedProviders.anivexaOverrideUrl
-        if (miruroInput.isEmpty()) miruroInput = state.advancedProviders.miruroOverrideUrl
-    }
-
-    val exportBackupLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri ->
-        if (uri != null) viewModel.exportBackupToUri(uri, onToast)
-    }
-
-    val importBackupLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) viewModel.importBackupFromUri(uri, onToast)
-    }
-
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-        modifier = Modifier
-            .fillMaxSize()
-            .testTag("settings_advanced_screen"),
-    ) {
-        // 1. Stremio Addons & M3U8 Playlists
-        item(key = "adv_addons_m3u") {
-            AdvancedSectionCard(title = "Stremio Addons & M3U8 Playlists") {
-                OutlinedTextField(
-                    value = stremioInput,
-                    onValueChange = { stremioInput = it },
-                    label = { Text("Stremio manifest.json (HTTPS)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = {
-                        viewModel.addStremioAddon(stremioInput) { added, label ->
-                            if (added) {
-                                stremioInput = ""
-                                onToast("Addon added: ${label ?: "OK"}")
-                            } else {
-                                onToast("Enter a valid https:// manifest.json URL")
-                            }
-                        }
-                    },
-                    enabled = !state.advancedProviders.isValidatingStremioAddon,
-                    colors = ButtonDefaults.buttonColors(containerColor = CinemaCtaBg, contentColor = CinemaCtaText),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    if (state.advancedProviders.isValidatingStremioAddon) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Text("Add Stremio Addon", fontWeight = FontWeight.Bold)
-                    }
-                }
-                state.advancedProviders.userStremioAddonUrls.forEach { url ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(url, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        IconButton(onClick = { viewModel.removeStremioAddon(url) { onToast("Addon removed") } }) {
-                            Icon(Icons.Filled.Close, contentDescription = "Remove addon")
-                        }
-                    }
-                }
-
-                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
-
-                OutlinedTextField(
-                    value = m3uInput,
-                    onValueChange = { m3uInput = it },
-                    label = { Text("Custom M3U / M3U8 Playlist URL (HTTPS)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedButton(
-                    onClick = {
-                        viewModel.addCustomM3uPlaylist(m3uInput) { ok ->
-                            if (ok) {
-                                m3uInput = ""
-                                onToast("M3U8 playlist imported")
-                            } else {
-                                onToast("Enter a valid https:// playlist URL")
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Import M3U8 Playlist")
-                }
-                state.customM3uPlaylistUrls.forEach { url ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(url, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                        IconButton(onClick = { viewModel.removeCustomM3uPlaylist(url) }) {
-                            Icon(Icons.Filled.Delete, contentDescription = "Remove playlist")
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Encrypted API Keys Vault (TMDB, Fanart.tv, OpenSubtitles, Debrid)
-        item(key = "adv_encrypted_keys") {
-            AdvancedSectionCard(title = "Encrypted API Keys (AES-256-GCM)") {
-                EncryptedKeyInputRow(
-                    label = "TMDB API Key",
-                    configured = state.hasTmdbKey,
-                    value = tmdbKeyInput,
-                    onValueChange = { tmdbKeyInput = it },
-                    onSave = {
-                        viewModel.saveTmdbKey(tmdbKeyInput) {
-                            tmdbKeyInput = ""
-                            onToast("TMDB key saved")
-                        }
-                    },
-                    onClear = { viewModel.removeTmdbKey { onToast("TMDB key removed") } },
-                )
-                EncryptedKeyInputRow(
-                    label = "Fanart.tv API Key",
-                    configured = state.hasFanartKey,
-                    value = fanartKeyInput,
-                    onValueChange = { fanartKeyInput = it },
-                    onSave = {
-                        viewModel.saveFanartKey(fanartKeyInput) {
-                            fanartKeyInput = ""
-                            onToast("Fanart.tv key saved")
-                        }
-                    },
-                    onClear = { viewModel.removeFanartKey { onToast("Fanart.tv key removed") } },
-                )
-                EncryptedKeyInputRow(
-                    label = "OpenSubtitles API Key",
-                    configured = state.hasOpenSubtitlesKey,
-                    value = openSubKeyInput,
-                    onValueChange = { openSubKeyInput = it },
-                    onSave = {
-                        viewModel.saveOpenSubtitlesKey(openSubKeyInput) {
-                            openSubKeyInput = ""
-                            onToast("OpenSubtitles key saved")
-                        }
-                    },
-                    onClear = { viewModel.removeOpenSubtitlesKey { onToast("OpenSubtitles key removed") } },
-                )
-
-                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
-
-                Text("Debrid Token Vault", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DebridServiceType.entries.forEach { svc ->
-                        FilterChip(
-                            selected = debridServiceSelected == svc,
-                            onClick = { debridServiceSelected = svc },
-                            label = {
-                                val badge = if (svc in state.configuredDebridServices) " ✓" else ""
-                                Text("${svc.displayName}$badge")
-                            },
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = debridTokenInput,
-                    onValueChange = { debridTokenInput = it },
-                    label = { Text("${debridServiceSelected.displayName} Token") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            viewModel.saveDebridToken(debridServiceSelected, debridTokenInput) {
-                                debridTokenInput = ""
-                                onToast("${debridServiceSelected.displayName} token saved")
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = CinemaCtaBg, contentColor = CinemaCtaText),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Save Token", fontWeight = FontWeight.Bold) }
-                    if (debridServiceSelected in state.configuredDebridServices) {
-                        OutlinedButton(
-                            onClick = {
-                                viewModel.clearDebridToken(debridServiceSelected) {
-                                    onToast("${debridServiceSelected.displayName} token removed")
-                                }
-                            },
-                        ) { Text("Remove") }
-                    }
-                }
-            }
-        }
-
-        // 3. DNS-over-HTTPS (DoH)
-        item(key = "adv_doh") {
-            AdvancedSectionCard(title = "DNS-over-HTTPS (DoH)") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    DohProviderOption.entries.forEach { opt ->
-                        FilterChip(
-                            selected = state.dohProvider == opt,
-                            onClick = {
-                                viewModel.selectDohProvider(opt) {
-                                    onToast("DNS updated to ${opt.label}")
-                                }
-                            },
-                            label = { Text(opt.label) },
-                        )
-                    }
-                }
-            }
-        }
-
-        // 4. Hardware Equalizer Defaults
-        item(key = "adv_eq") {
-            AdvancedSectionCard(title = "Hardware Equalizer Default Preset") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SettingsViewModel.EQ_PRESET_OPTIONS.forEach { (key, label) ->
-                        FilterChip(
-                            selected = state.defaultEqPreset == key,
-                            onClick = {
-                                viewModel.setDefaultEqPreset(key)
-                                onToast("Default EQ preset: $label")
-                            },
-                            label = { Text(label) },
-                        )
-                    }
-                }
-            }
-        }
-
-        // 5. Trakt.tv OAuth2 Device Code Sync
-        item(key = "adv_trakt") {
-            AdvancedSectionCard(title = "Trakt.tv OAuth2 Device Sync") {
-                if (state.isTraktConnected) {
-                    Text("Connected to Trakt (tokens encrypted).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
-                    OutlinedButton(
-                        onClick = { viewModel.disconnectTrakt { onToast("Trakt disconnected") } },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Disconnect Trakt") }
-                } else {
-                    OutlinedTextField(
-                        value = traktClientId,
-                        onValueChange = { traktClientId = it },
-                        label = { Text("Trakt Client ID") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = traktClientSecret,
-                        onValueChange = { traktClientSecret = it },
-                        label = { Text("Trakt Client Secret") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    state.traktDeviceSession?.let { session ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("Activation Code: ${session.userCode}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text("Visit ${session.verificationUrl} and enter this code, then tap Complete Sign-In.", style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { viewModel.startTraktDeviceAuth(traktClientId, onToast) },
-                            modifier = Modifier.weight(1f),
-                        ) { Text("Get Device Code") }
-                        if (state.traktDeviceSession != null) {
-                            Button(
-                                onClick = { viewModel.pollTraktAuthorization(traktClientId, traktClientSecret, onToast) },
-                                colors = ButtonDefaults.buttonColors(containerColor = CinemaCtaBg, contentColor = CinemaCtaText),
-                                modifier = Modifier.weight(1f),
-                            ) { Text("Complete Sign-In", fontWeight = FontWeight.Bold) }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 6. SAF JSON Backup / Restore (Strictly Excludes Secrets)
-        item(key = "adv_backup") {
-            AdvancedSectionCard(title = "Backup & Restore (JSON)") {
-                Text(
-                    text = "Exports your watchlist and display preferences via Storage Access Framework. API keys, Debrid tokens, and PINs are never exported.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = { exportBackupLauncher.launch("omnistream-backup.json") },
-                        colors = ButtonDefaults.buttonColors(containerColor = CinemaCtaBg, contentColor = CinemaCtaText),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("settings_backup_export"),
-                    ) { Text("Export JSON", fontWeight = FontWeight.Bold) }
-                    OutlinedButton(
-                        onClick = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("settings_backup_import"),
-                    ) { Text("Restore JSON") }
-                }
-            }
-        }
-
-        // 7. Custom HTTPS Overrides & Diagnostics
-        item(key = "adv_overrides") {
-            AdvancedSectionCard(title = "Custom HTTPS Server Overrides & Diagnostics") {
-                OutlinedTextField(value = tmdbProxyInput, onValueChange = { tmdbProxyInput = it }, label = { Text("TMDB Proxy URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = moviesTvInput, onValueChange = { moviesTvInput = it }, label = { Text("Movies & TV Stream URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = anivexaInput, onValueChange = { anivexaInput = it }, label = { Text("Anivexa Override URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = miruroInput, onValueChange = { miruroInput = it }, label = { Text("Miruro Override URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = {
-                            viewModel.saveProviderOverrides(
-                                tmdbProxyRaw = tmdbProxyInput,
-                                moviesAndTvRaw = moviesTvInput,
-                                anivexaRaw = anivexaInput,
-                                miruroRaw = miruroInput,
-                            ) { valid ->
-                                onToast(if (valid) "Overrides saved" else "Only valid https:// URLs are allowed")
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = CinemaCtaBg, contentColor = CinemaCtaText),
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Save Overrides", fontWeight = FontWeight.Bold) }
-                    OutlinedButton(
-                        onClick = {
-                            viewModel.resetAllProviderOverrides {
-                                tmdbProxyInput = ""
-                                moviesTvInput = ""
-                                anivexaInput = ""
-                                miruroInput = ""
-                                onToast("Reset to automatic defaults")
-                            }
-                        },
-                    ) { Text("Reset") }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { viewModel.testAnivexaConnection(anivexaInput) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        val label = when (state.anivexaTest.result?.statusReason) {
-                            ProviderHealthStatus.CONNECTED -> "Anivexa OK (${state.anivexaTest.result?.latencyMs}ms)"
-                            null -> if (state.anivexaTest.isTesting) "Testing…" else "Test Anivexa"
-                            else -> "Anivexa Offline"
-                        }
-                        Text(label, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { viewModel.testMiruroConnection(miruroInput) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        val label = when (state.miruroTest.result?.statusReason) {
-                            ProviderHealthStatus.CONNECTED -> "Miruro OK (${state.miruroTest.result?.latencyMs}ms)"
-                            null -> if (state.miruroTest.isTesting) "Testing…" else "Test Miruro"
-                            else -> "Miruro Offline"
-                        }
-                        Text(label, maxLines = 1)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AdvancedSectionCard(
-    title: String,
+private fun SettingsGroupSection(
+    header: String,
     content: @Composable () -> Unit,
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = header,
+            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.2.sp),
+            fontWeight = FontWeight.Bold,
+            color = TextMuted,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        MidnightGlassSurface(
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            content()
+            Column(modifier = Modifier.fillMaxWidth()) {
+                content()
+            }
         }
     }
 }
 
 @Composable
-private fun EncryptedKeyInputRow(
-    label: String,
-    configured: Boolean,
-    value: String,
-    onValueChange: (String) -> Unit,
-    onSave: () -> Unit,
-    onClear: () -> Unit,
+private fun MoreGroupRow(
+    icon: ImageVector,
+    title: String,
+    trailingBadge: String?,
+    testTag: String,
+    onClick: () -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-            Text(
-                text = if (configured) "Encrypted ✓" else "Optional",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (configured) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedTextField(
-                value = value,
-                onValueChange = onValueChange,
-                placeholder = { Text("Paste key") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = onSave, enabled = value.isNotBlank()) { Text("Save") }
-            if (configured) {
-                TextButton(onClick = onClear) { Text("Clear") }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 15.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = TextPrimary,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (!trailingBadge.isNullOrBlank()) {
+            Surface(
+                color = MidnightSheet,
+                shape = RoundedCornerShape(999.dp),
+            ) {
+                Text(
+                    text = trailingBadge,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                )
             }
         }
+        Icon(
+            imageVector = OmniIcons.ChevronRight,
+            contentDescription = null,
+            tint = TextMuted,
+            modifier = Modifier.size(18.dp),
+        )
     }
 }

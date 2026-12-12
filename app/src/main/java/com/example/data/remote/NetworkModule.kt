@@ -229,6 +229,13 @@ class NetworkModule(
         .callTimeout(60, TimeUnit.SECONDS)
         .build()
 
+    // Dedicated 45s read timeout for Render free-tier cold starts (Anivexa-API)
+    val anivexaHttpClient: OkHttpClient = baseClientBuilder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .callTimeout(60, TimeUnit.SECONDS)
+        .build()
+
     private val tmdbClient: OkHttpClient = baseClientBuilder()
         .addInterceptor(
             TmdbAuthInterceptor(

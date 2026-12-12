@@ -3,6 +3,9 @@
 
     <!-- Navigation -->
     <string name="nav_home">Home</string>
+    <string name="nav_movies">Movies</string>
+    <string name="nav_series">Series</string>
+    <string name="nav_more">More</string>
     <string name="nav_search">Search</string>
     <string name="nav_clips">Clips</string>
     <string name="nav_live_tv">Live TV</string>
@@ -204,6 +207,9 @@
     <string name="anime_schedule_subtitle">7-Day Airing Schedule • Local Time</string>
     <string name="anime_schedule_empty_day">No anime episodes scheduled for this day yet.</string>
     <string name="details_watch_now">Watch Now</string>
+    <string name="details_resume_episode">Resume S%1$d:E%2$d</string>
+    <string name="anime_play_episode">Play Ep %1$d</string>
+    <string name="anime_episodes_fallback_hint">Tap any episode to start streaming.</string>
     <string name="details_audio_subtitle_pill">Audio: %1$s • Subtitles: %2$s</string>
     <string name="details_language_sheet_title">Default Audio &amp; Subtitles</string>
     <string name="settings_languages_section">Playback Languages</string>
@@ -226,6 +232,12 @@
     <string name="player_stream_unavailable_title">Stream unavailable</string>
     <string name="player_stream_unavailable_body">This exact stream could not be played right now. Tap Retry to try again.</string>
     <string name="player_speed_2x_boost">2x Speed</string>
+    <string name="player_reconnecting_pill">Reconnecting…</string>
+    <string name="player_waking_server_pill">Waking up server…</string>
+    <string name="player_audio_sync_label">Audio Sync (Bluetooth)</string>
+    <string name="offline_banner_message">You\'re offline</string>
+    <string name="offline_banner_view_downloads">View Downloads</string>
+    <string name="download_low_storage_warning">Low storage space — free up at least 500 MB before downloading.</string>
 
     <!-- Offline Download Manager -->
     <string name="download_notification_channel_name">Offline Downloads</string>
@@ -390,4 +402,55 @@
     <string name="settings_amoled_black_desc">Use pure pitch-black backgrounds for OLED battery savings.</string>
     <string name="settings_parental_enabled">PIN lock active</string>
     <string name="settings_parental_disabled">Off • Tap to set a 4-digit PIN</string>
+
+    <!-- Midnight Glass OTT Redesign -->
+    <string name="home_hero_now_streaming">NOW STREAMING</string>
+    <string name="home_hero_details">Details</string>
+    <string name="home_see_all">See All</string>
+    <string name="home_filter_all">All</string>
+    <string name="home_filter_movies">Movies</string>
+    <string name="home_filter_series">Series</string>
+    <string name="home_filter_anime">Anime</string>
+    <string name="home_filter_live_tv">Live TV</string>
+    <string name="home_filter_free">Free</string>
+    <string name="home_filter_sheet_title">Filter Catalog</string>
+    <string name="home_continue_resume">Resume</string>
+    <string name="home_continue_remove">Remove</string>
+    <string name="airing_schedule_title">Airing Schedule (IST)</string>
+    <string name="airing_schedule_tv_section">Tracked TV Countdowns</string>
+    <string name="airing_schedule_anime_section">Anime Airing Schedule</string>
+    <string name="more_library_title">Your Library</string>
+    <string name="more_watch_history">Watch History</string>
+    <string name="more_my_list">My List</string>
+    <string name="more_downloads">Downloads</string>
+    <string name="more_group_experience">YOUR EXPERIENCE</string>
+    <string name="more_group_preferences">APP PREFERENCES</string>
+    <string name="more_group_safety">SAFETY &amp; SYSTEM</string>
+    <string name="more_row_playback_subtitles">Playback &amp; Subtitles</string>
+    <string name="more_row_airing_schedule">Airing Schedule</string>
+    <string name="more_row_language_region">Language &amp; Region</string>
+    <string name="more_row_appearance">Appearance</string>
+    <string name="more_row_downloads_storage">Downloads &amp; Storage</string>
+    <string name="more_row_content_privacy">Content &amp; Privacy</string>
+    <string name="more_row_advanced_dev">Advanced (Developer)</string>
+    <string name="more_row_about">About OmniStream</string>
+    <string name="settings_autoplay_next">Autoplay Next Episode</string>
+    <string name="settings_autoplay_next_desc">Automatically queue the next episode as credits roll.</string>
+    <string name="settings_skip_intro_pref">Show Skip Intro Button</string>
+    <string name="settings_skip_intro_pref_desc">Offer one-tap intro skipping during series and anime playback.</string>
+
+    <!-- 3-Tier Content Reactions, Personalization & Reset -->
+    <string name="reaction_love">Love</string>
+    <string name="reaction_like">Like</string>
+    <string name="reaction_not_for_me">Not for me</string>
+    <string name="reaction_post_watch_title">How was it?</string>
+    <string name="reaction_post_watch_dismiss_cd">Dismiss reaction prompt</string>
+    <string name="home_section_because_you_loved">Because You Loved %1$s</string>
+    <string name="badge_new_season">New Season</string>
+    <string name="settings_reset_recommendations">Reset Recommendations</string>
+    <string name="settings_reset_recommendations_desc">Clears your reactions and taste signals while keeping My List, Watch History, Downloads, and playback settings intact.</string>
+    <string name="settings_reset_recommendations_confirm_title">Reset Recommendations?</string>
+    <string name="settings_reset_recommendations_confirm_body">This clears your Love, Like, and Not for me reactions along with local taste signals, refreshing Home to a clean trending baseline. Your My List, Watch History, and Downloads will stay untouched.</string>
+    <string name="settings_recommendations_reset_toast">Recommendations reset to a clean baseline</string>
+    <string name="settings_family_mode_note">When Parental Lock is active, Home uses contextual popularity feeds and pauses personal recommendation tracking.</string>
 </resources>

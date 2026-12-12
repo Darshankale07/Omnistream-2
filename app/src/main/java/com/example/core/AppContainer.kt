@@ -19,6 +19,7 @@ import com.example.data.remote.enrichment.EnrichmentProxyClient
 import com.example.data.remote.provider.DebridUnrestrictor
 import com.example.data.remote.provider.HttpMediaStreamProvider
 import com.example.data.remote.provider.MediaStreamCoordinator
+import com.example.data.remote.provider.MirrorHealthScorer
 import com.example.data.remote.provider.MovieBoxStreamProvider
 import com.example.data.remote.provider.ProviderCircuitBreaker
 import com.example.data.remote.provider.StreamOrchestrator
@@ -42,6 +43,7 @@ import com.example.ui.livetv.RadioBrowserRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class AppContainer(context: Context) {
@@ -49,6 +51,9 @@ class AppContainer(context: Context) {
     val settingsStore: SecureSettingsStore = SecureSettingsStore(appContext)
     val database: OmniDatabase = OmniDatabase.build(appContext)
     val providerCircuitBreaker: ProviderCircuitBreaker = ProviderCircuitBreaker()
+    val mirrorHealthScorer: MirrorHealthScorer = MirrorHealthScorer(
+        mirrorHealthDao = database.mirrorHealthDao(),
+    )
 
     private var remoteConfigRef: RemoteProviderConfigRepository? = null
 
@@ -167,6 +172,7 @@ class AppContainer(context: Context) {
         streamCacheDao = database.mediaStreamCacheDao(),
         moshi = networkModule.moshi,
         circuitBreaker = providerCircuitBreaker,
+        mirrorHealthScorer = mirrorHealthScorer,
     )
 
     val playbackResolver: PlaybackResolver = PlaybackResolver(
@@ -257,7 +263,7 @@ class AppContainer(context: Context) {
     val animeStreamCoordinator: FallbackAnimeStreamCoordinator = FallbackAnimeStreamCoordinator(
         providers = listOf(
             AnivexaStreamProvider(
-                httpClient = networkModule.mediaHttpClient,
+                httpClient = networkModule.anivexaHttpClient,
                 moshi = networkModule.moshi,
                 baseUrlProvider = { remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl() },
             ),
@@ -295,6 +301,9 @@ class AppContainer(context: Context) {
     val recommendationRepository: RecommendationRepository = RecommendationRepository(
         telemetryDao = database.telemetryEventDao(),
         libraryRepository = libraryRepository,
+        contentReactionDao = database.contentReactionDao(),
+        isFamilyModeProvider = { settingsStore.parentalLockEnabled.first() },
+        preferredLanguageProvider = { settingsStore.getMoviesSeriesAudioLanguage() },
     )
 
     val clipsRepository: ClipsRepository = ClipsRepository(

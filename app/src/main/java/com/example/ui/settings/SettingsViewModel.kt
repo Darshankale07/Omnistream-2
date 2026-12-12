@@ -18,6 +18,10 @@ import com.example.data.remote.DohProviderOption
 import com.example.data.remote.provider.StremioAddonProvider
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.SubtitleLanguagePreference
+import com.example.ui.player.SubtitleBgOpacityOption
+import com.example.ui.player.SubtitleColorOption
+import com.example.ui.player.SubtitleSizeOption
+import com.example.ui.player.SubtitleStylePreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -51,6 +55,9 @@ data class AdvancedProviderOverridesState(
 data class SettingsUiState(
     val preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.AUTO,
     val preferredSubtitleLanguage: SubtitleLanguagePreference = SubtitleLanguagePreference.ENGLISH,
+    val subtitleStyle: SubtitleStylePreferences = SubtitleStylePreferences(),
+    val autoplayNextEpisode: Boolean = true,
+    val skipIntroEnabled: Boolean = true,
     val watchRegion: String = SecureSettingsStore.DEFAULT_WATCH_REGION,
     val defaultVideoQuality: String = "Auto",
     val amoledPureBlack: Boolean = false,
@@ -138,6 +145,14 @@ class SettingsViewModel(
         SettingsPrefsSnapshot(audioLang, subLang, region, hasKey, wifiOnly)
     }
 
+    private val playbackSubPrefsFlow = combine(
+        container.settingsStore.subtitleStyle,
+        container.settingsStore.autoplayNextEpisode,
+        container.settingsStore.skipIntroEnabled,
+    ) { subStyle, autoplayNext, skipIntro ->
+        PlaybackSubPrefsSnapshot(subStyle, autoplayNext, skipIntro)
+    }
+
     private val consumerPrefsFlow = combine(
         container.settingsStore.amoledPureBlack,
         container.settingsStore.defaultVideoQuality,
@@ -171,15 +186,18 @@ class SettingsViewModel(
     }
 
     val uiState: StateFlow<SettingsUiState> = combine(
-        combine(preferencesFlow, consumerPrefsFlow) { p, c -> p to c },
+        combine(preferencesFlow, consumerPrefsFlow, playbackSubPrefsFlow) { p, c, ps -> Triple(p, c, ps) },
         extendedAdvancedFlow,
         advancedProvidersFlow,
         providerTestsFlow,
         countsFlow,
-    ) { (prefs, consumer), extAdv, advanced, tests, counts ->
+    ) { (prefs, consumer, playbackSub), extAdv, advanced, tests, counts ->
         SettingsUiState(
             preferredAudioLanguage = prefs.audioLang,
             preferredSubtitleLanguage = prefs.subLang,
+            subtitleStyle = playbackSub.subtitleStyle,
+            autoplayNextEpisode = playbackSub.autoplayNext,
+            skipIntroEnabled = playbackSub.skipIntro,
             watchRegion = prefs.region,
             defaultVideoQuality = consumer.quality,
             amoledPureBlack = consumer.amoled,
@@ -218,6 +236,26 @@ class SettingsViewModel(
 
     fun setDefaultVideoQuality(quality: String) {
         viewModelScope.launch { container.settingsStore.setDefaultVideoQuality(quality) }
+    }
+
+    fun setAutoplayNextEpisode(enabled: Boolean) {
+        viewModelScope.launch { container.settingsStore.setAutoplayNextEpisode(enabled) }
+    }
+
+    fun setSkipIntroEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.settingsStore.setSkipIntroEnabled(enabled) }
+    }
+
+    fun setSubtitleSize(size: SubtitleSizeOption) {
+        viewModelScope.launch { container.settingsStore.saveSubtitleSize(size) }
+    }
+
+    fun setSubtitleColor(color: SubtitleColorOption) {
+        viewModelScope.launch { container.settingsStore.saveSubtitleColor(color) }
+    }
+
+    fun setSubtitleBgOpacity(opacity: SubtitleBgOpacityOption) {
+        viewModelScope.launch { container.settingsStore.saveSubtitleBgOpacity(opacity) }
     }
 
     fun setDefaultEqPreset(preset: String) {
@@ -550,6 +588,13 @@ class SettingsViewModel(
         }
     }
 
+    fun resetRecommendations(onDone: () -> Unit) {
+        viewModelScope.launch {
+            container.recommendationRepository.resetRecommendations()
+            onDone()
+        }
+    }
+
     private data class SettingsPrefsSnapshot(
         val audioLang: AudioLanguagePreference,
         val subLang: SubtitleLanguagePreference,
@@ -564,6 +609,12 @@ class SettingsViewModel(
         val parentalOn: Boolean,
         val hasPin: Boolean,
         val eqPreset: String,
+    )
+
+    private data class PlaybackSubPrefsSnapshot(
+        val subtitleStyle: SubtitleStylePreferences,
+        val autoplayNext: Boolean,
+        val skipIntro: Boolean,
     )
 
     private data class ExtendedAdvancedSnapshot(

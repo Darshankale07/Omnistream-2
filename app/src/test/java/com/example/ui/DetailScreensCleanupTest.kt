@@ -7,6 +7,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToKey
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -53,7 +54,11 @@ import com.example.data.remote.dto.TmdbVideosResponseDto
 import com.example.data.remote.dto.TmdbWatchProvidersResponseDto
 import com.example.data.repository.CatalogRepository
 import com.example.data.repository.LibraryRepository
+import com.example.anime.domain.model.AnimeAudioTrack
+import com.example.anime.domain.model.AnimeEpisode
+import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
+import com.example.domain.model.TvEpisode
 import com.example.domain.resolver.PlaybackResolver
 import com.example.ui.details.DetailsScreen
 import com.example.ui.details.DetailsViewModel
@@ -61,6 +66,8 @@ import com.example.ui.theme.OmniStreamTheme
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -93,7 +100,7 @@ class DetailScreensCleanupTest {
     }
 
     @Test
-    fun `tmdb movie detail hides play and external watch providers while keeping trailer and my list`() {
+    fun `tmdb movie detail shows watch now primary cta and secondary trailer without external watch providers`() {
         val tmdbApi = buildFakeTmdbApi()
         val (catalogRepository, libraryRepository) = buildCatalogAndLibrary(tmdbApi = tmdbApi)
         val viewModel = DetailsViewModel(
@@ -102,31 +109,35 @@ class DetailScreensCleanupTest {
             catalogRepository = catalogRepository,
             libraryRepository = libraryRepository,
         )
+        var playedItem: MediaItem? = null
 
         composeTestRule.setContent {
             OmniStreamTheme {
                 DetailsScreen(
                     viewModel = viewModel,
                     onBack = {},
-                    onPlay = {},
+                    onPlay = { playedItem = it },
                     onOpenSimilar = {},
                 )
             }
         }
 
         composeTestRule.waitUntil(timeoutMillis = 5_000) {
-            composeTestRule.onAllNodesWithTag("details_trailer_button").fetchSemanticsNodes().isNotEmpty()
+            composeTestRule.onAllNodesWithTag("details_play_button").fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithText("Interstellar Odyssey").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("details_play_button").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Watch Now").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_trailer_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_watchlist_button").assertIsDisplayed()
 
-        // No Play / Download on TMDB movie (no in-app source)
-        assertTagDoesNotExist("details_play_button")
-        assertTagDoesNotExist("details_download_button")
-        assertTagDoesNotExist("details_audio_subtitle_pill")
+        // Clicking Watch Now launches the player for this exact movie
+        composeTestRule.onNodeWithTag("details_play_button").performClick()
+        composeTestRule.waitForIdle()
+        assertNotNull(playedItem)
+        assertEquals("550", playedItem?.exactId)
 
         // No Where to Watch / Watch On / JustWatch / external service redirects
         assertTextDoesNotExist("Where to Watch")
@@ -137,7 +148,7 @@ class DetailScreensCleanupTest {
     }
 
     @Test
-    fun `tmdb tv series detail keeps trailer my list and episodes while hiding play and watch providers`() {
+    fun `tmdb tv series detail shows watch now secondary trailer and playable episodes without watch providers`() {
         val tmdbApi = buildFakeTmdbApi()
         val (catalogRepository, libraryRepository) = buildCatalogAndLibrary(tmdbApi = tmdbApi)
         val viewModel = DetailsViewModel(
@@ -146,6 +157,7 @@ class DetailScreensCleanupTest {
             catalogRepository = catalogRepository,
             libraryRepository = libraryRepository,
         )
+        val playedEpisodes = mutableListOf<Pair<MediaItem, TvEpisode>>()
 
         composeTestRule.setContent {
             OmniStreamTheme {
@@ -153,33 +165,46 @@ class DetailScreensCleanupTest {
                     viewModel = viewModel,
                     onBack = {},
                     onPlay = {},
+                    onPlayEpisode = { item, episode -> playedEpisodes.add(item to episode) },
                     onOpenSimilar = {},
                 )
             }
         }
 
         composeTestRule.waitUntil(timeoutMillis = 5_000) {
-            composeTestRule.onAllNodesWithTag("details_trailer_button").fetchSemanticsNodes().isNotEmpty()
+            composeTestRule.onAllNodesWithTag("details_play_button").fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithText("Chronicle of Stars").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("details_play_button").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Watch Now").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_trailer_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_watchlist_button").assertIsDisplayed()
-        assertTagDoesNotExist("details_play_button")
 
-        // Scroll to seasons/episodes section and verify episode list is intact without Play/Download buttons
+        // Tapping Watch Now starts S1:E1
+        composeTestRule.onNodeWithTag("details_play_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, playedEpisodes.size)
+        assertEquals(1, playedEpisodes.first().second.seasonNumber)
+        assertEquals(1, playedEpisodes.first().second.episodeNumber)
+
+        // Scroll to seasons/episodes section and verify every episode row has Play and Watched controls
         composeTestRule.onNodeWithTag("details_content_list").performScrollToKey("details_tv_seasons")
         composeTestRule.waitUntil(timeoutMillis = 5_000) {
-            composeTestRule.onAllNodesWithTag("tv_episode_s1_e1").fetchSemanticsNodes().isNotEmpty()
+            composeTestRule.onAllNodesWithTag("tv_episode_play_s1_e1").fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("details_tv_seasons_section").assertIsDisplayed()
         composeTestRule.onNodeWithTag("tv_episode_s1_e1").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("tv_episode_play_s1_e1").assertIsDisplayed()
         composeTestRule.onNodeWithTag("tv_episode_watched_s1_e1").assertIsDisplayed()
-        assertTagDoesNotExist("tv_episode_play_s1_e1")
-        assertTagDoesNotExist("tv_episode_download_s1_e1")
+
+        composeTestRule.onNodeWithTag("tv_episode_play_s1_e1").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(2, playedEpisodes.size)
+        assertEquals("First Contact", playedEpisodes.last().second.title)
 
         assertTextDoesNotExist("Where to Watch")
         assertTextDoesNotExist("Watch On")
@@ -277,7 +302,7 @@ class DetailScreensCleanupTest {
     }
 
     @Test
-    fun `anime detail removes watch on links while keeping trailer and my list`() {
+    fun `anime detail shows watch now secondary trailer my list and sub dub episodes without watch on links`() {
         val fakeAniListApi = object : AniListGraphQlApi {
             override suspend fun queryPage(request: AniListGraphQlRequest): AniListPageGraphQlResponse =
                 AniListPageGraphQlResponse()
@@ -343,27 +368,58 @@ class DetailScreensCleanupTest {
             anilistId = 154587,
             animeRepository = animeRepository,
         )
+        val launched = mutableListOf<Triple<Int, AnimeEpisode, AnimeAudioTrack>>()
 
         composeTestRule.setContent {
             OmniStreamTheme {
                 AnimeDetailScreen(
                     viewModel = viewModel,
                     onBack = {},
+                    onPlayEpisode = { id, episode, track, _ ->
+                        launched.add(Triple(id, episode, track))
+                    },
                 )
             }
         }
 
         composeTestRule.waitUntil(timeoutMillis = 5_000) {
-            composeTestRule.onAllNodesWithTag("anime_watch_trailer_button").fetchSemanticsNodes().isNotEmpty()
+            composeTestRule.onAllNodesWithTag("details_play_button").fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.waitForIdle()
 
+        // Primary Watch Now button + Secondary Watch Trailer button both visible
+        composeTestRule.onNodeWithTag("details_play_button").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Watch Now").assertIsDisplayed()
         composeTestRule.onNodeWithTag("anime_watch_trailer_button").assertIsDisplayed()
+
+        // Tapping Watch Now launches Episode 1 in SUB mode
+        composeTestRule.onNodeWithTag("details_play_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, launched.size)
+        assertEquals(154587, launched.first().first)
+        assertEquals(1, launched.first().second.number)
+        assertEquals(AnimeAudioTrack.SUB, launched.first().third)
 
         // Scroll to My List card and verify collection controls + "+1 Episode Watched" button
         composeTestRule.onNodeWithTag("anime_detail_list").performScrollToKey("anime_collection_controls")
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("anime_increment_episode_button").assertIsDisplayed()
+
+        // Scroll to Episodes section, toggle DUB, and click Episode 2 (metadata fallback 1..28)
+        composeTestRule.onNodeWithTag("anime_detail_list").performScrollToKey("anime_episodes_section")
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("anime_episodes_section").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("anime_audio_sub").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("anime_audio_dub").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("anime_audio_dub").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("anime_episode_item_2").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("anime_episode_item_2").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(2, launched.size)
+        assertEquals(2, launched.last().second.number)
+        assertEquals(AnimeAudioTrack.DUB, launched.last().third)
 
         // Scroll through the rest of the screen to verify no Watch On section exists anywhere
         composeTestRule.onNodeWithTag("anime_detail_list").performScrollToKey("anime_tags")
@@ -371,7 +427,6 @@ class DetailScreensCleanupTest {
 
         // Watch On section and external streaming service links must be completely absent
         assertTagDoesNotExist("anime_watch_on_section")
-        assertTagDoesNotExist("details_play_button")
         assertTextDoesNotExist("Watch On")
         assertTextDoesNotExist("Where to Watch")
         assertTextDoesNotExist("JustWatch")

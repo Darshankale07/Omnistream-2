@@ -17,12 +17,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -46,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,15 +77,22 @@ import com.example.data.download.DownloadStatus
 import com.example.data.download.OfflineDownloadItem
 import com.example.data.download.formatBytes
 import com.example.data.local.LocalVideoItem
+import com.example.domain.model.ContinueWatchingEntry
 import com.example.domain.model.MediaCollectionEntry
 import com.example.domain.model.MediaCollectionStatus
 import com.example.domain.model.MediaItem
 import com.example.domain.model.TvUpcomingEpisode
+import com.example.ui.components.MidnightGlassSurface
+import com.example.ui.components.MidnightGradientProgressBar
 import com.example.ui.components.PixelSizedImage
 import com.example.ui.components.SourcePill
+import com.example.ui.theme.BrandPrimaryBrush
 import com.example.ui.theme.CinemaCtaBg
 import com.example.ui.theme.CinemaCtaText
+import com.example.ui.theme.MidnightSheet
 import com.example.ui.theme.OmniIcons
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 
 @Composable
 fun LibraryScreen(
@@ -96,11 +106,19 @@ fun LibraryScreen(
     onPlayLocalVideo: (LocalVideoItem) -> Unit = {},
     onPlayDirectUrl: (url: String, title: String) -> Unit = { _, _ -> },
     onOpenSettings: () -> Unit = {},
+    initialSection: MySpaceSection? = null,
+    onBack: (() -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var pendingSubVideoUri by remember { mutableStateOf<String?>(null) }
     var showDirectLinkDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(initialSection) {
+        if (initialSection != null) {
+            viewModel.selectMySpaceSection(initialSection)
+        }
+    }
 
     // Zero-permission Android Photo Picker for videos (Google Play compliant)
     val pickVideosLauncher = rememberLauncherForActivityResult(
@@ -164,22 +182,42 @@ fun LibraryScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(top = 10.dp),
+            .statusBarsPadding()
+            .padding(top = 8.dp),
     ) {
-        // My Space header with clean Settings gear icon
+        // Library header with optional Back navigation + Settings shortcut
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp),
+                .padding(horizontal = if (onBack != null) 8.dp else 18.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = stringResource(R.string.nav_my_space),
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (onBack != null) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("library_back_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.details_back_cd),
+                            tint = TextPrimary,
+                        )
+                    }
+                }
+                Text(
+                    text = stringResource(R.string.more_library_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                )
+            }
             IconButton(
                 onClick = onOpenSettings,
                 modifier = Modifier
@@ -189,44 +227,50 @@ fun LibraryScreen(
                 Icon(
                     imageVector = Icons.Filled.Settings,
                     contentDescription = stringResource(R.string.nav_settings),
-                    tint = MaterialTheme.colorScheme.onSurface,
+                    tint = TextPrimary,
                 )
             }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Clean 3-tab My Space segmented bar: Downloads | Watchlist | Local Files
-        Row(
+        // Midnight Glass 4-section segmented bar: My List | History | Downloads | Local Files
+        MidnightGlassSurface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
                 .testTag("my_space_primary_tabs"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            shape = RoundedCornerShape(999.dp),
         ) {
-            MySpaceSection.entries.forEach { section ->
-                val selected = state.activeSection == section
-                Surface(
-                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(20.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .clickable(role = Role.Tab) { viewModel.selectMySpaceSection(section) }
-                        .testTag("my_space_tab_${section.name.lowercase()}"),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                MySpaceSection.entries.forEach { section ->
+                    val selected = state.activeSection == section
+                    val pillShape = RoundedCornerShape(999.dp)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(pillShape)
+                            .then(
+                                if (selected) Modifier.background(BrandPrimaryBrush)
+                                else Modifier,
+                            )
+                            .clickable(role = Role.Tab) { viewModel.selectMySpaceSection(section) }
+                            .testTag("my_space_tab_${section.name.lowercase()}"),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(
                             text = section.label,
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.onPrimary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            color = if (selected) Color.White else TextSecondary,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -236,6 +280,16 @@ fun LibraryScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         when (state.activeSection) {
+            MySpaceSection.HISTORY -> {
+                WatchHistoryTabContent(
+                    history = state.history,
+                    onResume = onResumePlayback,
+                    onOpenDetails = onOpenDetails,
+                    onRemoveItem = viewModel::removeFromHistory,
+                    onClearAll = viewModel::clearWatchHistory,
+                )
+            }
+
             MySpaceSection.DOWNLOADS -> {
                 DownloadsTabContent(
                     downloads = state.downloads,
@@ -1271,6 +1325,152 @@ private fun AnimeCollectionLibraryCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun WatchHistoryTabContent(
+    history: List<ContinueWatchingEntry>,
+    onResume: (MediaItem) -> Unit,
+    onOpenDetails: (MediaItem) -> Unit,
+    onRemoveItem: (String) -> Unit,
+    onClearAll: () -> Unit,
+) {
+    var confirmClear by remember { mutableStateOf(false) }
+
+    if (history.isEmpty()) {
+        LibraryEmptyState(message = "Nothing watched yet. Start playing any movie, series, or anime to build your history.")
+        return
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("library_history_list"),
+    ) {
+        item(key = "history_header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "${history.size} recently watched",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = TextSecondary,
+                )
+                TextButton(
+                    onClick = { confirmClear = true },
+                    modifier = Modifier.testTag("library_history_clear_button"),
+                ) {
+                    Text("Clear All", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+
+        items(items = history, key = { "hist_${it.item.mediaKey}" }) { entry ->
+            MidnightGlassSurface(
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button) { onOpenDetails(entry.item) }
+                    .testTag("library_history_card_${entry.item.mediaKey}"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PixelSizedImage(
+                        url = entry.item.posterUrl,
+                        contentDescription = null,
+                        width = 64.dp,
+                        height = 92.dp,
+                        modifier = Modifier.clip(RoundedCornerShape(10.dp)),
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = entry.item.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val meta = buildString {
+                            if (entry.seasonNumber != null && entry.episodeNumber != null) {
+                                append("S${entry.seasonNumber} E${entry.episodeNumber} • ")
+                            }
+                            if (entry.positionMs > 0L) {
+                                append(DurationUtils.formatDurationMs(entry.positionMs))
+                            }
+                        }
+                        if (meta.isNotBlank()) {
+                            Text(
+                                text = meta,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextSecondary,
+                            )
+                        }
+                        if (entry.progressFraction > 0f) {
+                            MidnightGradientProgressBar(
+                                progress = entry.progressFraction,
+                                height = 3.5.dp,
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { onResume(entry.item) },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "Resume ${entry.item.title}",
+                            tint = Color.White,
+                        )
+                    }
+                    IconButton(
+                        onClick = { onRemoveItem(entry.item.mediaKey) },
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Delete,
+                            contentDescription = "Remove ${entry.item.title} from history",
+                            tint = TextSecondary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            containerColor = MidnightSheet,
+            title = { Text("Clear Watch History?", color = TextPrimary) },
+            text = { Text("This clears all watched progress stored locally on your device.", color = TextSecondary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClear = false
+                        onClearAll()
+                    },
+                ) { Text("Clear", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) {
+                    Text(stringResource(R.string.action_cancel), color = TextSecondary)
+                }
+            },
+        )
     }
 }
 
