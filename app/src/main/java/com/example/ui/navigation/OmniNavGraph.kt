@@ -825,6 +825,9 @@ private fun OmniMainAppShell(
                                 launchSingleTop = true
                             }
                         },
+                        onOpenRecommendedAnime = { targetAnilistId ->
+                            navController.navigate(OmniRoutes.animeDetails(targetAnilistId))
+                        },
                     )
                 }
 

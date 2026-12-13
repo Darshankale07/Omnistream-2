@@ -453,4 +453,18 @@
     <string name="settings_reset_recommendations_confirm_body">This clears your Love, Like, and Not for me reactions along with local taste signals, refreshing Home to a clean trending baseline. Your My List, Watch History, and Downloads will stay untouched.</string>
     <string name="settings_recommendations_reset_toast">Recommendations reset to a clean baseline</string>
     <string name="settings_family_mode_note">When Parental Lock is active, Home uses contextual popularity feeds and pauses personal recommendation tracking.</string>
+
+    <!-- JioHotstar-Style Details Redesign -->
+    <string name="details_action_watchlist">Watchlist</string>
+    <string name="details_action_trailer">Trailer</string>
+    <string name="details_action_share">Share</string>
+    <string name="details_action_rate">Rate</string>
+    <string name="details_rate_sheet_title">Rate %1$s</string>
+    <string name="details_rate_sheet_subtitle">Your rating personalizes your Home recommendations.</string>
+    <string name="details_more_like_this">More Like This</string>
+    <string name="details_cast_prefix">Cast: %1$s</string>
+    <string name="details_studio_prefix">Studio: %1$s</string>
+    <string name="details_episodes_season_header">Episodes • %1$s</string>
+    <string name="details_share_text">Watch %1$s on OmniStream</string>
+    <string name="details_download_coming_soon">Open the player or tap Download on an episode to save offline.</string>
 </resources>

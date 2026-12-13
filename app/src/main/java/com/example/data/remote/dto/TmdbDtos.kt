@@ -92,6 +92,43 @@ data class TmdbDetailsDto(
     @Json(name = "external_ids") val externalIds: TmdbExternalIdsDto? = null,
     @Json(name = "watch/providers") val watchProviders: TmdbWatchProvidersResponseDto? = null,
     val videos: TmdbVideosResponseDto? = null,
+    val images: TmdbImagesDto? = null,
+    @Json(name = "release_dates") val releaseDates: TmdbReleaseDatesResponseDto? = null,
+    @Json(name = "content_ratings") val contentRatings: TmdbContentRatingsResponseDto? = null,
+)
+
+data class TmdbImagesDto(
+    val logos: List<TmdbImageAssetDto> = emptyList(),
+)
+
+data class TmdbImageAssetDto(
+    @Json(name = "file_path") val filePath: String? = null,
+    @Json(name = "iso_639_1") val iso6391: String? = null,
+    @Json(name = "vote_average") val voteAverage: Double? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+)
+
+data class TmdbReleaseDatesResponseDto(
+    val results: List<TmdbReleaseDateCountryDto> = emptyList(),
+)
+
+data class TmdbReleaseDateCountryDto(
+    @Json(name = "iso_3166_1") val iso31661: String? = null,
+    @Json(name = "release_dates") val releaseDates: List<TmdbReleaseDateEntryDto> = emptyList(),
+)
+
+data class TmdbReleaseDateEntryDto(
+    val certification: String? = null,
+)
+
+data class TmdbContentRatingsResponseDto(
+    val results: List<TmdbContentRatingEntryDto> = emptyList(),
+)
+
+data class TmdbContentRatingEntryDto(
+    @Json(name = "iso_3166_1") val iso31661: String? = null,
+    val rating: String? = null,
 )
 
 data class TmdbVideosResponseDto(

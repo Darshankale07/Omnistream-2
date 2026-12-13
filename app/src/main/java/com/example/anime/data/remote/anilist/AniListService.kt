@@ -329,6 +329,33 @@ class AniListService(
             edges = relations?.edges.orEmpty(),
         )
 
+        val mappedRecommendations = recommendations?.nodes.orEmpty()
+            .mapNotNull { it.mediaRecommendation }
+            .filter { it.isAdult != true && it.id != id }
+            .distinctBy { it.id }
+            .take(12)
+            .map { rec ->
+                val recTitle = rec.title?.english?.takeIf { it.isNotBlank() }
+                    ?: rec.title?.romaji?.takeIf { it.isNotBlank() }
+                    ?: rec.title?.native?.takeIf { it.isNotBlank() }
+                    ?: "Anime #${rec.id}"
+                AnimeItem(
+                    anilistId = rec.id,
+                    title = recTitle,
+                    coverImageUrl = UrlSecurity.sanitizeHttpsUrlOrNull(
+                        rec.coverImage?.extraLarge ?: rec.coverImage?.large ?: rec.coverImage?.medium,
+                    ),
+                    bannerImageUrl = UrlSecurity.sanitizeHttpsUrlOrNull(rec.bannerImage),
+                    averageScore = rec.averageScore,
+                    seasonYear = rec.seasonYear,
+                    episodeCount = rec.episodes,
+                    format = rec.format,
+                    genres = rec.genres,
+                )
+            }
+
+        val derivedAgeRating = deriveAnimeAgeRating(genres = genres, tags = cleanTags, isAdult = isAdult == true)
+
         return AnimeItem(
             anilistId = id,
             title = displayTitle,
@@ -350,7 +377,24 @@ class AniListService(
             streamingLinks = safeStreamingLinks,
             malId = idMal,
             relatedSeasons = relatedSeasons,
+            ageRating = derivedAgeRating,
+            durationMinutes = duration?.takeIf { it > 0 },
+            recommendations = mappedRecommendations,
         )
+    }
+
+    private fun deriveAnimeAgeRating(
+        genres: List<String>,
+        tags: List<String>,
+        isAdult: Boolean,
+    ): String {
+        if (isAdult) return "A 18+"
+        val lowered = (genres + tags).map { it.lowercase() }.toSet()
+        return when {
+            lowered.any { it in setOf("horror", "gore", "psychological", "thriller", "seinen", "ecchi") } -> "U/A 16+"
+            lowered.any { it in setOf("action", "mystery", "drama", "supernatural", "sci-fi", "fantasy", "shonen", "shounen") } -> "U/A 13+"
+            else -> "U/A 7+"
+        }
     }
 
     private fun buildRelatedSeasons(
@@ -492,6 +536,7 @@ class AniListService(
             tags { name isMediaSpoiler }
             averageScore
             episodes
+            duration
             nextAiringEpisode { episode airingAt }
             status
             seasonYear
@@ -545,6 +590,22 @@ class AniListService(
                       episodes
                       seasonYear
                       coverImage { large medium }
+                      isAdult
+                    }
+                  }
+                }
+                recommendations(page: 1, perPage: 12, sort: RATING_DESC) {
+                  nodes {
+                    mediaRecommendation {
+                      id
+                      title { english romaji native }
+                      coverImage { extraLarge large medium }
+                      bannerImage
+                      averageScore
+                      seasonYear
+                      episodes
+                      format
+                      genres
                       isAdult
                     }
                   }

@@ -482,6 +482,8 @@ data class MediaDetails(
     val channelCategory: String? = null,
     val isTvMazeFallback: Boolean = false,
     val trailerYoutubeId: String? = null,
+    val logoUrl: String? = null,
+    val ageRating: String? = null,
 )
 
 data class ExternalSubtitleTrack(

@@ -14,9 +14,12 @@ import com.example.data.remote.api.ArchiveApi
 import com.example.data.remote.api.IptvApi
 import com.example.data.remote.api.TmdbApi
 import com.example.data.remote.api.TvMazeApi
+import com.example.data.remote.dto.TmdbContentRatingsResponseDto
 import com.example.data.remote.dto.TmdbEpisodeDto
+import com.example.data.remote.dto.TmdbImageAssetDto
 import com.example.data.remote.dto.TmdbMediaDto
 import com.example.data.remote.dto.TmdbRegionProvidersDto
+import com.example.data.remote.dto.TmdbReleaseDatesResponseDto
 import com.example.data.remote.dto.TvMazeEpisodeDto
 import com.example.data.remote.dto.TvMazeShowDto
 import com.example.domain.model.CastMember
@@ -473,6 +476,8 @@ class CatalogRepository(
                             imdbId = imdbId,
                             ratings = enrichedRatings,
                             trailerYoutubeId = extractTmdbTrailerYoutubeId(dto.videos?.results),
+                            logoUrl = extractTmdbLogoUrl(dto.images?.logos, imdbId),
+                            ageRating = extractMovieAgeRating(dto.releaseDates, preferredRegion),
                         ),
                     )
                 }
@@ -584,6 +589,8 @@ class CatalogRepository(
                             ratings = enrichedRatings,
                             upcomingEpisode = upcomingEpisode,
                             trailerYoutubeId = extractTmdbTrailerYoutubeId(dto.videos?.results),
+                            logoUrl = extractTmdbLogoUrl(dto.images?.logos, imdbId),
+                            ageRating = extractTvAgeRating(dto.contentRatings, preferredRegion),
                         ),
                     )
                 }
@@ -1442,6 +1449,74 @@ class CatalogRepository(
             justWatchLink = UrlSecurity.sanitizeOttDeepLinkOrNull(regionDto.link),
             providers = providers,
         )
+    }
+
+    private fun extractTmdbLogoUrl(
+        logos: List<TmdbImageAssetDto>?,
+        imdbId: String?,
+    ): String? {
+        val candidates = logos.orEmpty()
+            .filter { !it.filePath.isNullOrBlank() }
+            .filter { !it.filePath.orEmpty().endsWith(".svg", ignoreCase = true) }
+        val preferred = candidates
+            .filter { it.iso6391.equals("en", ignoreCase = true) || it.iso6391.isNullOrBlank() }
+            .sortedWith(
+                compareByDescending<TmdbImageAssetDto> { it.iso6391.equals("en", ignoreCase = true) }
+                    .thenByDescending { it.voteAverage ?: 0.0 }
+                    .thenByDescending { it.width ?: 0 },
+            )
+            .firstOrNull()
+            ?: candidates.maxByOrNull { it.voteAverage ?: 0.0 }
+        val tmdbUrl = tmdbImageUrl(preferred?.filePath, "w500")
+        if (tmdbUrl != null) return tmdbUrl
+        val cleanImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+        return cleanImdb?.let { "https://images.metahub.space/logo/medium/$it/img" }
+    }
+
+    private fun extractMovieAgeRating(
+        releaseDates: TmdbReleaseDatesResponseDto?,
+        preferredRegion: String,
+    ): String? {
+        val results = releaseDates?.results.orEmpty()
+        if (results.isEmpty()) return null
+        val regionOrder = listOf(preferredRegion.uppercase(Locale.US), "IN", "US", "GB").distinct()
+        for (region in regionOrder) {
+            val cert = results.firstOrNull { it.iso31661.equals(region, ignoreCase = true) }
+                ?.releaseDates
+                ?.firstNotNullOfOrNull { it.certification?.trim()?.takeIf { c -> c.isNotEmpty() } }
+            if (cert != null) return normalizeAgeRatingLabel(cert)
+        }
+        val anyCert = results.firstNotNullOfOrNull { country ->
+            country.releaseDates.firstNotNullOfOrNull { it.certification?.trim()?.takeIf { c -> c.isNotEmpty() } }
+        }
+        return anyCert?.let(::normalizeAgeRatingLabel)
+    }
+
+    private fun extractTvAgeRating(
+        contentRatings: TmdbContentRatingsResponseDto?,
+        preferredRegion: String,
+    ): String? {
+        val results = contentRatings?.results.orEmpty()
+        if (results.isEmpty()) return null
+        val regionOrder = listOf(preferredRegion.uppercase(Locale.US), "IN", "US", "GB").distinct()
+        for (region in regionOrder) {
+            val rating = results.firstOrNull { it.iso31661.equals(region, ignoreCase = true) }
+                ?.rating?.trim()?.takeIf { it.isNotEmpty() }
+            if (rating != null) return normalizeAgeRatingLabel(rating)
+        }
+        return results.firstNotNullOfOrNull { it.rating?.trim()?.takeIf { r -> r.isNotEmpty() } }
+            ?.let(::normalizeAgeRatingLabel)
+    }
+
+    private fun normalizeAgeRatingLabel(raw: String): String {
+        val trimmed = raw.trim()
+        return when (trimmed.uppercase(Locale.US)) {
+            "UA", "U/A" -> "U/A 13+"
+            "UA 13+", "U/A 13+" -> "U/A 13+"
+            "UA 16+", "U/A 16+" -> "U/A 16+"
+            "UA 7+", "U/A 7+" -> "U/A 7+"
+            else -> trimmed
+        }
     }
 
     private fun tmdbImageUrl(path: String?, size: String): String? {

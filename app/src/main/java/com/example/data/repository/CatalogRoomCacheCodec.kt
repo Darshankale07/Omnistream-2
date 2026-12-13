@@ -148,6 +148,8 @@ internal object CatalogRoomCacheCodec {
             putOpt("channelCountry", details.channelCountry)
             putOpt("channelCategory", details.channelCategory)
             putOpt("trailerYoutubeId", details.trailerYoutubeId)
+            putOpt("logoUrl", details.logoUrl)
+            putOpt("ageRating", details.ageRating)
         }
         dao.upsert(
             NetworkResponseCacheEntity(
@@ -244,6 +246,8 @@ internal object CatalogRoomCacheCodec {
                 channelCountry = obj.optStringOrNull("channelCountry"),
                 channelCategory = obj.optStringOrNull("channelCategory"),
                 trailerYoutubeId = obj.optStringOrNull("trailerYoutubeId"),
+                logoUrl = obj.optStringOrNull("logoUrl"),
+                ageRating = obj.optStringOrNull("ageRating"),
             )
         }.getOrNull()
     }

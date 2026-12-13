@@ -55,6 +55,9 @@ class AnimeRepository(
     private data class CachedDetailExtras(
         val airedEpisodeCount: Int?,
         val relatedSeasons: List<AnimeSeasonLink>,
+        val recommendations: List<AnimeItem> = emptyList(),
+        val ageRating: String? = null,
+        val durationMinutes: Int? = null,
     )
 
     private val detailExtrasCache = ConcurrentHashMap<Int, CachedDetailExtras>()
@@ -129,6 +132,9 @@ class AnimeRepository(
             val restored = cached.toDomain().copy(
                 airedEpisodeCount = cachedExtras.airedEpisodeCount ?: cached.episodeCount,
                 relatedSeasons = cachedExtras.relatedSeasons,
+                recommendations = cachedExtras.recommendations,
+                ageRating = cachedExtras.ageRating,
+                durationMinutes = cachedExtras.durationMinutes,
             )
             return@withContext AnimeServiceResult.Success(restored, fromCache = true)
         }
@@ -138,6 +144,9 @@ class AnimeRepository(
                 detailExtrasCache[anilistId] = CachedDetailExtras(
                     airedEpisodeCount = remote.data.airedEpisodeCount,
                     relatedSeasons = remote.data.relatedSeasons,
+                    recommendations = remote.data.recommendations,
+                    ageRating = remote.data.ageRating,
+                    durationMinutes = remote.data.durationMinutes,
                 )
                 metadataCacheDao.upsertDetail(
                     remote.data.toDetailCacheEntity(
@@ -158,6 +167,9 @@ class AnimeRepository(
                     val restored = cached.toDomain().copy(
                         airedEpisodeCount = cachedExtras?.airedEpisodeCount ?: cached.episodeCount,
                         relatedSeasons = cachedExtras?.relatedSeasons.orEmpty(),
+                        recommendations = cachedExtras?.recommendations.orEmpty(),
+                        ageRating = cachedExtras?.ageRating,
+                        durationMinutes = cachedExtras?.durationMinutes,
                     )
                     AnimeServiceResult.Success(
                         data = restored,

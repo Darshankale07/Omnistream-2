@@ -40,6 +40,7 @@ data class CinemetaMetaDto(
     val name: String? = null,
     val poster: String? = null,
     val background: String? = null,
+    val logo: String? = null,
     val description: String? = null,
     val releaseInfo: String? = null,
     val year: String? = null,

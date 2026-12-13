@@ -56,14 +56,14 @@ interface TmdbApi {
     @GET("movie/{movieId}")
     suspend fun getMovieDetails(
         @Path("movieId") movieId: Long,
-        @Query("append_to_response") appendToResponse: String = "credits,similar,watch/providers,external_ids,videos",
+        @Query("append_to_response") appendToResponse: String = "credits,similar,watch/providers,external_ids,videos,images,release_dates",
         @Query("include_adult") includeAdult: Boolean = false,
     ): TmdbDetailsDto
 
     @GET("tv/{tvId}")
     suspend fun getTvDetails(
         @Path("tvId") tvId: Long,
-        @Query("append_to_response") appendToResponse: String = "credits,similar,watch/providers,external_ids,videos",
+        @Query("append_to_response") appendToResponse: String = "credits,similar,watch/providers,external_ids,videos,images,content_ratings",
         @Query("include_adult") includeAdult: Boolean = false,
     ): TmdbDetailsDto
 

@@ -110,6 +110,10 @@ data class AnimeItem(
     val malId: Int? = null,
     val hasHindiDub: Boolean = false,
     val relatedSeasons: List<AnimeSeasonLink> = emptyList(),
+    val logoUrl: String? = null,
+    val ageRating: String? = null,
+    val durationMinutes: Int? = null,
+    val recommendations: List<AnimeItem> = emptyList(),
 )
 
 data class AnimeEpisode(

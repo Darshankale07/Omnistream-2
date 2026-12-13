@@ -10,12 +10,17 @@ import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeItem
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.core.SecureSettingsStore
+import com.example.data.download.DownloadEnqueueResult
+import com.example.data.download.DownloadRequestSpec
+import com.example.data.download.OfflineDownloadItem
 import com.example.data.download.OfflineDownloadRepository
+import com.example.data.download.StorageSpaceChecker
 import com.example.data.local.entity.ContentReactionType
 import com.example.data.repository.RecommendationRepository
 import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
 import com.example.domain.model.TvEpisodeProgress
+import com.example.ui.download.DownloadSheetUiState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -37,19 +42,20 @@ data class AnimeDetailUiState(
     val usingFallbackEpisodes: Boolean = false,
     val selectedAudioTrack: AnimeAudioTrack = AnimeAudioTrack.SUB,
     val selectedReaction: ContentReactionType? = null,
+    val downloads: List<OfflineDownloadItem> = emptyList(),
+    val downloadSheetState: DownloadSheetUiState = DownloadSheetUiState.Hidden,
     val snackbarMessage: String? = null,
 )
 
 /**
  * Anime Detail ViewModel combining AniList metadata (6h Room cache + HTTP 429 fallback),
  * automatic per-episode playback progress (`episode_progress` + `playback_history`),
- * explicit My List toggle (`anime_collection`), and live Sub/Dub episode catalogs from
- * Anivexa-API with automatic metadata fallback (`1..episodes`).
+ * explicit My List toggle (`anime_collection`), live Sub/Dub/Hindi episode catalogs from
+ * Anivexa-API with automatic metadata fallback (`1..episodes`), and offline episode downloads.
  */
 class AnimeDetailViewModel(
     private val anilistId: Int,
     private val animeRepository: AnimeRepository,
-    @Suppress("UNUSED_PARAMETER")
     private val offlineDownloadRepository: OfflineDownloadRepository? = null,
     private val recommendationRepository: RecommendationRepository? = null,
     private val settingsStore: SecureSettingsStore? = null,
@@ -64,6 +70,7 @@ class AnimeDetailViewModel(
     private val episodesLoadingFlow = MutableStateFlow(false)
     private val usingFallbackEpisodesFlow = MutableStateFlow(false)
     private val selectedAudioTrackFlow = MutableStateFlow(AnimeAudioTrack.SUB)
+    private val downloadSheetFlow = MutableStateFlow<DownloadSheetUiState>(DownloadSheetUiState.Hidden)
     private val snackbarMessageFlow = MutableStateFlow<String?>(null)
 
     private var episodesJob: Job? = null
@@ -94,12 +101,20 @@ class AnimeDetailViewModel(
         AnimeUserMeta(inWatchlist, epProgress, reaction)
     }
 
+    private val downloadAndMessageFlow = combine(
+        offlineDownloadRepository?.observeDownloadsForMedia(anilistId.toString()) ?: flowOf(emptyList()),
+        downloadSheetFlow,
+        snackbarMessageFlow,
+    ) { downloads, sheet, snackbar ->
+        AnimeDownloadMeta(downloads, sheet, snackbar)
+    }
+
     val uiState: StateFlow<AnimeDetailUiState> = combine(
         metaFlow,
         userProgressAndListFlow,
         episodesStateFlow,
-        snackbarMessageFlow,
-    ) { meta, userMeta, epMeta, snackbar ->
+        downloadAndMessageFlow,
+    ) { meta, userMeta, epMeta, dlMeta ->
         AnimeDetailUiState(
             item = meta.item,
             isLoadingDetails = meta.loading && meta.item == null,
@@ -112,7 +127,9 @@ class AnimeDetailViewModel(
             usingFallbackEpisodes = epMeta.usingFallback,
             selectedAudioTrack = epMeta.audioTrack,
             selectedReaction = userMeta.reaction,
-            snackbarMessage = snackbar,
+            downloads = dlMeta.downloads,
+            downloadSheetState = dlMeta.sheetState,
+            snackbarMessage = dlMeta.snackbar,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -189,6 +206,67 @@ class AnimeDetailViewModel(
                 studioOrCast = item.studio.orEmpty(),
             )
         }
+    }
+
+    fun requestEpisodeDownload(episode: AnimeEpisode) {
+        val item = itemFlow.value ?: return
+        if (offlineDownloadRepository == null) {
+            snackbarMessageFlow.value = "Offline downloads are unavailable right now."
+            return
+        }
+        val audioTrack = selectedAudioTrackFlow.value
+        val epTitle = episode.title.ifBlank { "Episode ${episode.number}" }
+        val label = "${item.title} — Ep ${episode.number}"
+        viewModelScope.launch {
+            downloadSheetFlow.value = DownloadSheetUiState.Resolving(label)
+            when (
+                val res = animeRepository.getEpisodeStream(
+                    anilistId = item.anilistId,
+                    episodeNumber = episode.number,
+                    episodeId = episode.episodeId,
+                    audioTrack = audioTrack,
+                )
+            ) {
+                is AnimeServiceResult.Success -> {
+                    val options = OfflineDownloadRepository.buildOptionsFromAnimeStream(
+                        stream = res.data,
+                        animeTitle = item.title,
+                        episodeTitle = epTitle,
+                        posterUrl = episode.thumbnailUrl ?: item.coverImageUrl ?: item.bannerImageUrl,
+                        audioTrack = audioTrack,
+                    )
+                    downloadSheetFlow.value = DownloadSheetUiState.Ready(options)
+                }
+
+                is AnimeServiceResult.Failure -> {
+                    downloadSheetFlow.value = DownloadSheetUiState.Error(
+                        title = label,
+                        message = "Could not resolve a downloadable stream for Episode ${episode.number} right now.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun confirmDownload(spec: DownloadRequestSpec) {
+        val repo = offlineDownloadRepository ?: return
+        downloadSheetFlow.value = DownloadSheetUiState.Hidden
+        viewModelScope.launch {
+            snackbarMessageFlow.value = when (val result = repo.enqueueDownloadChecked(spec)) {
+                is DownloadEnqueueResult.Enqueued ->
+                    "Download started. Track progress in Library → Downloads."
+
+                is DownloadEnqueueResult.InsufficientStorage ->
+                    "Low storage (${StorageSpaceChecker.formatFreeMb(result.availableBytes)} MB free) — at least 500 MB free is required."
+
+                DownloadEnqueueResult.Failed ->
+                    "Could not start download for this stream."
+            }
+        }
+    }
+
+    fun dismissDownloadSheet() {
+        downloadSheetFlow.value = DownloadSheetUiState.Hidden
     }
 
     fun retryLoadEpisodes() {
@@ -304,6 +382,12 @@ class AnimeDetailViewModel(
         val inWatchlist: Boolean,
         val episodeProgress: Map<Int, TvEpisodeProgress>,
         val reaction: ContentReactionType?,
+    )
+
+    private data class AnimeDownloadMeta(
+        val downloads: List<OfflineDownloadItem>,
+        val sheetState: DownloadSheetUiState,
+        val snackbar: String?,
     )
 
     class Factory(

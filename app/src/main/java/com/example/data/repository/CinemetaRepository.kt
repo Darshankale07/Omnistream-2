@@ -168,6 +168,7 @@ class CinemetaRepository(
             imdbRating = base.imdbRating?.takeIf { it.toDoubleOrNull() != null } ?: live.imdbRating,
             poster = base.poster?.takeIf { it.isNotBlank() } ?: live.poster,
             background = base.background?.takeIf { it.isNotBlank() } ?: live.background,
+            logo = base.logo?.takeIf { it.isNotBlank() } ?: live.logo,
             description = base.description?.takeIf { it.isNotBlank() } ?: live.description,
             genres = base.genres?.takeIf { it.isNotEmpty() } ?: live.genres,
             cast = base.cast?.takeIf { it.isNotEmpty() } ?: live.cast,
@@ -251,6 +252,11 @@ class CinemetaRepository(
             )
         }
 
+        val resolvedLogoUrl = UrlSecurity.sanitizeHttpsUrlOrNull(logo)
+            ?: item.exactId.takeIf { it.startsWith("tt", ignoreCase = true) }?.let { id ->
+                "https://images.metahub.space/logo/medium/$id/img"
+            }
+
         return MediaDetails(
             item = item,
             imdbId = item.exactId,
@@ -262,6 +268,7 @@ class CinemetaRepository(
             numberOfSeasons = seasons.size.takeIf { it > 0 },
             numberOfEpisodes = groupedVideos.values.sumOf { it.size }.takeIf { it > 0 },
             trailerYoutubeId = extractTrailerYoutubeId(this),
+            logoUrl = resolvedLogoUrl,
         )
     }
 
