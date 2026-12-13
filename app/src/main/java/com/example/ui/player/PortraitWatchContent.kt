@@ -224,17 +224,6 @@ fun PortraitWatchMetadataContent(
                             tag = "watch_pill_more",
                         )
                     }
-                    if (state.supportsServerSwitch) {
-                        item {
-                            WatchActionPill(
-                                icon = OmniIcons.SwapHoriz,
-                                label = stringResource(R.string.player_switch_server),
-                                highlighted = false,
-                                onClick = onOpenSwitchServer,
-                                tag = "watch_pill_switch_server",
-                            )
-                        }
-                    }
                 }
             }
 

@@ -152,6 +152,7 @@ class PlaybackResolver(
                         preferredProviderId = preferredProviderId,
                         excludeProviderIds = excludeProviderIds,
                         forceRefresh = forceRefresh,
+                        expectedDurationSeconds = expectedDurationSeconds,
                     )
                 }
 
@@ -188,6 +189,7 @@ class PlaybackResolver(
                     preferredProviderId = preferredProviderId,
                     excludeProviderIds = excludeProviderIds,
                     forceRefresh = forceRefresh,
+                    expectedDurationSeconds = expectedDurationSeconds,
                 )
             }
 

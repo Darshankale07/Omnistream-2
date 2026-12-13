@@ -781,6 +781,7 @@ private fun OmniMainAppShell(
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
                             recommendationRepository = container.recommendationRepository,
                             mirrorHealthScorer = container.mirrorHealthScorer,
+                            backendWarmupManager = container.backendWarmupManager,
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -878,6 +879,7 @@ private fun OmniMainAppShell(
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
                             recommendationRepository = container.recommendationRepository,
                             mirrorHealthScorer = container.mirrorHealthScorer,
+                            backendWarmupManager = container.backendWarmupManager,
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -928,6 +930,7 @@ private fun OmniMainAppShell(
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
                             recommendationRepository = container.recommendationRepository,
                             mirrorHealthScorer = container.mirrorHealthScorer,
+                            backendWarmupManager = container.backendWarmupManager,
                             moshi = container.networkModule.moshi,
                         ),
                     )

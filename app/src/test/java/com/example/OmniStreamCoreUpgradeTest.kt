@@ -304,10 +304,12 @@ class OmniStreamCoreUpgradeTest {
     // --- 5. Pre-seeded Stremio Addons, PeerTube Blocking, AniSkip/IntroDB, DeepMetadata & Codec Coordinator ---
 
     @Test
-    fun defaultStremioAddons_preSeedPenguAndNoTorrent2_andBlockPeerTubeHosts() {
+    fun defaultStremioAddons_blockPenguAndNoTorrent2_andBlockPeerTubeHosts() {
         val urls = RemoteProviderConfigRepository.DEFAULT_STREMIO_ADDON_ENDPOINTS.map { it.baseUrl }
-        assertTrue(urls.contains("https://pengu.uk/manifest.json"))
-        assertTrue(urls.contains("https://addon.notorrent2.workers.dev/manifest.json"))
+        assertFalse(urls.any { it.contains("pengu.uk", ignoreCase = true) })
+        assertFalse(urls.any { it.contains("notorrent2.workers.dev", ignoreCase = true) })
+        assertTrue(com.example.data.remote.provider.StreamContentFilter.isBlockedAddonHost("https://pengu.uk/manifest.json"))
+        assertTrue(com.example.data.remote.provider.StreamContentFilter.isBlockedAddonHost("https://addon.notorrent2.workers.dev/manifest.json"))
 
         assertTrue(StremioAddonProvider.isPeerTubeHost("https://peertube.tv/videos/watch/123"))
         assertTrue(StremioAddonProvider.isPeerTubeHost("https://tilvids.com/w/abc"))

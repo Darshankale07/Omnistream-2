@@ -115,7 +115,7 @@ class LiveProvidersAndTrailerEmbedTest {
             val fetchCount = AtomicInteger(0)
             var nowMs = 1_000_000L
 
-            // 1. Offline / first-launch failure falls back immediately to compiled pengu + notorrent2 defaults
+            // 1. Offline / first-launch failure falls back cleanly with blocked pengu/notorrent2 excluded
             val failingClient = fakeJsonClient { _ ->
                 fetchCount.incrementAndGet()
                 503 to "{}"
@@ -133,15 +133,9 @@ class LiveProvidersAndTrailerEmbedTest {
             assertEquals(ProviderConfigSource.COMPILED_DEFAULT, fallbackResolved.source)
             assertEquals("https://anivexa-api-wd1r.onrender.com", fallbackResolved.primaryBaseUrl)
             assertEquals("", fallbackResolved.fallbackBaseUrl)
-            assertEquals(
-                listOf(
-                    "https://pengu.uk/manifest.json",
-                    "https://addon.notorrent2.workers.dev/manifest.json",
-                ),
-                fallbackResolved.stremioAddons.map { it.baseUrl },
-            )
+            assertTrue(fallbackResolved.stremioAddons.none { it.baseUrl.contains("pengu.uk") || it.baseUrl.contains("notorrent2") })
 
-            // 2. Live providers.json with plain string-array stremioAddons + primary Anivexa URL
+            // 2. Live providers.json filters out pengu.uk, notorrent2, and insecure http:// while retaining healthy HTTPS mirrors
             val liveFetches = AtomicInteger(0)
             val liveClient = fakeJsonClient { url ->
                 liveFetches.incrementAndGet()
@@ -153,6 +147,7 @@ class LiveProvidersAndTrailerEmbedTest {
                         "https://pengu.uk/manifest.json",
                         "https://addon.notorrent2.workers.dev/manifest.json",
                         "http://insecure.example.org/manifest.json",
+                        "https://mirror-a.example.org/manifest.json",
                         { "id": "stremio_extra", "manifestUrl": "https://extra-mirror.example.org/manifest.json" }
                       ]
                     }
@@ -173,20 +168,19 @@ class LiveProvidersAndTrailerEmbedTest {
             assertEquals(ProviderConfigSource.REMOTE_CONFIG, first.source)
             assertEquals(
                 listOf(
-                    "https://pengu.uk/manifest.json",
-                    "https://addon.notorrent2.workers.dev/manifest.json",
+                    "https://mirror-a.example.org/manifest.json",
                     "https://extra-mirror.example.org/manifest.json",
                 ),
                 first.stremioAddons.map { it.baseUrl },
             )
-            assertTrue(first.movieTvProviders.map { it.baseUrl }.contains("https://pengu.uk/manifest.json"))
-            assertTrue(first.movieTvProviders.map { it.baseUrl }.contains("https://addon.notorrent2.workers.dev/manifest.json"))
+            assertTrue(first.movieTvProviders.map { it.baseUrl }.contains("https://mirror-a.example.org/manifest.json"))
+            assertTrue(first.movieTvProviders.map { it.baseUrl }.contains("https://extra-mirror.example.org/manifest.json"))
 
             // Cached within 6 hours -> no second network call
             nowMs += 3L * 60L * 60L * 1000L
             val cached = liveRepo.refreshIfStale()
             assertEquals(1, liveFetches.get())
-            assertEquals(3, cached.stremioAddons.size)
+            assertEquals(2, cached.stremioAddons.size)
 
             // Past 6 hours -> refetches cleanly
             nowMs += 4L * 60L * 60L * 1000L
@@ -209,24 +203,24 @@ class LiveProvidersAndTrailerEmbedTest {
                           "infoHash": "0123456789abcdef0123456789abcdef01234567"
                         },
                         {
-                          "name": "Pengu 720p",
+                          "name": "Mirror 720p",
                           "title": "Mirror 720p MP4",
-                          "url": "https://cdn.pengu.uk/movie/720p.mp4"
+                          "url": "https://cdn.example.org/movie/720p.mp4"
                         },
                         {
-                          "name": "Pengu 480p",
+                          "name": "Mirror 480p",
                           "title": "Mirror 480p MP4",
-                          "url": "https://cdn.pengu.uk/movie/480p.mp4"
+                          "url": "https://cdn.example.org/movie/480p.mp4"
                         },
                         {
-                          "name": "Pengu 1080p",
+                          "name": "Mirror 1080p",
                           "title": "Mirror 1080p HLS",
-                          "url": "https://cdn.pengu.uk/movie/1080p/master.m3u8",
+                          "url": "https://cdn.example.org/movie/1080p/master.m3u8",
                           "behaviorHints": {
                             "proxyHeaders": {
                               "request": {
-                                "Referer": "https://pengu.uk/",
-                                "Origin": "https://pengu.uk",
+                                "Referer": "https://streams.example.org/",
+                                "Origin": "https://streams.example.org",
                                 "User-Agent": "OmniStreamTestUA/2.0",
                                 "Cookie": "cf_clearance=abc123"
                               }
@@ -234,14 +228,14 @@ class LiveProvidersAndTrailerEmbedTest {
                           }
                         },
                         {
-                          "name": "Pengu 4K",
+                          "name": "Mirror 4K",
                           "title": "Mirror 2160p 4K HLS",
-                          "url": "https://cdn.pengu.uk/movie/2160p/master.m3u8",
+                          "url": "https://cdn.example.org/movie/2160p/master.m3u8",
                           "behaviorHints": {
                             "proxyHeaders": {
                               "request": {
-                                "Referer": "https://pengu.uk/watch",
-                                "Origin": "https://pengu.uk",
+                                "Referer": "https://streams.example.org/watch",
+                                "Origin": "https://streams.example.org",
                                 "User-Agent": "OmniStream4K/1.0",
                                 "Cookie": "token=xyz789"
                               }
@@ -256,8 +250,8 @@ class LiveProvidersAndTrailerEmbedTest {
             val provider = StremioAddonProvider(
                 httpClient = addonClient,
                 moshi = moshi,
-                manifestUrlProvider = { "https://pengu.uk/manifest.json" },
-                providerId = "stremio_pengu",
+                manifestUrlProvider = { "https://streams.example.org/manifest.json" },
+                providerId = "stremio_mirror",
                 debridUnrestrictor = null,
             )
 
@@ -265,8 +259,8 @@ class LiveProvidersAndTrailerEmbedTest {
             val movieRes = provider.resolveMovieByExactId("tt0137523", MediaSource.CINEMETA_MOVIE)
             assertTrue(movieRes is PlaybackResolutionResult.Success)
             val playback = (movieRes as PlaybackResolutionResult.Success).playback
-            assertEquals("https://pengu.uk/stream/movie/tt0137523.json", capturedUrls[0])
-            assertEquals("https://cdn.pengu.uk/movie/2160p/master.m3u8", playback.streamUrl)
+            assertEquals("https://streams.example.org/stream/movie/tt0137523.json", capturedUrls[0])
+            assertEquals("https://cdn.example.org/movie/2160p/master.m3u8", playback.streamUrl)
             assertEquals("application/x-mpegURL", playback.mimeType)
 
             // Verify resolution ranking order: 4K (2160p) -> 1080p -> 720p -> 480p (infoHash skipped)
@@ -274,8 +268,8 @@ class LiveProvidersAndTrailerEmbedTest {
 
             // Verify behaviorHints.proxyHeaders.request forwarded cleanly into Media3 DefaultHttpDataSource.Factory headers
             val forwardedHeaders = AnimeHttpDataSourceBuilder.buildRequestHeaders(playback.effectiveHeadersMap())
-            assertEquals("https://pengu.uk/watch", forwardedHeaders["Referer"])
-            assertEquals("https://pengu.uk", forwardedHeaders["Origin"])
+            assertEquals("https://streams.example.org/watch", forwardedHeaders["Referer"])
+            assertEquals("https://streams.example.org", forwardedHeaders["Origin"])
             assertEquals("OmniStream4K/1.0", forwardedHeaders["User-Agent"])
             assertEquals("token=xyz789", forwardedHeaders["Cookie"])
             assertNotNull(AnimeHttpDataSourceBuilder.createHttpDataSourceFactory(playback.effectiveHeadersMap()))
@@ -283,7 +277,7 @@ class LiveProvidersAndTrailerEmbedTest {
             // 2. Series episode resolution via GET {base}/stream/series/{imdbId}:{season}:{episode}.json
             val epRes = provider.resolveEpisodeByExactId("tt0903747", MediaSource.CINEMETA_SERIES, 1, 2)
             assertTrue(epRes is PlaybackResolutionResult.Success)
-            assertEquals("https://pengu.uk/stream/series/tt0903747:1:2.json", capturedUrls[1])
+            assertEquals("https://streams.example.org/stream/series/tt0903747:1:2.json", capturedUrls[1])
         }
 
     @Test
@@ -320,11 +314,11 @@ class LiveProvidersAndTrailerEmbedTest {
                       "streams": [
                         {
                           "name": "Mirror 1080p",
-                          "url": "https://cdn.pengu.uk/live/1080p.m3u8"
+                          "url": "https://cdn.example.org/live/1080p.m3u8"
                         },
                         {
                           "name": "Mirror 720p",
-                          "url": "https://cdn.pengu.uk/live/720p.mp4"
+                          "url": "https://cdn.example.org/live/720p.mp4"
                         }
                       ]
                     }
@@ -333,8 +327,8 @@ class LiveProvidersAndTrailerEmbedTest {
             val provider: MediaStreamProvider = StremioAddonProvider(
                 httpClient = addonClient,
                 moshi = moshi,
-                manifestUrlProvider = { "https://pengu.uk/manifest.json" },
-                providerId = "stremio_pengu",
+                manifestUrlProvider = { "https://streams.example.org/manifest.json" },
+                providerId = "stremio_mirror",
             )
             val orchestrator = StreamOrchestrator(
                 providersSupplier = { listOf(provider) },
@@ -375,13 +369,13 @@ class LiveProvidersAndTrailerEmbedTest {
             assertFalse(statuses[1].isActive)
             assertTrue(statuses.none { it.health.label.contains("Not Configured", ignoreCase = true) })
 
-            // Switch to Server 2 • 720p in one tap
+            // Switch to Server 2 • 720p
             vm.switchServer(statuses[1].id, statuses[1].displayName)
             awaitCondition {
                 vm.uiState.value.activeServerDisplayName == "Server 2 • 720p" &&
                     vm.uiState.value.serverStatuses.getOrNull(1)?.isActive == true
             }
-            assertEquals("https://cdn.pengu.uk/live/720p.mp4", vm.getActivePlayableUrl())
+            assertEquals("https://cdn.example.org/live/720p.mp4", vm.getActivePlayableUrl())
         } finally {
             Dispatchers.resetMain()
         }

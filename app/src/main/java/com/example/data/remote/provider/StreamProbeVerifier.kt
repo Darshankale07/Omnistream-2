@@ -1,0 +1,570 @@
+package com.example.data.remote.provider
+
+import com.example.core.AppLogger
+import com.example.core.UrlSecurity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.net.ProtocolException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Deterministic filter blocking login-wall addons, dead NoTorrent entries, sign-in placeholder clips,
+ * HTML error pages, and suspiciously short promo clips before they ever reach ExoPlayer.
+ */
+object StreamContentFilter {
+
+    private val BLOCKED_ADDON_HOST_TOKENS = listOf(
+        "pengu.uk",
+        "penguplay",
+        "notorrent2.workers.dev",
+        "notorrent",
+    )
+
+    private val BLOCKED_METADATA_PATTERNS = listOf(
+        Regex("""\bsign[\s-]?in\b""", RegexOption.IGNORE_CASE),
+        Regex("""\blog[\s-]?in\b""", RegexOption.IGNORE_CASE),
+        Regex("""\baccount\s+required\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bcreate\s+(?:an?\s+)?account\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bsubscription\s+required\b""", RegexOption.IGNORE_CASE),
+        Regex("""\baddon\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bunavailable\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bnot\s+available\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bno\s+streams?\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bpenguplay\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bother\s*[-–—]\s*notorrent\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bnotorrent\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bdead\s+link\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bplaceholder\b""", RegexOption.IGNORE_CASE),
+        Regex("""\berror\b""", RegexOption.IGNORE_CASE),
+    )
+
+    private val PLAYABLE_CONTENT_TYPE_PREFIXES = listOf(
+        "video/",
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "audio/mpegurl",
+        "audio/x-mpegurl",
+        "application/dash+xml",
+    )
+
+    private val REJECTED_CONTENT_TYPE_PREFIXES = listOf(
+        "text/html",
+        "application/xhtml",
+        "application/json",
+        "image/",
+    )
+
+    private val EXTINF_DURATION_REGEX = Regex("""#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)""", RegexOption.IGNORE_CASE)
+    private val DASH_DURATION_REGEX = Regex(
+        """mediaPresentationDuration\s*=\s*"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?"""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val MM_SS_DURATION_REGEX = Regex("""\b(\d{1,2}):(\d{2})\b""")
+    private val SHORT_MINUTES_REGEX = Regex("""\b(\d+)\s*(?:min|mins|minute|minutes)\b""", RegexOption.IGNORE_CASE)
+    private val SHORT_SECONDS_REGEX = Regex("""\b(\d+)\s*(?:sec|secs|second|seconds)\b""", RegexOption.IGNORE_CASE)
+
+    /** Minimum acceptable VOD duration (2 minutes) for full episodes/movies. */
+    const val MIN_VALID_FULL_STREAM_SECONDS: Long = 120L
+
+    /** Expected duration threshold (20 minutes) above which short clips are rejected as promos/placeholders. */
+    const val FULL_EPISODE_THRESHOLD_SECONDS: Long = 1_200L
+
+    /** Minimum Content-Length for progressive video files (256 KB) to reject tiny error clips. */
+    const val MIN_PROGRESSIVE_VIDEO_BYTES: Long = 256L * 1024L
+
+    fun isBlockedAddonHost(urlOrId: String?): Boolean {
+        val lower = urlOrId?.trim()?.lowercase().orEmpty()
+        if (lower.isEmpty()) return false
+        return BLOCKED_ADDON_HOST_TOKENS.any { lower.contains(it) }
+    }
+
+    fun isBlockedAddonEndpoint(id: String?, url: String?): Boolean =
+        isBlockedAddonHost(id) || isBlockedAddonHost(url)
+
+    fun hasBlockedStreamMetadata(
+        name: String?,
+        title: String?,
+        description: String? = null,
+    ): Boolean {
+        val combined = listOfNotNull(name, title, description)
+            .joinToString(" ")
+            .trim()
+        if (combined.isEmpty()) return false
+        return BLOCKED_METADATA_PATTERNS.any { it.containsMatchIn(combined) }
+    }
+
+    /**
+     * Rejects placeholder/promo clips (e.g. < 2 minutes for a 20+ minute episode or 60+ minute movie).
+     */
+    fun isPlaceholderDuration(
+        actualDurationSeconds: Long?,
+        expectedDurationSeconds: Long?,
+        isLive: Boolean = false,
+    ): Boolean {
+        if (isLive) return false
+        if (actualDurationSeconds == null || actualDurationSeconds <= 0L) return false
+        if (expectedDurationSeconds != null && expectedDurationSeconds >= FULL_EPISODE_THRESHOLD_SECONDS) {
+            return actualDurationSeconds < MIN_VALID_FULL_STREAM_SECONDS
+        }
+        // Even without explicit expected duration, non-live movies/episodes under 2 minutes are promo/nag clips
+        if (expectedDurationSeconds == null) {
+            return actualDurationSeconds < MIN_VALID_FULL_STREAM_SECONDS
+        }
+        return false
+    }
+
+    /**
+     * Extracts explicit short duration clues from stream metadata if provided (e.g. "0:45", "1 min").
+     */
+    fun parseDurationSecondsFromMetadata(text: String?): Long? {
+        val raw = text?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+
+        val colonMatch = MM_SS_DURATION_REGEX.find(raw)
+        if (colonMatch != null) {
+            val mins = colonMatch.groupValues[1].toLongOrNull() ?: return null
+            val secs = colonMatch.groupValues[2].toLongOrNull() ?: return null
+            if (secs < 60L) {
+                return mins * 60L + secs
+            }
+        }
+        val minsMatch = SHORT_MINUTES_REGEX.find(raw)
+        if (minsMatch != null) {
+            val mins = minsMatch.groupValues[1].toLongOrNull()
+            if (mins != null && mins > 0L) return mins * 60L
+        }
+        val secsMatch = SHORT_SECONDS_REGEX.find(raw)
+        if (secsMatch != null) {
+            val secs = secsMatch.groupValues[1].toLongOrNull()
+            if (secs != null && secs > 0L) return secs
+        }
+        return null
+    }
+
+    /**
+     * Sums `#EXTINF` segment durations for VOD HLS playlists (only when `#EXT-X-ENDLIST` is present).
+     * Returns null for master playlists (`#EXT-X-STREAM-INF`) or live rolling playlists.
+     */
+    fun parseHlsVodDurationSeconds(manifestBody: String): Long? {
+        if (!manifestBody.contains("#EXT-X-ENDLIST", ignoreCase = true)) return null
+        if (manifestBody.contains("#EXT-X-STREAM-INF", ignoreCase = true)) return null
+        var totalSeconds = 0.0
+        var count = 0
+        EXTINF_DURATION_REGEX.findAll(manifestBody).forEach { match ->
+            val seg = match.groupValues.getOrNull(1)?.toDoubleOrNull()
+            if (seg != null && seg > 0.0) {
+                totalSeconds += seg
+                count++
+            }
+        }
+        return if (count > 0) totalSeconds.toLong().coerceAtLeast(1L) else null
+    }
+
+    fun parseDashDurationSeconds(mpdBody: String): Long? {
+        val match = DASH_DURATION_REGEX.find(mpdBody) ?: return null
+        val hours = match.groupValues.getOrNull(1)?.toLongOrNull() ?: 0L
+        val mins = match.groupValues.getOrNull(2)?.toLongOrNull() ?: 0L
+        val secs = match.groupValues.getOrNull(3)?.toDoubleOrNull()?.toLong() ?: 0L
+        val total = hours * 3600L + mins * 60L + secs
+        return total.takeIf { it > 0L }
+    }
+
+    fun isLikelyHtmlBody(snippet: String): Boolean {
+        val trimmed = snippet.trimStart().lowercase()
+        if (trimmed.isEmpty()) return false
+        return trimmed.startsWith("<!doctype") ||
+            trimmed.startsWith("<html") ||
+            trimmed.startsWith("<head") ||
+            trimmed.startsWith("<body") ||
+            trimmed.contains("<html") ||
+            trimmed.contains("<title>")
+    }
+
+    fun isPlayableContentType(contentType: String?): Boolean {
+        val normalized = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (normalized.isEmpty()) return false
+        return PLAYABLE_CONTENT_TYPE_PREFIXES.any { normalized.startsWith(it) }
+    }
+
+    fun isRejectedContentType(contentType: String?): Boolean {
+        val normalized = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (normalized.isEmpty()) return false
+        return REJECTED_CONTENT_TYPE_PREFIXES.any { normalized.startsWith(it) }
+    }
+
+    fun isValidHlsManifest(body: String): Boolean {
+        val trimmed = body.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        if (!trimmed.startsWith("#EXTM3U")) return false
+        return trimmed.contains("#EXTINF", ignoreCase = true) ||
+            trimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true) ||
+            trimmed.contains("#EXT-X-TARGETDURATION", ignoreCase = true)
+    }
+
+    fun isValidDashManifest(body: String): Boolean =
+        body.contains("<MPD", ignoreCase = true)
+}
+
+sealed interface StreamProbeResult {
+    data class Verified(
+        val latencyMs: Long,
+        val resolvedUrl: String,
+        val detectedMimeType: String? = null,
+        val reportedDurationSeconds: Long? = null,
+    ) : StreamProbeResult
+
+    data class Rejected(
+        val reason: String,
+        val httpStatus: Int? = null,
+    ) : StreamProbeResult
+}
+
+interface StreamCandidateVerifier {
+    suspend fun verify(
+        streamUrl: String,
+        headers: Map<String, String> = emptyMap(),
+        expectedDurationSeconds: Long? = null,
+        isLive: Boolean = false,
+    ): StreamProbeResult
+}
+
+/**
+ * Lightweight pre-playback stream probe verifier using OkHttp:
+ * - Confirms HTTP 200/206 (rejects 403, 404, 429 Busy, 5xx, redirect loops, non-HTTPS redirects)
+ * - Confirms playable video/HLS/DASH content-type & manifest structure (never HTML error pages)
+ * - Rejects login-wall/dummy addon hosts & short promo clips (<2 min for full episodes/movies)
+ * - Measures verification latency so StreamOrchestrator can rank fastest healthy servers first.
+ */
+class HttpStreamProbeVerifier(
+    baseHttpClient: OkHttpClient,
+    private val probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) : StreamCandidateVerifier {
+
+    private val probeClient: OkHttpClient = baseHttpClient.newBuilder()
+        .apply {
+            // Remove retry interceptors so probing fails fast and never stalls behind backoff loops
+            interceptors().removeAll { it.javaClass.simpleName.contains("Retry", ignoreCase = true) }
+        }
+        .connectTimeout(probeTimeoutMs.coerceAtMost(4_000L), TimeUnit.MILLISECONDS)
+        .readTimeout(probeTimeoutMs.coerceAtMost(4_500L), TimeUnit.MILLISECONDS)
+        .writeTimeout(3_000L, TimeUnit.MILLISECONDS)
+        .callTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    override suspend fun verify(
+        streamUrl: String,
+        headers: Map<String, String>,
+        expectedDurationSeconds: Long?,
+        isLive: Boolean,
+    ): StreamProbeResult = withContext(Dispatchers.IO) {
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(streamUrl)
+            ?: return@withContext StreamProbeResult.Rejected("Non-HTTPS or unsafe stream URL")
+
+        if (StreamContentFilter.isBlockedAddonHost(safeUrl)) {
+            return@withContext StreamProbeResult.Rejected("Blocked login-wall or dead addon host")
+        }
+
+        val lower = safeUrl.lowercase()
+        val looksLikeManifest = lower.contains(".m3u8") || lower.contains(".mpd") || lower.contains("m3u8")
+
+        val startedAt = clock()
+        try {
+            if (looksLikeManifest) {
+                probeManifestStream(
+                    url = safeUrl,
+                    headers = headers,
+                    expectedDurationSeconds = expectedDurationSeconds,
+                    isLive = isLive,
+                    startedAt = startedAt,
+                )
+            } else {
+                probeProgressiveOrUnknownStream(
+                    url = safeUrl,
+                    headers = headers,
+                    expectedDurationSeconds = expectedDurationSeconds,
+                    isLive = isLive,
+                    startedAt = startedAt,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (pe: ProtocolException) {
+            AppLogger.w("StreamProbeVerifier", "Redirect loop / protocol error probing $safeUrl: ${pe.message}")
+            StreamProbeResult.Rejected("Redirect loop or protocol error")
+        } catch (e: Exception) {
+            AppLogger.d("StreamProbeVerifier", "Probe failed for $safeUrl: ${e.message}")
+            StreamProbeResult.Rejected(e.message ?: "Network probe error")
+        }
+    }
+
+    private fun probeManifestStream(
+        url: String,
+        headers: Map<String, String>,
+        expectedDurationSeconds: Long?,
+        isLive: Boolean,
+        startedAt: Long,
+    ): StreamProbeResult {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "application/vnd.apple.mpegurl, application/x-mpegurl, application/dash+xml, */*")
+            .get()
+        applySanitizedHeaders(reqBuilder, headers)
+
+        probeClient.newCall(reqBuilder.build()).execute().use { response ->
+            val finalUrl = response.request.url.toString()
+            if (!UrlSecurity.isSafeHttpsUrl(finalUrl) || StreamContentFilter.isBlockedAddonHost(finalUrl)) {
+                return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
+            }
+            if (response.code != 200 && response.code != 206) {
+                return StreamProbeResult.Rejected("HTTP ${response.code}", response.code)
+            }
+            val contentType = response.header("Content-Type")
+            if (StreamContentFilter.isRejectedContentType(contentType)) {
+                return StreamProbeResult.Rejected("Non-media content-type: $contentType", response.code)
+            }
+            val snippet = readBoundedText(response, MAX_MANIFEST_PROBE_BYTES)
+            if (StreamContentFilter.isLikelyHtmlBody(snippet)) {
+                return StreamProbeResult.Rejected("HTML error page returned instead of manifest", response.code)
+            }
+
+            val isHls = StreamContentFilter.isValidHlsManifest(snippet)
+            val isDash = !isHls && StreamContentFilter.isValidDashManifest(snippet)
+            if (!isHls && !isDash) {
+                // If an extensionless URL actually returned binary video bytes, allow only if video/* header
+                if (StreamContentFilter.isPlayableContentType(contentType) &&
+                    contentType?.lowercase()?.startsWith("video/") == true
+                ) {
+                    val latency = (clock() - startedAt).coerceAtLeast(1L)
+                    return StreamProbeResult.Verified(
+                        latencyMs = latency,
+                        resolvedUrl = finalUrl,
+                        detectedMimeType = contentType.substringBefore(';').trim(),
+                    )
+                }
+                return StreamProbeResult.Rejected("Invalid HLS/DASH manifest payload", response.code)
+            }
+
+            val parsedDuration = if (isHls) {
+                StreamContentFilter.parseHlsVodDurationSeconds(snippet)
+            } else {
+                StreamContentFilter.parseDashDurationSeconds(snippet)
+            }
+
+            if (StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)) {
+                return StreamProbeResult.Rejected(
+                    "Short promo/placeholder clip detected (${parsedDuration}s)",
+                    response.code,
+                )
+            }
+
+            val latency = (clock() - startedAt).coerceAtLeast(1L)
+            return StreamProbeResult.Verified(
+                latencyMs = latency,
+                resolvedUrl = finalUrl,
+                detectedMimeType = if (isHls) "application/x-mpegURL" else "application/dash+xml",
+                reportedDurationSeconds = parsedDuration,
+            )
+        }
+    }
+
+    private fun probeProgressiveOrUnknownStream(
+        url: String,
+        headers: Map<String, String>,
+        expectedDurationSeconds: Long?,
+        isLive: Boolean,
+        startedAt: Long,
+    ): StreamProbeResult {
+        // 1. Lightweight HEAD probe first
+        val headBuilder = Request.Builder().url(url).head()
+        applySanitizedHeaders(headBuilder, headers)
+
+        var shouldFallbackToRangeGet = false
+        probeClient.newCall(headBuilder.build()).execute().use { response ->
+            val finalUrl = response.request.url.toString()
+            if (!UrlSecurity.isSafeHttpsUrl(finalUrl) || StreamContentFilter.isBlockedAddonHost(finalUrl)) {
+                return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
+            }
+            when (response.code) {
+                200, 206 -> {
+                    val contentType = response.header("Content-Type")
+                    if (StreamContentFilter.isRejectedContentType(contentType)) {
+                        return StreamProbeResult.Rejected("Non-media content-type: $contentType", response.code)
+                    }
+                    val normalizedType = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+                    if (normalizedType.contains("mpegurl") || normalizedType.contains("dash+xml")) {
+                        // Verify actual manifest contents and VOD duration!
+                        shouldFallbackToRangeGet = true
+                    } else if (StreamContentFilter.isPlayableContentType(contentType)) {
+                        val contentLength = response.header("Content-Length")?.trim()?.toLongOrNull()
+                        if (!isLive && contentLength != null && contentLength in 1L until StreamContentFilter.MIN_PROGRESSIVE_VIDEO_BYTES) {
+                            return StreamProbeResult.Rejected("Video file too small ($contentLength bytes)", response.code)
+                        }
+                        val latency = (clock() - startedAt).coerceAtLeast(1L)
+                        return StreamProbeResult.Verified(
+                            latencyMs = latency,
+                            resolvedUrl = finalUrl,
+                            detectedMimeType = normalizedType.ifBlank { null },
+                        )
+                    } else {
+                        // Ambiguous content-type (e.g. application/octet-stream or missing): confirm via byte-range GET
+                        shouldFallbackToRangeGet = true
+                    }
+                }
+
+                405, 501 -> {
+                    shouldFallbackToRangeGet = true
+                }
+
+                else -> {
+                    return StreamProbeResult.Rejected("HTTP ${response.code}", response.code)
+                }
+            }
+        }
+
+        if (!shouldFallbackToRangeGet) {
+            return StreamProbeResult.Rejected("Unverified progressive stream")
+        }
+
+        // 2. Small byte-range GET (first 64 KB) to confirm media/manifest vs HTML error page
+        val getBuilder = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-65535")
+            .get()
+        applySanitizedHeaders(getBuilder, headers)
+
+        probeClient.newCall(getBuilder.build()).execute().use { response ->
+            val finalUrl = response.request.url.toString()
+            if (!UrlSecurity.isSafeHttpsUrl(finalUrl) || StreamContentFilter.isBlockedAddonHost(finalUrl)) {
+                return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
+            }
+            if (response.code != 200 && response.code != 206) {
+                return StreamProbeResult.Rejected("HTTP ${response.code}", response.code)
+            }
+            val contentType = response.header("Content-Type")
+            if (StreamContentFilter.isRejectedContentType(contentType)) {
+                return StreamProbeResult.Rejected("Non-media content-type: $contentType", response.code)
+            }
+
+            val bytes = readBoundedBytes(response, MAX_RANGE_PROBE_BYTES)
+            if (bytes.isEmpty()) {
+                return StreamProbeResult.Rejected("Empty response body", response.code)
+            }
+
+            val textPreview = bytes.decodeToString()
+            if (StreamContentFilter.isLikelyHtmlBody(textPreview)) {
+                return StreamProbeResult.Rejected("HTML error page returned", response.code)
+            }
+
+            // Check if this extensionless URL actually serves an HLS or DASH manifest
+            if (StreamContentFilter.isValidHlsManifest(textPreview)) {
+                val parsedDuration = StreamContentFilter.parseHlsVodDurationSeconds(textPreview)
+                if (StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)) {
+                    return StreamProbeResult.Rejected("Short HLS promo clip (${parsedDuration}s)", response.code)
+                }
+                val latency = (clock() - startedAt).coerceAtLeast(1L)
+                return StreamProbeResult.Verified(
+                    latencyMs = latency,
+                    resolvedUrl = finalUrl,
+                    detectedMimeType = "application/x-mpegURL",
+                    reportedDurationSeconds = parsedDuration,
+                )
+            }
+            if (StreamContentFilter.isValidDashManifest(textPreview)) {
+                val parsedDuration = StreamContentFilter.parseDashDurationSeconds(textPreview)
+                if (StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)) {
+                    return StreamProbeResult.Rejected("Short DASH promo clip (${parsedDuration}s)", response.code)
+                }
+                val latency = (clock() - startedAt).coerceAtLeast(1L)
+                return StreamProbeResult.Verified(
+                    latencyMs = latency,
+                    resolvedUrl = finalUrl,
+                    detectedMimeType = "application/dash+xml",
+                    reportedDurationSeconds = parsedDuration,
+                )
+            }
+
+            val normalizedType = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+            val isBinaryVideoContainer = looksLikeVideoMagicBytes(bytes)
+            if (StreamContentFilter.isPlayableContentType(contentType) ||
+                ((normalizedType == "application/octet-stream" || normalizedType == "binary/octet-stream" || normalizedType.isEmpty()) && isBinaryVideoContainer)
+            ) {
+                val totalBytes = parseTotalBytesFromRangeOrLength(response)
+                if (!isLive && totalBytes != null && totalBytes in 1L until StreamContentFilter.MIN_PROGRESSIVE_VIDEO_BYTES) {
+                    return StreamProbeResult.Rejected("Video file too small ($totalBytes bytes)", response.code)
+                }
+                val latency = (clock() - startedAt).coerceAtLeast(1L)
+                return StreamProbeResult.Verified(
+                    latencyMs = latency,
+                    resolvedUrl = finalUrl,
+                    detectedMimeType = if (StreamContentFilter.isPlayableContentType(contentType)) normalizedType else "video/mp4",
+                )
+            }
+
+            return StreamProbeResult.Rejected("Unrecognized non-media stream payload", response.code)
+        }
+    }
+
+    private fun applySanitizedHeaders(builder: Request.Builder, headers: Map<String, String>) {
+        headers.forEach { (k, v) ->
+            if (!k.equals("Range", ignoreCase = true) && !k.equals("Host", ignoreCase = true)) {
+                runCatching { builder.header(k, v) }
+            }
+        }
+    }
+
+    private fun readBoundedText(response: okhttp3.Response, maxBytes: Int): String =
+        readBoundedBytes(response, maxBytes).decodeToString()
+
+    private fun readBoundedBytes(response: okhttp3.Response, maxBytes: Int): ByteArray {
+        val source = response.body?.source() ?: return ByteArray(0)
+        source.request(maxBytes.toLong())
+        val buffer = source.buffer
+        val count = buffer.size.coerceAtMost(maxBytes.toLong()).toInt()
+        if (count <= 0) return ByteArray(0)
+        val baos = java.io.ByteArrayOutputStream(count)
+        buffer.copyTo(baos, 0L, count.toLong())
+        return baos.toByteArray()
+    }
+
+    private fun parseTotalBytesFromRangeOrLength(response: okhttp3.Response): Long? {
+        val contentRange = response.header("Content-Range")
+        if (!contentRange.isNullOrBlank() && contentRange.contains('/')) {
+            val totalPart = contentRange.substringAfterLast('/').trim()
+            totalPart.toLongOrNull()?.let { return it }
+        }
+        return response.header("Content-Length")?.trim()?.toLongOrNull()
+    }
+
+    private fun looksLikeVideoMagicBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 8) return false
+        // MP4/MOV ISO BMFF ("ftyp" at offset 4)
+        if (bytes[4] == 'f'.code.toByte() &&
+            bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() &&
+            bytes[7] == 'p'.code.toByte()
+        ) return true
+        // Matroska / WebM EBML header (0x1A 0x45 0xDF 0xA3)
+        if (bytes[0] == 0x1A.toByte() &&
+            bytes[1] == 0x45.toByte() &&
+            bytes[2] == 0xDF.toByte() &&
+            bytes[3] == 0xA3.toByte()
+        ) return true
+        // MPEG-TS sync byte (0x47)
+        if (bytes[0] == 0x47.toByte()) return true
+        // OggS / FLV / RIFF AVI
+        if (bytes[0] == 'F'.code.toByte() && bytes[1] == 'L'.code.toByte() && bytes[2] == 'V'.code.toByte()) return true
+        return false
+    }
+
+    companion object {
+        const val DEFAULT_PROBE_TIMEOUT_MS: Long = 5_000L
+        private const val MAX_MANIFEST_PROBE_BYTES: Int = 64 * 1024
+        private const val MAX_RANGE_PROBE_BYTES: Int = 64 * 1024
+    }
+}

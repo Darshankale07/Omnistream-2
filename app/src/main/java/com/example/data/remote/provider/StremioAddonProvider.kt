@@ -134,7 +134,10 @@ class StremioAddonProvider(
     @Volatile
     private var cachedManifest: StremioManifestSummary? = null
 
-    override suspend fun isConfigured(): Boolean = resolveBaseUrl() != null
+    override suspend fun isConfigured(): Boolean {
+        val baseUrl = resolveBaseUrl() ?: return false
+        return !StreamContentFilter.isBlockedAddonEndpoint(providerId, baseUrl)
+    }
 
     suspend fun fetchManifest(forceRefresh: Boolean = false): StremioManifestSummary? = withContext(Dispatchers.IO) {
         if (!forceRefresh) {
@@ -365,15 +368,38 @@ class StremioAddonProvider(
 
         val parsed = mutableListOf<ParsedStremioStream>()
 
-        // 1. Direct HTTPS streams (filter out PeerTube clips for commercial movies/series/anime)
+        // 1. Direct HTTPS streams (filter out PeerTube clips, login-wall/dead addons, sign-in nag clips & short promos)
         rawStreams.forEachIndexed { index, entry ->
             val rawUrl = entry.url?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEachIndexed
             if (rawUrl.startsWith("magnet:", ignoreCase = true)) return@forEachIndexed
             val safeStreamUrl = UrlSecurity.sanitizeHttpsUrlOrNull(rawUrl) ?: return@forEachIndexed
             if (isPeerTubeHost(safeStreamUrl)) return@forEachIndexed
-            val headers = AnimeStreamHeaders.fromRawMap(entry.behaviorHints?.proxyHeaders?.request)
-            val mimeType = detectStreamMimeType(safeStreamUrl)
+            if (StreamContentFilter.isBlockedAddonHost(safeStreamUrl)) return@forEachIndexed
+            if (StreamContentFilter.hasBlockedStreamMetadata(entry.name, entry.title, entry.description)) {
+                AppLogger.d("StremioAddonProvider", "Blocked sign-in/error/dummy stream entry: ${entry.name ?: entry.title}")
+                return@forEachIndexed
+            }
             val combinedText = listOfNotNull(entry.name, entry.title, entry.description).joinToString(" ")
+            val metadataDurationSec = StreamContentFilter.parseDurationSecondsFromMetadata(combinedText)
+            if (StreamContentFilter.isPlaceholderDuration(
+                    actualDurationSeconds = metadataDurationSec,
+                    expectedDurationSeconds = if (source.isMovie) 3_600L else 1_200L,
+                    isLive = source.isLive,
+                )
+            ) {
+                AppLogger.d("StremioAddonProvider", "Blocked short placeholder/promo clip (${metadataDurationSec}s)")
+                return@forEachIndexed
+            }
+            val videoSizeBytes = entry.behaviorHints?.videoSize?.takeIf { it > 0L }
+            val mimeType = detectStreamMimeType(safeStreamUrl)
+            if (!source.isLive &&
+                mimeType.startsWith("video/") &&
+                videoSizeBytes != null &&
+                videoSizeBytes < StreamContentFilter.MIN_PROGRESSIVE_VIDEO_BYTES
+            ) {
+                return@forEachIndexed
+            }
+            val headers = AnimeStreamHeaders.fromRawMap(entry.behaviorHints?.proxyHeaders?.request)
             val height = parseResolutionHeight(combinedText)
             val qualityLabel = height?.let { if (it >= 2160) "4K" else "${it}p" }
                 ?: entry.name?.trim()?.takeIf { it.isNotEmpty() }
@@ -387,7 +413,7 @@ class StremioAddonProvider(
                 headers = headers,
                 qualityLabel = qualityLabel,
                 resolutionHeight = height,
-                sizeBytes = entry.behaviorHints?.videoSize?.takeIf { it > 0L },
+                sizeBytes = videoSizeBytes,
                 displayName = entry.title?.lineSequence()?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
                     ?: entry.name?.trim()?.takeIf { it.isNotEmpty() }
                     ?: qualityLabel,

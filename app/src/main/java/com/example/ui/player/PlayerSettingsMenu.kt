@@ -540,16 +540,6 @@ private fun PlayerSettingsMainLevel(
             }
         }
 
-        if (showServerRow) {
-            PlayerSettingsRow(
-                icon = OmniIcons.SwapHoriz,
-                title = "Switch Server",
-                valueLabel = state.activeServerDisplayName ?: "Server 1",
-                onClick = { onNavigate(PlayerSettingsPage.SWITCH_SERVER) },
-                testTag = "settings_row_switch_server",
-            )
-        }
-
         HorizontalDivider(
             modifier = Modifier.padding(vertical = 4.dp),
             color = Color(0x18FFFFFF),

@@ -1088,7 +1088,7 @@ fun OttOfficialTrailerPlayer(
     youtubeVideoId: String,
     title: String,
     onBack: () -> Unit,
-    onOpenSwitchServer: () -> Unit,
+    onOpenSwitchServer: () -> Unit = {},
     embedUrlOverride: String? = null,
     isTrailerMode: Boolean = true,
     applyTopSafePadding: Boolean = true,
@@ -1213,28 +1213,6 @@ fun OttOfficialTrailerPlayer(
             }
 
             Spacer(modifier = Modifier.weight(1f))
-
-            Surface(
-                onClick = onOpenSwitchServer,
-                color = Color(0xFF181A20),
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .heightIn(min = 40.dp)
-                    .testTag("player_trailer_switch_server_button"),
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.player_switch_server),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                }
-            }
         }
 
         Box(
@@ -1401,15 +1379,6 @@ fun OttOfficialTrailerPlayer(
                                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(stringResource(R.string.player_trailer_reload))
-                            }
-                            OutlinedButton(
-                                onClick = onOpenSwitchServer,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("player_trailer_fallback_switch_server_button"),
-                            ) {
-                                Text(stringResource(R.string.player_switch_server), color = Color.White)
                             }
                         }
                     }
@@ -1615,14 +1584,15 @@ fun OttNextEpisodeCountdownCard(
 }
 
 /**
- * Clean, user-friendly in-app Stream Unavailable card with Retry & Switch Server (never shows raw errors or external redirects).
+ * Clean, user-friendly in-app Stream Unavailable card with Retry and Go Back actions.
+ * Server probing and failover are 100% automatic in the backend.
  */
 @Composable
 fun OttStreamUnavailableCard(
     onRetry: () -> Unit,
-    onSwitchServer: () -> Unit,
+    onSwitchServer: () -> Unit = {},
     onBack: () -> Unit,
-    showSwitchServer: Boolean = true,
+    showSwitchServer: Boolean = false,
     isOffline: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -1655,41 +1625,25 @@ fun OttStreamUnavailableCard(
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color(0xFFD0D8E8),
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Button(
+                onClick = onRetry,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("player_unavailable_retry_button"),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
             ) {
-                Button(
-                    onClick = onRetry,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("player_unavailable_retry_button"),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                    ),
-                ) {
-                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.action_retry))
-                }
-                if (showSwitchServer) {
-                    OutlinedButton(
-                        onClick = onSwitchServer,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("player_unavailable_switch_server_button"),
-                    ) {
-                        Text(stringResource(R.string.player_switch_server), color = Color.White)
-                    }
-                }
+                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.action_retry))
             }
             TextButton(
                 onClick = onBack,
                 modifier = Modifier
-                    .height(44.dp)
+                    .height(48.dp)
                     .testTag("player_error_back_button"),
             ) {
                 Text("Go Back", color = Color(0xFFAAB8D0))

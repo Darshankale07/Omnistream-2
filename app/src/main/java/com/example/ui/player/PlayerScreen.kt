@@ -129,7 +129,6 @@ fun PlayerScreen(
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showAudioSubtitleSheet by remember { mutableStateOf(false) }
     var showMoreOptionsSheet by remember { mutableStateOf(false) }
-    var showSwitchServerSheet by remember { mutableStateOf(false) }
     var showWatchPartySheet by remember { mutableStateOf(false) }
     var showFullscreenSideDrawer by remember { mutableStateOf(false) }
     var showFullscreenPartyChat by remember { mutableStateOf(false) }
@@ -326,10 +325,6 @@ fun PlayerScreen(
                                 onCloseSession()
                             }
                         },
-                        onOpenSwitchServer = {
-                            viewModel.refreshServerStatuses()
-                            showSwitchServerSheet = true
-                        },
                         applyTopSafePadding = effectiveMode == WatchPresentationMode.FULLSCREEN,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -487,6 +482,7 @@ fun PlayerScreen(
                         PlayerLoadingStatusOverlay(
                             isReconnecting = state.isReconnecting,
                             isWakingServer = state.isWakingServer,
+                            loadingStatusText = state.loadingStatusText,
                             modifier = Modifier.align(Alignment.Center),
                         )
                     }
@@ -494,12 +490,7 @@ fun PlayerScreen(
                     if (state.error != null) {
                         OttStreamUnavailableCard(
                             onRetry = { viewModel.resolveAndPrepare(forceRefresh = true) },
-                            onSwitchServer = {
-                                viewModel.refreshServerStatuses()
-                                showSwitchServerSheet = true
-                            },
                             onBack = onCloseSession,
-                            showSwitchServer = state.supportsServerSwitch && !state.isOfflineError,
                             isOffline = state.isOfflineError,
                             modifier = Modifier.align(Alignment.Center),
                         )
@@ -565,10 +556,7 @@ fun PlayerScreen(
                         },
                         onOpenWatchParty = { showWatchPartySheet = true },
                         onOpenMoreOptions = { showMoreOptionsSheet = true },
-                        onOpenSwitchServer = {
-                            viewModel.refreshServerStatuses()
-                            showSwitchServerSheet = true
-                        },
+                        onOpenSwitchServer = {},
                         onSelectSeason = viewModel::selectDrawerSeason,
                         onSelectSeriesEpisode = viewModel::jumpToEpisode,
                         onSelectAnimeEpisode = viewModel::jumpToAnimeEpisode,
@@ -654,6 +642,7 @@ fun PlayerScreen(
                     PlayerLoadingStatusOverlay(
                         isReconnecting = state.isReconnecting,
                         isWakingServer = state.isWakingServer,
+                        loadingStatusText = state.loadingStatusText,
                         modifier = Modifier.align(Alignment.Center),
                     )
                 }
@@ -676,12 +665,7 @@ fun PlayerScreen(
                 if (state.error != null) {
                     OttStreamUnavailableCard(
                         onRetry = { viewModel.resolveAndPrepare(forceRefresh = true) },
-                        onSwitchServer = {
-                            viewModel.refreshServerStatuses()
-                            showSwitchServerSheet = true
-                        },
                         onBack = { onModeChanged(WatchPresentationMode.PORTRAIT) },
-                        showSwitchServer = state.supportsServerSwitch && !state.isOfflineError,
                         isOffline = state.isOfflineError,
                         modifier = Modifier.align(Alignment.Center),
                     )
@@ -741,11 +725,7 @@ fun PlayerScreen(
                                 seekFeedbackText = "+85s"
                             },
                             onNextEpisode = viewModel::playNextEpisode,
-                            onOpenSwitchServer = {
-                                viewModel.refreshServerStatuses()
-                                settingsInitialPage = PlayerSettingsPage.SWITCH_SERVER
-                                showMoreOptionsSheet = true
-                            },
+                            onOpenSwitchServer = {},
                             onOpenEpisodesDrawer = { showFullscreenSideDrawer = true },
                             onOpenQuality = {
                                 settingsInitialPage = PlayerSettingsPage.QUALITY
@@ -1118,20 +1098,6 @@ fun PlayerScreen(
         )
     }
 
-    if (showSwitchServerSheet) {
-        OttSwitchServerBottomSheet(
-            activeProviderId = state.providerId,
-            serverStatuses = state.serverStatuses,
-            availableServers = state.availableServers,
-            connectingServerName = state.connectingServerName,
-            onSelectServer = { serverId, displayName ->
-                viewModel.switchServer(targetProviderId = serverId, displayName = displayName)
-                showSwitchServerSheet = false
-            },
-            onDismiss = { showSwitchServerSheet = false },
-        )
-    }
-
     if (showQualityDialog) {
         OttQualityDialog(
             selectedQuality = state.selectedQuality,
@@ -1218,6 +1184,7 @@ fun PlayerScreen(
 internal fun PlayerLoadingStatusOverlay(
     isReconnecting: Boolean,
     isWakingServer: Boolean,
+    loadingStatusText: String? = null,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -1230,6 +1197,7 @@ internal fun PlayerLoadingStatusOverlay(
         )
         val statusText = when {
             isReconnecting -> stringResource(R.string.player_reconnecting_pill)
+            !loadingStatusText.isNullOrBlank() -> loadingStatusText
             isWakingServer -> stringResource(R.string.player_waking_server_pill)
             else -> null
         }

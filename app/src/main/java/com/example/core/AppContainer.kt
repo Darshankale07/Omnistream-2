@@ -18,6 +18,7 @@ import com.example.data.remote.NetworkModule
 import com.example.data.remote.enrichment.EnrichmentProxyClient
 import com.example.data.remote.provider.DebridUnrestrictor
 import com.example.data.remote.provider.HttpMediaStreamProvider
+import com.example.data.remote.provider.HttpStreamProbeVerifier
 import com.example.data.remote.provider.MediaStreamCoordinator
 import com.example.data.remote.provider.MirrorHealthScorer
 import com.example.data.remote.provider.MovieBoxStreamProvider
@@ -155,6 +156,10 @@ class AppContainer(context: Context) {
         moshi = networkModule.moshi,
     )
 
+    val streamProbeVerifier: HttpStreamProbeVerifier = HttpStreamProbeVerifier(
+        baseHttpClient = networkModule.mediaHttpClient,
+    )
+
     val streamOrchestrator: StreamOrchestrator = StreamOrchestrator(
         providersSupplier = {
             val endpoints = remoteProviderConfigRepository.getMovieTvProviderEndpoints()
@@ -192,6 +197,7 @@ class AppContainer(context: Context) {
         moshi = networkModule.moshi,
         circuitBreaker = providerCircuitBreaker,
         mirrorHealthScorer = mirrorHealthScorer,
+        streamVerifier = streamProbeVerifier,
     )
 
     val playbackResolver: PlaybackResolver = PlaybackResolver(
@@ -316,6 +322,7 @@ class AppContainer(context: Context) {
         streamCacheDao = database.animeStreamCacheDao(),
         moshi = networkModule.moshi,
         circuitBreaker = providerCircuitBreaker,
+        streamVerifier = streamProbeVerifier,
     )
 
     val animeRepository: AnimeRepository = AnimeRepository(

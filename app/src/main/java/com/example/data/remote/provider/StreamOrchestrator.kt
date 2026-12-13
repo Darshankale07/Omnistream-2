@@ -12,14 +12,16 @@ import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.model.ResolvedPlayback
 import com.example.domain.model.StreamAudioVariant
+import com.example.domain.model.VerifiedBackupStream
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 enum class ServerHealthBadge(val label: String) {
@@ -175,6 +177,8 @@ class StreamOrchestrator(
     val mirrorHealthScorer: MirrorHealthScorer = MirrorHealthScorer(),
     private val cacheTtlMs: Long = MediaStreamCoordinator.DEFAULT_STREAM_CACHE_TTL_MS,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val streamVerifier: StreamCandidateVerifier? = null,
+    private val perProviderTimeoutMs: Long = DEFAULT_PER_PROVIDER_TIMEOUT_MS,
 ) {
     private val subtitleListType = Types.newParameterizedType(List::class.java, CachedSubtitleDto::class.java)
     private val subtitleListAdapter = moshi.adapter<List<CachedSubtitleDto>>(subtitleListType)
@@ -233,6 +237,7 @@ class StreamOrchestrator(
         preferredProviderId: String? = null,
         excludeProviderIds: Set<String> = emptySet(),
         forceRefresh: Boolean = false,
+        expectedDurationSeconds: Long? = null,
     ): PlaybackResolutionResult = withContext(Dispatchers.IO) {
         val cleanId = exactId.trim()
         if (cleanId.isEmpty()) {
@@ -250,7 +255,7 @@ class StreamOrchestrator(
         val cacheKey = buildCacheKey(source, cleanId, safeSeason, safeEpisode)
 
         val configuredProviders = providersSupplier()
-            .filter { it.isConfigured() }
+            .filter { it.isConfigured() && !StreamContentFilter.isBlockedAddonHost(it.providerId) }
             .distinctBy { it.providerId }
         val serverIds = configuredProviders.map { it.providerId }
 
@@ -258,7 +263,7 @@ class StreamOrchestrator(
             val cached = streamCacheDao.getByKey(cacheKey)
             if (cached != null && cached.expiresAt > now && !circuitBreaker.isCircuitOpen(cached.providerId)) {
                 val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(cached.streamUrl)
-                if (safeUrl != null) {
+                if (safeUrl != null && !StreamContentFilter.isBlockedAddonHost(safeUrl)) {
                     val restored = restoreFromCache(
                         cached = cached,
                         source = source,
@@ -266,7 +271,29 @@ class StreamOrchestrator(
                         preferredAudioLanguage = preferredAudioLanguage,
                         serverIds = serverIds,
                     )
-                    return@withContext PlaybackResolutionResult.Success(restored)
+                    val cacheStillValid = if (streamVerifier != null) {
+                        when (
+                            streamVerifier.verify(
+                                streamUrl = restored.streamUrl,
+                                headers = restored.effectiveHeadersMap(),
+                                expectedDurationSeconds = expectedDurationSeconds,
+                                isLive = restored.isLive,
+                            )
+                        ) {
+                            is StreamProbeResult.Verified -> true
+                            is StreamProbeResult.Rejected -> {
+                                streamCacheDao.deleteByKey(cacheKey)
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                    if (cacheStillValid) {
+                        return@withContext PlaybackResolutionResult.Success(restored)
+                    }
+                } else {
+                    streamCacheDao.deleteByKey(cacheKey)
                 }
             }
         } else if (forceRefresh) {
@@ -286,24 +313,30 @@ class StreamOrchestrator(
 
         var lastFailure: PlaybackErrorReason = PlaybackErrorReason.NO_PLAYABLE_STREAM
 
-        // If the user explicitly selected a server, target it first before falling back in parallel.
         val remainingProviders = if (preferredProviderId != null) {
             val chosen = orderedProviders.firstOrNull { it.providerId == preferredProviderId }
             if (chosen != null) {
                 when (
-                    val chosenOutcome = raceProvidersInParallel(
+                    val chosenOutcome = probeAndVerifyBatchConcurrently(
                         candidates = listOf(chosen),
                         source = source,
                         exactId = cleanId,
                         isSeries = isSeries,
                         seasonNumber = safeSeason,
                         episodeNumber = safeEpisode,
+                        expectedDurationSeconds = expectedDurationSeconds,
+                        nowMs = now,
                     )
                 ) {
-                    is ParallelRaceOutcome.Winner -> {
+                    is ParallelProbeOutcome.VerifiedPool -> {
+                        val winner = chosenOutcome.rankedWinners.first()
                         val adapted = finalizeWinningPlayback(
-                            provider = chosenOutcome.provider,
-                            playback = chosenOutcome.playback,
+                            provider = winner.provider,
+                            playback = winner.playback,
+                            verifiedBackups = buildVerifiedBackupList(
+                                primaryUrl = winner.playback.streamUrl,
+                                winners = chosenOutcome.rankedWinners,
+                            ),
                             preferredAudioLanguage = preferredAudioLanguage,
                             serverIds = serverIds,
                             cacheKey = cacheKey,
@@ -316,7 +349,7 @@ class StreamOrchestrator(
                         return@withContext PlaybackResolutionResult.Success(adapted)
                     }
 
-                    is ParallelRaceOutcome.AllFailed -> {
+                    is ParallelProbeOutcome.AllFailed -> {
                         lastFailure = chosenOutcome.lastReason
                     }
                 }
@@ -332,41 +365,41 @@ class StreamOrchestrator(
             return@withContext PlaybackResolutionResult.Failure(lastFailure)
         }
 
-        // Partition healthy vs cooldown providers, ordering healthy mirrors by EWMA health score
-        // so reliable servers automatically take priority over recently degraded ones.
+        // Probe healthy providers concurrently first; only try circuit-tripped cooldown providers
+        // if every healthy provider fails verification.
         val healthyBatch = remainingProviders
             .filterNot { circuitBreaker.isCircuitOpen(it.providerId) }
             .sortedByDescending { mirrorHealthScorer.effectiveHealthScore(it.providerId, now) }
         val cooldownBatch = remainingProviders.filter { circuitBreaker.isCircuitOpen(it.providerId) }
 
         val batches = buildList {
-            if (healthyBatch.isNotEmpty()) {
-                val topScore = mirrorHealthScorer.effectiveHealthScore(healthyBatch.first().providerId, now)
-                val primaryTier = healthyBatch.filter {
-                    topScore - mirrorHealthScorer.effectiveHealthScore(it.providerId, now) < EWMA_TIER_GAP
-                }
-                val secondaryTier = healthyBatch.filterNot { it in primaryTier }
-                if (primaryTier.isNotEmpty()) add(primaryTier)
-                if (secondaryTier.isNotEmpty()) add(secondaryTier)
-            }
+            if (healthyBatch.isNotEmpty()) add(healthyBatch)
             if (cooldownBatch.isNotEmpty()) add(cooldownBatch)
         }
 
         for (batch in batches) {
             when (
-                val outcome = raceProvidersInParallel(
+                val outcome = probeAndVerifyBatchConcurrently(
                     candidates = batch,
                     source = source,
                     exactId = cleanId,
                     isSeries = isSeries,
                     seasonNumber = safeSeason,
                     episodeNumber = safeEpisode,
+                    expectedDurationSeconds = expectedDurationSeconds,
+                    nowMs = now,
                 )
             ) {
-                is ParallelRaceOutcome.Winner -> {
+                is ParallelProbeOutcome.VerifiedPool -> {
+                    val winner = outcome.rankedWinners.first()
+                    val backups = buildVerifiedBackupList(
+                        primaryUrl = winner.playback.streamUrl,
+                        winners = outcome.rankedWinners,
+                    )
                     val adapted = finalizeWinningPlayback(
-                        provider = outcome.provider,
-                        playback = outcome.playback,
+                        provider = winner.provider,
+                        playback = winner.playback,
+                        verifiedBackups = backups,
                         preferredAudioLanguage = preferredAudioLanguage,
                         serverIds = serverIds,
                         cacheKey = cacheKey,
@@ -379,7 +412,7 @@ class StreamOrchestrator(
                     return@withContext PlaybackResolutionResult.Success(adapted)
                 }
 
-                is ParallelRaceOutcome.AllFailed -> {
+                is ParallelProbeOutcome.AllFailed -> {
                     lastFailure = outcome.lastReason
                 }
             }
@@ -388,108 +421,106 @@ class StreamOrchestrator(
         PlaybackResolutionResult.Failure(lastFailure)
     }
 
-    private sealed interface ParallelRaceOutcome {
-        data class Winner(
-            val provider: MediaStreamProvider,
-            val playback: ResolvedPlayback,
-            val elapsedMs: Long,
-        ) : ParallelRaceOutcome
+    private data class VerifiedProviderCandidate(
+        val provider: MediaStreamProvider,
+        val playback: ResolvedPlayback,
+        val totalLatencyMs: Long,
+        val ewmaScore: Double,
+        val backupCandidates: List<VerifiedBackupStream> = emptyList(),
+    )
+
+    private sealed interface ParallelProbeOutcome {
+        data class VerifiedPool(
+            val rankedWinners: List<VerifiedProviderCandidate>,
+        ) : ParallelProbeOutcome
 
         data class AllFailed(
             val lastReason: PlaybackErrorReason,
-        ) : ParallelRaceOutcome
+        ) : ParallelProbeOutcome
     }
 
-    private suspend fun raceProvidersInParallel(
+    private suspend fun probeAndVerifyBatchConcurrently(
         candidates: List<MediaStreamProvider>,
         source: MediaSource,
         exactId: String,
         isSeries: Boolean,
         seasonNumber: Int,
         episodeNumber: Int,
-    ): ParallelRaceOutcome {
+        expectedDurationSeconds: Long?,
+        nowMs: Long,
+    ): ParallelProbeOutcome {
         if (candidates.isEmpty()) {
-            return ParallelRaceOutcome.AllFailed(PlaybackErrorReason.NO_PLAYABLE_STREAM)
-        }
-        if (candidates.size == 1) {
-            val provider = candidates.first()
-            val (result, elapsed) = invokeProviderSafely(
-                provider = provider,
-                source = source,
-                exactId = exactId,
-                isSeries = isSeries,
-                seasonNumber = seasonNumber,
-                episodeNumber = episodeNumber,
-            )
-            return when (result) {
-                is PlaybackResolutionResult.Success -> {
-                    circuitBreaker.recordSuccess(provider.providerId, elapsed)
-                    ParallelRaceOutcome.Winner(provider, result.playback, elapsed)
-                }
-
-                is PlaybackResolutionResult.Failure -> {
-                    recordProviderFailure(provider.providerId, result.reason)
-                    ParallelRaceOutcome.AllFailed(result.reason)
-                }
-            }
+            return ParallelProbeOutcome.AllFailed(PlaybackErrorReason.NO_PLAYABLE_STREAM)
         }
 
         return coroutineScope {
-            val resultsChannel = Channel<Triple<MediaStreamProvider, PlaybackResolutionResult, Long>>(
-                capacity = candidates.size,
-            )
-            val jobs = candidates.map { provider ->
-                launch(Dispatchers.IO) {
-                    val (result, elapsed) = invokeProviderSafely(
-                        provider = provider,
-                        source = source,
-                        exactId = exactId,
-                        isSeries = isSeries,
-                        seasonNumber = seasonNumber,
-                        episodeNumber = episodeNumber,
-                    )
-                    resultsChannel.trySend(Triple(provider, result, elapsed))
-                }
-            }
-
-            var lastFailure = PlaybackErrorReason.NO_PLAYABLE_STREAM
-            var winner: ParallelRaceOutcome.Winner? = null
-
-            try {
-                for (attempt in 0 until candidates.size) {
-                    val (provider, result, elapsed) = resultsChannel.receive()
-                    when (result) {
-                        is PlaybackResolutionResult.Success -> {
-                            circuitBreaker.recordSuccess(provider.providerId, elapsed)
-                            winner = ParallelRaceOutcome.Winner(provider, result.playback, elapsed)
-                            jobs.forEach { it.cancel() }
-                            break
-                        }
-
-                        is PlaybackResolutionResult.Failure -> {
-                            recordProviderFailure(provider.providerId, result.reason)
-                            lastFailure = result.reason
-                        }
+            val deferredResults = candidates.map { provider ->
+                async(Dispatchers.IO) {
+                    val timedOutcome = withTimeoutOrNull(perProviderTimeoutMs) {
+                        invokeAndVerifyProvider(
+                            provider = provider,
+                            source = source,
+                            exactId = exactId,
+                            isSeries = isSeries,
+                            seasonNumber = seasonNumber,
+                            episodeNumber = episodeNumber,
+                            expectedDurationSeconds = expectedDurationSeconds,
+                            nowMs = nowMs,
+                        )
                     }
+                    timedOutcome ?: (
+                        provider to PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR)
+                            .let { Pair<VerifiedProviderCandidate?, PlaybackErrorReason>(null, it.reason) }
+                        )
                 }
-            } finally {
-                jobs.forEach { it.cancel() }
-                resultsChannel.close()
             }
 
-            winner ?: ParallelRaceOutcome.AllFailed(lastFailure)
+            val settled = deferredResults.awaitAll()
+            val verified = mutableListOf<VerifiedProviderCandidate>()
+            var lastFailure = PlaybackErrorReason.NO_PLAYABLE_STREAM
+
+            settled.forEach { (provider, outcome) ->
+                val winner = outcome.first
+                val failureReason = outcome.second
+                if (winner != null) {
+                    circuitBreaker.recordSuccess(provider.providerId, winner.totalLatencyMs)
+                    verified += winner
+                } else {
+                    recordProviderFailure(provider.providerId, failureReason)
+                    lastFailure = failureReason
+                }
+            }
+
+            if (verified.isEmpty()) {
+                ParallelProbeOutcome.AllFailed(lastFailure)
+            } else {
+                // Rank fastest verified, healthy server first (combining EWMA health tier & real probe latency)
+                val ranked = verified.sortedWith(
+                    compareByDescending<VerifiedProviderCandidate> {
+                        // Bucket EWMA health into Healthy (>=0.45) vs Degraded (<0.45) so healthy fast mirrors always win
+                        if (it.ewmaScore >= 0.45) 1 else 0
+                    }.thenBy {
+                        // Primary ranking: fastest verified latency with mild EWMA adjustment
+                        val ewmaBonusMs = ((it.ewmaScore - 0.5) * 400.0).toLong()
+                        (it.totalLatencyMs - ewmaBonusMs).coerceAtLeast(1L)
+                    },
+                )
+                ParallelProbeOutcome.VerifiedPool(ranked)
+            }
         }
     }
 
-    private suspend fun invokeProviderSafely(
+    private suspend fun invokeAndVerifyProvider(
         provider: MediaStreamProvider,
         source: MediaSource,
         exactId: String,
         isSeries: Boolean,
         seasonNumber: Int,
         episodeNumber: Int,
-    ): Pair<PlaybackResolutionResult, Long> {
-        val start = clock()
+        expectedDurationSeconds: Long?,
+        nowMs: Long,
+    ): Pair<MediaStreamProvider, Pair<VerifiedProviderCandidate?, PlaybackErrorReason>> {
+        val startNano = System.nanoTime()
         val rawResult = try {
             if (isSeries) {
                 provider.resolveEpisodeByExactId(
@@ -510,21 +541,190 @@ class StreamOrchestrator(
             AppLogger.w("StreamOrchestrator", "Provider ${provider.providerId} threw error", e)
             PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR)
         }
-        val elapsed = (clock() - start).coerceAtLeast(1L)
 
-        val verified = when (rawResult) {
-            is PlaybackResolutionResult.Success -> {
-                val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(rawResult.playback.streamUrl)
-                if (safeUrl != null) {
-                    PlaybackResolutionResult.Success(rawResult.playback.copy(streamUrl = safeUrl))
-                } else {
-                    PlaybackResolutionResult.Failure(PlaybackErrorReason.NON_HTTPS_STREAM)
+        if (rawResult is PlaybackResolutionResult.Failure) {
+            return provider to (null to rawResult.reason)
+        }
+
+        val playback = (rawResult as PlaybackResolutionResult.Success).playback
+        val safePrimaryUrl = UrlSecurity.sanitizeHttpsUrlOrNull(playback.streamUrl)
+            ?: return provider to (null to PlaybackErrorReason.NON_HTTPS_STREAM)
+
+        if (StreamContentFilter.isBlockedAddonHost(safePrimaryUrl) ||
+            StreamContentFilter.hasBlockedStreamMetadata(playback.title, null, null) ||
+            StreamContentFilter.isPlaceholderDuration(
+                actualDurationSeconds = playback.durationSeconds,
+                expectedDurationSeconds = expectedDurationSeconds,
+                isLive = playback.isLive,
+            )
+        ) {
+            return provider to (null to PlaybackErrorReason.NO_PLAYABLE_STREAM)
+        }
+
+        val verifier = streamVerifier
+        if (verifier == null) {
+            val elapsed = ((System.nanoTime() - startNano) / 1_000_000L).coerceAtLeast(1L)
+            val cleanedQualities = playback.availableQualities
+                .filterNot { StreamContentFilter.isBlockedAddonHost(it.streamUrl) }
+            val backups = cleanedQualities
+                .filter { it.streamUrl != safePrimaryUrl }
+                .take(MAX_VERIFIED_BACKUPS)
+                .map { q ->
+                    VerifiedBackupStream(
+                        streamUrl = q.streamUrl,
+                        mimeType = q.mimeType,
+                        headers = if (q.effectiveHeadersMap().isNotEmpty()) q.headers else playback.headers,
+                        requestHeaders = if (q.effectiveHeadersMap().isNotEmpty()) q.effectiveHeadersMap() else playback.effectiveHeadersMap(),
+                        providerId = playback.providerId ?: provider.providerId,
+                        label = q.label,
+                        latencyMs = elapsed,
+                        subtitles = playback.externalSubtitles,
+                    )
+                }
+            return provider to (
+                VerifiedProviderCandidate(
+                    provider = provider,
+                    playback = playback.copy(streamUrl = safePrimaryUrl, availableQualities = cleanedQualities),
+                    totalLatencyMs = elapsed,
+                    ewmaScore = mirrorHealthScorer.effectiveHealthScore(provider.providerId, nowMs),
+                    backupCandidates = backups,
+                ) to PlaybackErrorReason.NO_PLAYABLE_STREAM
+                )
+        }
+
+        // Build candidate URLs from this provider (primary + up to 2 quality/mirror alternates) and verify concurrently
+        data class UrlCandidate(
+            val url: String,
+            val mimeType: String,
+            val headers: AnimeStreamHeaders,
+            val headersMap: Map<String, String>,
+            val label: String,
+        )
+
+        val candidatesToProbe = buildList {
+            add(
+                UrlCandidate(
+                    url = safePrimaryUrl,
+                    mimeType = playback.mimeType,
+                    headers = playback.headers,
+                    headersMap = playback.effectiveHeadersMap(),
+                    label = playback.availableQualities.firstOrNull { it.streamUrl == safePrimaryUrl }?.label ?: "Auto",
+                ),
+            )
+            playback.availableQualities.forEach { q ->
+                val qSafe = UrlSecurity.sanitizeHttpsUrlOrNull(q.streamUrl) ?: return@forEach
+                if (qSafe != safePrimaryUrl &&
+                    !StreamContentFilter.isBlockedAddonHost(qSafe) &&
+                    none { it.url == qSafe } &&
+                    size < 3
+                ) {
+                    val qHeaders = if (q.effectiveHeadersMap().isNotEmpty()) q.headers else playback.headers
+                    val qMap = if (q.effectiveHeadersMap().isNotEmpty()) q.effectiveHeadersMap() else playback.effectiveHeadersMap()
+                    add(UrlCandidate(qSafe, q.mimeType, qHeaders, qMap, q.label))
                 }
             }
-
-            is PlaybackResolutionResult.Failure -> rawResult
         }
-        return verified to elapsed
+
+        val probeResults = coroutineScope {
+            candidatesToProbe.map { candidate ->
+                async(Dispatchers.IO) {
+                    candidate to verifier.verify(
+                        streamUrl = candidate.url,
+                        headers = candidate.headersMap,
+                        expectedDurationSeconds = expectedDurationSeconds,
+                        isLive = playback.isLive,
+                    )
+                }
+            }.awaitAll()
+        }
+
+        val verifiedCandidates = probeResults.mapNotNull { (cand, res) ->
+            when (res) {
+                is StreamProbeResult.Verified -> cand to res
+                is StreamProbeResult.Rejected -> {
+                    AppLogger.d("StreamOrchestrator", "Rejected candidate ${cand.url} from ${provider.providerId}: ${res.reason}")
+                    null
+                }
+            }
+        }.sortedBy { it.second.latencyMs }
+
+        if (verifiedCandidates.isEmpty()) {
+            val any429Or403 = probeResults.any {
+                val status = (it.second as? StreamProbeResult.Rejected)?.httpStatus
+                status == 403 || status == 429
+            }
+            val reason = if (any429Or403) PlaybackErrorReason.ANTI_BOT_OR_BLOCKED else PlaybackErrorReason.NO_PLAYABLE_STREAM
+            return provider to (null to reason)
+        }
+
+        val (bestCand, bestProbe) = verifiedCandidates.first()
+        val totalLatency = ((System.nanoTime() - startNano) / 1_000_000L).coerceAtLeast(bestProbe.latencyMs).coerceAtLeast(1L)
+        val verifiedUrls = verifiedCandidates.map { it.first.url }.toSet()
+        val updatedPlayback = playback.copy(
+            streamUrl = bestProbe.resolvedUrl,
+            mimeType = bestProbe.detectedMimeType ?: bestCand.mimeType,
+            durationSeconds = bestProbe.reportedDurationSeconds ?: playback.durationSeconds,
+            headers = bestCand.headers,
+            requestHeaders = bestCand.headersMap,
+            availableQualities = playback.availableQualities.filter { it.streamUrl in verifiedUrls },
+        )
+        val intraProviderBackups = verifiedCandidates.drop(1).map { (cand, probe) ->
+            VerifiedBackupStream(
+                streamUrl = probe.resolvedUrl,
+                mimeType = probe.detectedMimeType ?: cand.mimeType,
+                headers = cand.headers,
+                requestHeaders = cand.headersMap,
+                providerId = playback.providerId ?: provider.providerId,
+                label = cand.label,
+                latencyMs = probe.latencyMs,
+                subtitles = playback.externalSubtitles,
+            )
+        }
+
+        return provider to (
+            VerifiedProviderCandidate(
+                provider = provider,
+                playback = updatedPlayback,
+                totalLatencyMs = totalLatency,
+                ewmaScore = mirrorHealthScorer.effectiveHealthScore(provider.providerId, nowMs),
+                backupCandidates = intraProviderBackups,
+            ) to PlaybackErrorReason.NO_PLAYABLE_STREAM
+            )
+    }
+
+    private fun buildVerifiedBackupList(
+        primaryUrl: String,
+        winners: List<VerifiedProviderCandidate>,
+    ): List<VerifiedBackupStream> {
+        val seen = linkedSetOf(primaryUrl)
+        val out = mutableListOf<VerifiedBackupStream>()
+
+        // 1. Prefer verified streams from OTHER healthy providers first for true server diversity
+        winners.drop(1).forEach { alt ->
+            val url = alt.playback.streamUrl
+            if (seen.add(url) && out.size < MAX_VERIFIED_BACKUPS) {
+                out += VerifiedBackupStream(
+                    streamUrl = url,
+                    mimeType = alt.playback.mimeType,
+                    headers = alt.playback.headers,
+                    requestHeaders = alt.playback.effectiveHeadersMap(),
+                    providerId = alt.playback.providerId ?: alt.provider.providerId,
+                    label = alt.playback.availableQualities.firstOrNull()?.label ?: "Backup Mirror",
+                    latencyMs = alt.totalLatencyMs,
+                    subtitles = alt.playback.externalSubtitles,
+                )
+            }
+        }
+
+        // 2. Fill remaining backup slots (up to 3 total) with verified alternate URLs from winners
+        winners.forEach { w ->
+            w.backupCandidates.forEach { backup ->
+                if (seen.add(backup.streamUrl) && out.size < MAX_VERIFIED_BACKUPS) {
+                    out += backup
+                }
+            }
+        }
+        return out
     }
 
     private fun recordProviderFailure(providerId: String, reason: PlaybackErrorReason) {
@@ -545,6 +745,7 @@ class StreamOrchestrator(
     private suspend fun finalizeWinningPlayback(
         provider: MediaStreamProvider,
         playback: ResolvedPlayback,
+        verifiedBackups: List<VerifiedBackupStream>,
         preferredAudioLanguage: AudioLanguagePreference,
         serverIds: List<String>,
         cacheKey: String,
@@ -560,7 +761,7 @@ class StreamOrchestrator(
             fallbackProviderId = resolvedProviderId,
             nowMs = now,
         )
-        val bestQuality = rankedQualities.firstOrNull()
+        val bestQuality = if (streamVerifier == null) rankedQualities.firstOrNull() else null
         val withBestMirror = if (bestQuality != null && bestQuality.streamUrl != playback.streamUrl) {
             val bestHeaders = if (bestQuality.effectiveHeadersMap().isNotEmpty()) bestQuality.headers else playback.headers
             val bestHeadersMap = if (bestQuality.effectiveHeadersMap().isNotEmpty()) {
@@ -576,12 +777,14 @@ class StreamOrchestrator(
                 providerId = resolvedProviderId,
                 availableServers = serverIds,
                 availableQualities = rankedQualities,
+                verifiedBackups = verifiedBackups.filterNot { it.streamUrl == bestQuality.streamUrl },
             )
         } else {
             playback.copy(
                 providerId = resolvedProviderId,
                 availableServers = serverIds,
                 availableQualities = rankedQualities,
+                verifiedBackups = verifiedBackups.filterNot { it.streamUrl == playback.streamUrl },
             )
         }
         val adapted = applyPreferredAudioVariant(
@@ -788,6 +991,8 @@ class StreamOrchestrator(
 
     companion object {
         private const val EWMA_TIER_GAP = 0.12
+        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 5_500L
+        const val MAX_VERIFIED_BACKUPS: Int = 3
 
         fun buildCacheKey(
             source: MediaSource,

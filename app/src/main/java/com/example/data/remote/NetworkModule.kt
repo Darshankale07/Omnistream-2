@@ -229,11 +229,11 @@ class NetworkModule(
         .callTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    // Dedicated 45s read timeout for Render free-tier cold starts (Anivexa-API)
+    // Bounded 12s timeout for Anivexa-API resolution (Render cold-start wake-up is actively handled by BackendWarmupManager)
     val anivexaHttpClient: OkHttpClient = baseClientBuilder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .callTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     private val tmdbClient: OkHttpClient = baseClientBuilder()

@@ -460,15 +460,13 @@ class HeroBannerAndSwitchServerTest {
     }
 
     @Test
-    fun `official trailer fallback player UI displays subtle Playing Official Trailer pill with no error screen`() {
-        var switchServerClicked = false
+    fun `official trailer fallback player UI displays subtle Playing Official Trailer pill with no error screen or switch server button`() {
         composeTestRule.setContent {
             MaterialTheme {
                 OttOfficialTrailerPlayer(
                     youtubeVideoId = "Way9Dexny3w",
                     title = "Dune: Part Two",
                     onBack = {},
-                    onOpenSwitchServer = { switchServerClicked = true },
                 )
             }
         }
@@ -477,9 +475,7 @@ class HeroBannerAndSwitchServerTest {
         composeTestRule.onNodeWithText("Playing Official Trailer").assertIsDisplayed()
         composeTestRule.onNodeWithTag("player_stream_unavailable_card").assertDoesNotExist()
         composeTestRule.onNodeWithText("Not Configured", substring = true, ignoreCase = true).assertDoesNotExist()
-
-        composeTestRule.onNodeWithTag("player_trailer_switch_server_button").performClick()
-        assertTrue(switchServerClicked)
+        composeTestRule.onNodeWithTag("player_trailer_switch_server_button").assertDoesNotExist()
     }
 
     @Test

@@ -528,6 +528,24 @@ data class StreamQualityOption(
         }
 }
 
+data class VerifiedBackupStream(
+    val streamUrl: String,
+    val mimeType: String = "application/x-mpegURL",
+    val headers: AnimeStreamHeaders = AnimeStreamHeaders(),
+    val requestHeaders: Map<String, String> = headers.toRequestProperties(),
+    val providerId: String? = null,
+    val label: String = "Backup",
+    val latencyMs: Long = 0L,
+    val subtitles: List<ExternalSubtitleTrack> = emptyList(),
+) {
+    fun effectiveHeadersMap(): Map<String, String> =
+        if (requestHeaders.isNotEmpty()) {
+            AnimeStreamHeaders.fromRawMap(requestHeaders).toRequestProperties()
+        } else {
+            headers.toRequestProperties()
+        }
+}
+
 data class ResolvedPlayback(
     val exactId: String,
     val source: MediaSource,
@@ -548,6 +566,7 @@ data class ResolvedPlayback(
     val availableQualities: List<StreamQualityOption> = emptyList(),
     val isOfflinePlayback: Boolean = false,
     val requestHeaders: Map<String, String> = headers.toRequestProperties(),
+    val verifiedBackups: List<VerifiedBackupStream> = emptyList(),
 ) {
     fun effectiveHeadersMap(): Map<String, String> =
         if (requestHeaders.isNotEmpty()) {

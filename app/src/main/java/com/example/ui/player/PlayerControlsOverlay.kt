@@ -799,7 +799,6 @@ internal fun FullscreenRightSideDrawer(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(selected = activeTab == 0, onClick = { activeTab = 0 }, label = { Text("Episodes") })
                     FilterChip(selected = activeTab == 1, onClick = { activeTab = 1 }, label = { Text("Up Next") })
-                    FilterChip(selected = activeTab == 2, onClick = { activeTab = 2 }, label = { Text("Server") })
                 }
                 IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
@@ -878,27 +877,6 @@ internal fun FullscreenRightSideDrawer(
                             ) {
                                 Text(item.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                 Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Color(0xFF8B5CF6))
-                            }
-                        }
-                    }
-
-                    2 -> {
-                        items(state.serverStatuses, key = { "fs_srv_${it.id}" }) { srv ->
-                            val isActive = srv.id == state.providerId
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isActive) Color(0x406C5CE7) else Color.White.copy(alpha = 0.06f))
-                                    .clickable { onSwitchServer(srv.id, srv.displayName) }
-                                    .padding(10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(srv.displayName, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (isActive) {
-                                    Icon(Icons.Filled.Check, contentDescription = "Active", tint = Color(0xFF8B5CF6))
-                                }
                             }
                         }
                     }

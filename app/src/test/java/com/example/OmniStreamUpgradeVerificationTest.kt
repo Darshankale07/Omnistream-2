@@ -197,12 +197,12 @@ class OmniStreamUpgradeVerificationTest {
                     {
                       "name": "Dual Audio 1080p",
                       "title": "Movie 1080p [Hindi + English] HDR",
-                      "url": "https://cdn.pengu.uk/hindi_1080p.m3u8"
+                      "url": "https://cdn.example.org/hindi_1080p.m3u8"
                     },
                     {
                       "name": "Japanese 1080p",
                       "title": "Movie 1080p [JPN]",
-                      "url": "https://cdn.pengu.uk/jpn_1080p.m3u8"
+                      "url": "https://cdn.example.org/jpn_1080p.m3u8"
                     }
                   ]
                 }
@@ -211,8 +211,8 @@ class OmniStreamUpgradeVerificationTest {
         val stremio = StremioAddonProvider(
             httpClient = stremioClient,
             moshi = moshi,
-            manifestUrlProvider = { "https://pengu.uk/manifest.json" },
-            providerId = "stremio_pengu",
+            manifestUrlProvider = { "https://streams.example.org/manifest.json" },
+            providerId = "stremio_mirror",
         )
         val res = stremio.resolveMovieByExactId("tt0137523", MediaSource.CINEMETA_MOVIE)
         assertTrue(res is PlaybackResolutionResult.Success)

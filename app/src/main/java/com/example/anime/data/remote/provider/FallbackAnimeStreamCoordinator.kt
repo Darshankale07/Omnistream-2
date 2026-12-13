@@ -9,12 +9,16 @@ import com.example.anime.domain.model.AnimeResolvedStream
 import com.example.anime.domain.model.AnimeStreamHeaders
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.AnimeSubtitleTrack
+import com.example.anime.domain.model.AnimeVerifiedBackupStream
 import com.example.anime.domain.model.ProviderHealthResult
 import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
 import com.example.data.remote.provider.ProviderCircuitBreaker
 import com.example.data.remote.provider.ServerStatusItem
+import com.example.data.remote.provider.StreamCandidateVerifier
+import com.example.data.remote.provider.StreamContentFilter
+import com.example.data.remote.provider.StreamProbeResult
 import com.example.data.remote.provider.classifyCleanServerHealth
 import com.example.data.remote.provider.defaultCleanServerMirrors
 import com.example.data.remote.provider.formatCleanServerLabel
@@ -22,16 +26,16 @@ import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Orchestrates ordered fallback across registered AnimeStreamProviders (e.g., Anivexa -> Miruro)
- * with a shared 5-minute ProviderCircuitBreaker, persists per-stream HTTP headers and external
- * subtitles in short-TTL Room cache, supports manual Switch Server selection, and handles smart
- * HTTP 403/404/410 cache invalidation + single fresh retry before fallback.
+ * Orchestrates concurrent probing and automatic failover across registered AnimeStreamProviders
+ * (e.g., Anivexa mirrors + Miruro) with a strict 6s per-provider timeout, a hard 12s overall
+ * resolver cap, pre-playback verification, and ordered pre-verified backup URLs for silent failover.
  */
 class FallbackAnimeStreamCoordinator(
     private val providers: List<AnimeStreamProvider>,
@@ -40,6 +44,9 @@ class FallbackAnimeStreamCoordinator(
     private val streamTtlMs: Long = DEFAULT_STREAM_TTL_MS,
     private val clock: () -> Long = { System.currentTimeMillis() },
     val circuitBreaker: ProviderCircuitBreaker = ProviderCircuitBreaker(clock = clock),
+    private val streamVerifier: StreamCandidateVerifier? = null,
+    private val perProviderTimeoutMs: Long = DEFAULT_PER_PROVIDER_TIMEOUT_MS,
+    private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
 ) {
     private val streamAdapter = moshi.adapter(AnimeResolvedStream::class.java)
     private val subtitlesListType = Types.newParameterizedType(List::class.java, AnimeSubtitleTrack::class.java)
@@ -128,8 +135,30 @@ class FallbackAnimeStreamCoordinator(
             val cached = streamCacheDao.getValidStream(cacheKey, nowMs = now)
             if (cached != null && !circuitBreaker.isCircuitOpen(cached.providerId)) {
                 val restored = restoreFromEntity(cached)?.copy(availableServers = serverIds)
-                if (restored != null) {
-                    return@withContext AnimeServiceResult.Success(restored, fromCache = true)
+                if (restored != null && !StreamContentFilter.isBlockedAddonHost(restored.primaryUrl)) {
+                    val cacheOk = if (streamVerifier != null) {
+                        when (
+                            streamVerifier.verify(
+                                streamUrl = restored.primaryUrl,
+                                headers = restored.headers.toRequestProperties(),
+                                expectedDurationSeconds = DEFAULT_ANIME_EPISODE_DURATION_SEC,
+                                isLive = false,
+                            )
+                        ) {
+                            is StreamProbeResult.Verified -> true
+                            is StreamProbeResult.Rejected -> {
+                                streamCacheDao.deleteByKey(cacheKey)
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                    if (cacheOk) {
+                        return@withContext AnimeServiceResult.Success(restored, fromCache = true)
+                    }
+                } else {
+                    streamCacheDao.deleteByKey(cacheKey)
                 }
             }
         }
@@ -237,7 +266,45 @@ class FallbackAnimeStreamCoordinator(
         circuitBreaker.clearAll()
     }
 
+    private data class VerifiedAnimeCandidate(
+        val provider: AnimeStreamProvider,
+        val stream: AnimeResolvedStream,
+        val latencyMs: Long,
+        val intraBackups: List<AnimeVerifiedBackupStream> = emptyList(),
+    )
+
     private suspend fun fetchFromProviders(
+        orderedProviders: List<AnimeStreamProvider>,
+        allServerIds: List<String>,
+        cacheKey: String,
+        anilistId: Int,
+        episodeNumber: Int,
+        episodeId: String,
+        audioTrack: AnimeAudioTrack,
+        now: Long,
+        preferredProviderId: String? = null,
+    ): AnimeServiceResult<AnimeResolvedStream> {
+        // Hard overall 12-second anime resolver timeout so a hung upstream never stalls the app forever
+        val boundedResult = withTimeoutOrNull(overallTimeoutMs) {
+            fetchFromProvidersInternal(
+                orderedProviders = orderedProviders,
+                allServerIds = allServerIds,
+                cacheKey = cacheKey,
+                anilistId = anilistId,
+                episodeNumber = episodeNumber,
+                episodeId = episodeId,
+                audioTrack = audioTrack,
+                now = now,
+                preferredProviderId = preferredProviderId,
+            )
+        }
+        return boundedResult ?: run {
+            AppLogger.w("StreamCoordinator", "Hard ${overallTimeoutMs}ms anime resolver timeout hit for AniList $anilistId Ep $episodeNumber")
+            AnimeServiceResult.Failure(AnimeErrorReason.NETWORK_ERROR)
+        }
+    }
+
+    private suspend fun fetchFromProvidersInternal(
         orderedProviders: List<AnimeStreamProvider>,
         allServerIds: List<String>,
         cacheKey: String,
@@ -253,24 +320,19 @@ class FallbackAnimeStreamCoordinator(
         val remaining = if (preferredProviderId != null) {
             val chosen = orderedProviders.firstOrNull { it.providerId == preferredProviderId }
             if (chosen != null) {
-                val (res, elapsed) = invokeAnimeProviderSafely(
-                    provider = chosen,
+                val (verifiedList, failure) = probeAnimeBatchConcurrently(
+                    batch = listOf(chosen),
                     anilistId = anilistId,
                     episodeNumber = episodeNumber,
                     episodeId = episodeId,
                     audioTrack = audioTrack,
                 )
-                when (res) {
-                    is ProviderResult.Success -> {
-                        circuitBreaker.recordSuccess(chosen.providerId, elapsed)
-                        return persistAndReturnSuccess(res.data, allServerIds, cacheKey, now)
-                    }
-
-                    is ProviderResult.Failure -> {
-                        recordAnimeFailure(res)
-                        lastError = res.reason
-                    }
+                val best = verifiedList.firstOrNull()
+                if (best != null) {
+                    val withBackups = attachAnimeBackups(best, verifiedList)
+                    return persistAndReturnSuccess(withBackups, allServerIds, cacheKey, now)
                 }
+                if (failure != null) lastError = failure
                 orderedProviders.filterNot { it.providerId == chosen.providerId }
             } else {
                 orderedProviders
@@ -289,84 +351,71 @@ class FallbackAnimeStreamCoordinator(
         }
 
         for (batch in batches) {
-            if (batch.size == 1) {
-                val provider = batch.first()
-                val (res, elapsed) = invokeAnimeProviderSafely(
-                    provider = provider,
-                    anilistId = anilistId,
-                    episodeNumber = episodeNumber,
-                    episodeId = episodeId,
-                    audioTrack = audioTrack,
-                )
-                when (res) {
-                    is ProviderResult.Success -> {
-                        circuitBreaker.recordSuccess(provider.providerId, elapsed)
-                        return persistAndReturnSuccess(res.data, allServerIds, cacheKey, now)
-                    }
-
-                    is ProviderResult.Failure -> {
-                        recordAnimeFailure(res)
-                        lastError = res.reason
-                    }
-                }
-            } else {
-                val winner = coroutineScope {
-                    val channel = Channel<Triple<AnimeStreamProvider, ProviderResult<AnimeResolvedStream>, Long>>(
-                        capacity = batch.size,
-                    )
-                    val jobs = batch.map { provider ->
-                        launch(Dispatchers.IO) {
-                            val (res, elapsed) = invokeAnimeProviderSafely(
-                                provider = provider,
-                                anilistId = anilistId,
-                                episodeNumber = episodeNumber,
-                                episodeId = episodeId,
-                                audioTrack = audioTrack,
-                            )
-                            channel.trySend(Triple(provider, res, elapsed))
-                        }
-                    }
-
-                    var winningStream: AnimeResolvedStream? = null
-                    try {
-                        for (attempt in 0 until batch.size) {
-                            val (provider, res, elapsed) = channel.receive()
-                            when (res) {
-                                is ProviderResult.Success -> {
-                                    circuitBreaker.recordSuccess(provider.providerId, elapsed)
-                                    winningStream = res.data
-                                    jobs.forEach { it.cancel() }
-                                    break
-                                }
-
-                                is ProviderResult.Failure -> {
-                                    recordAnimeFailure(res)
-                                    lastError = res.reason
-                                }
-                            }
-                        }
-                    } finally {
-                        jobs.forEach { it.cancel() }
-                        channel.close()
-                    }
-                    winningStream
-                }
-
-                if (winner != null) {
-                    return persistAndReturnSuccess(winner, allServerIds, cacheKey, now)
-                }
+            val (verifiedList, failure) = probeAnimeBatchConcurrently(
+                batch = batch,
+                anilistId = anilistId,
+                episodeNumber = episodeNumber,
+                episodeId = episodeId,
+                audioTrack = audioTrack,
+            )
+            val best = verifiedList.firstOrNull()
+            if (best != null) {
+                val withBackups = attachAnimeBackups(best, verifiedList)
+                return persistAndReturnSuccess(withBackups, allServerIds, cacheKey, now)
             }
+            if (failure != null) lastError = failure
         }
         return AnimeServiceResult.Failure(lastError)
     }
 
-    private suspend fun invokeAnimeProviderSafely(
+    private suspend fun probeAnimeBatchConcurrently(
+        batch: List<AnimeStreamProvider>,
+        anilistId: Int,
+        episodeNumber: Int,
+        episodeId: String,
+        audioTrack: AnimeAudioTrack,
+    ): Pair<List<VerifiedAnimeCandidate>, AnimeErrorReason?> = coroutineScope {
+        val settled = batch.map { provider ->
+            async(Dispatchers.IO) {
+                val timed = withTimeoutOrNull(perProviderTimeoutMs) {
+                    invokeAndVerifyAnimeProvider(
+                        provider = provider,
+                        anilistId = anilistId,
+                        episodeNumber = episodeNumber,
+                        episodeId = episodeId,
+                        audioTrack = audioTrack,
+                    )
+                }
+                timed ?: (provider to (null to AnimeErrorReason.NETWORK_ERROR))
+            }
+        }.awaitAll()
+
+        val verified = mutableListOf<VerifiedAnimeCandidate>()
+        var lastError: AnimeErrorReason? = null
+
+        settled.forEach { (provider, pair) ->
+            val cand = pair.first
+            val err = pair.second
+            if (cand != null) {
+                circuitBreaker.recordSuccess(provider.providerId, cand.latencyMs)
+                verified += cand
+            } else {
+                val reason = err ?: AnimeErrorReason.NO_PLAYABLE_STREAM
+                recordAnimeFailure(ProviderResult.Failure(provider.providerId, reason))
+                lastError = reason
+            }
+        }
+
+        verified.sortedBy { it.latencyMs } to lastError
+    }
+
+    private suspend fun invokeAndVerifyAnimeProvider(
         provider: AnimeStreamProvider,
         anilistId: Int,
         episodeNumber: Int,
         episodeId: String,
         audioTrack: AnimeAudioTrack,
-    ): Pair<ProviderResult<AnimeResolvedStream>, Long> {
+    ): Pair<AnimeStreamProvider, Pair<VerifiedAnimeCandidate?, AnimeErrorReason?>> {
         val start = clock()
         val raw = try {
             provider.getEpisodeStream(
@@ -381,20 +430,151 @@ class FallbackAnimeStreamCoordinator(
             AppLogger.w("StreamCoordinator", "Provider '${provider.providerId}' threw error", e)
             ProviderResult.Failure(provider.providerId, AnimeErrorReason.NETWORK_ERROR)
         }
-        val elapsed = (clock() - start).coerceAtLeast(1L)
-        val verified = when (raw) {
-            is ProviderResult.Success -> {
-                val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(raw.data.primaryUrl)
-                if (safeUrl != null) {
-                    ProviderResult.Success(raw.data.copy(primaryUrl = safeUrl))
-                } else {
-                    ProviderResult.Failure(provider.providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
+
+        if (raw is ProviderResult.Failure) {
+            return provider to (null to raw.reason)
+        }
+
+        val resolved = (raw as ProviderResult.Success).data
+        val safePrimary = UrlSecurity.sanitizeHttpsUrlOrNull(resolved.primaryUrl)
+            ?: return provider to (null to AnimeErrorReason.NO_PLAYABLE_STREAM)
+
+        if (StreamContentFilter.isBlockedAddonHost(safePrimary)) {
+            return provider to (null to AnimeErrorReason.NO_PLAYABLE_STREAM)
+        }
+
+        val verifier = streamVerifier
+        if (verifier == null) {
+            val elapsed = (clock() - start).coerceAtLeast(1L)
+            val backups = resolved.sources
+                .mapNotNull { src ->
+                    val safe = UrlSecurity.sanitizeHttpsUrlOrNull(src.url) ?: return@mapNotNull null
+                    if (safe == safePrimary || StreamContentFilter.isBlockedAddonHost(safe)) return@mapNotNull null
+                    AnimeVerifiedBackupStream(
+                        streamUrl = safe,
+                        providerId = resolved.providerId,
+                        quality = src.quality,
+                        isM3u8 = src.isM3u8,
+                        headers = resolved.headers,
+                        subtitles = resolved.subtitles,
+                        latencyMs = elapsed,
+                    )
+                }
+                .distinctBy { it.streamUrl }
+                .take(MAX_VERIFIED_BACKUPS)
+            return provider to (
+                VerifiedAnimeCandidate(
+                    provider = provider,
+                    stream = resolved.copy(primaryUrl = safePrimary),
+                    latencyMs = elapsed,
+                    intraBackups = backups,
+                ) to null
+                )
+        }
+
+        // Verify primary + up to 2 alternate source URLs concurrently
+        val headersMap = resolved.headers.toRequestProperties()
+        val candidates = buildList {
+            add(safePrimary to (resolved.sources.firstOrNull { it.url == resolved.primaryUrl }?.quality ?: "Auto"))
+            resolved.sources.forEach { src ->
+                val safe = UrlSecurity.sanitizeHttpsUrlOrNull(src.url) ?: return@forEach
+                if (safe != safePrimary && !StreamContentFilter.isBlockedAddonHost(safe) && none { it.first == safe } && size < 3) {
+                    add(safe to src.quality)
                 }
             }
-
-            is ProviderResult.Failure -> raw
         }
-        return verified to elapsed
+
+        val probeResults = coroutineScope {
+            candidates.map { (url, quality) ->
+                async(Dispatchers.IO) {
+                    Triple(
+                        url,
+                        quality,
+                        verifier.verify(
+                            streamUrl = url,
+                            headers = headersMap,
+                            expectedDurationSeconds = DEFAULT_ANIME_EPISODE_DURATION_SEC,
+                            isLive = false,
+                        ),
+                    )
+                }
+            }.awaitAll()
+        }
+
+        val verifiedSources = probeResults.mapNotNull { (url, quality, res) ->
+            when (res) {
+                is StreamProbeResult.Verified -> Triple(url, quality, res)
+                is StreamProbeResult.Rejected -> {
+                    AppLogger.d("StreamCoordinator", "Rejected anime stream $url (${provider.providerId}): ${res.reason}")
+                    null
+                }
+            }
+        }.sortedBy { it.third.latencyMs }
+
+        if (verifiedSources.isEmpty()) {
+            val rateLimited = probeResults.any { (it.third as? StreamProbeResult.Rejected)?.httpStatus == 429 }
+            val reason = if (rateLimited) AnimeErrorReason.RATE_LIMITED else AnimeErrorReason.NO_PLAYABLE_STREAM
+            return provider to (null to reason)
+        }
+
+        val (_, _, bestProbe) = verifiedSources.first()
+        val totalLatency = (clock() - start).coerceAtLeast(bestProbe.latencyMs).coerceAtLeast(1L)
+        val verifiedUrlSet = verifiedSources.map { it.first }.toSet()
+        val filteredSources = resolved.sources.filter { it.url in verifiedUrlSet }.ifEmpty { resolved.sources }
+        val intraBackups = verifiedSources.drop(1).map { (_, quality, probe) ->
+            AnimeVerifiedBackupStream(
+                streamUrl = probe.resolvedUrl,
+                providerId = resolved.providerId,
+                quality = quality,
+                isM3u8 = (probe.detectedMimeType ?: "").contains("mpegurl", ignoreCase = true) ||
+                    probe.resolvedUrl.contains(".m3u8", ignoreCase = true),
+                headers = resolved.headers,
+                subtitles = resolved.subtitles,
+                latencyMs = probe.latencyMs,
+            )
+        }
+
+        return provider to (
+            VerifiedAnimeCandidate(
+                provider = provider,
+                stream = resolved.copy(
+                    primaryUrl = bestProbe.resolvedUrl,
+                    sources = filteredSources,
+                ),
+                latencyMs = totalLatency,
+                intraBackups = intraBackups,
+            ) to null
+            )
+    }
+
+    private fun attachAnimeBackups(
+        winner: VerifiedAnimeCandidate,
+        rankedAll: List<VerifiedAnimeCandidate>,
+    ): AnimeResolvedStream {
+        val seen = linkedSetOf(winner.stream.primaryUrl)
+        val backups = mutableListOf<AnimeVerifiedBackupStream>()
+
+        rankedAll.drop(1).forEach { alt ->
+            if (seen.add(alt.stream.primaryUrl) && backups.size < MAX_VERIFIED_BACKUPS) {
+                backups += AnimeVerifiedBackupStream(
+                    streamUrl = alt.stream.primaryUrl,
+                    providerId = alt.stream.providerId,
+                    quality = alt.stream.sources.firstOrNull()?.quality ?: "Auto",
+                    isM3u8 = alt.stream.primaryUrl.contains(".m3u8", ignoreCase = true),
+                    headers = alt.stream.headers,
+                    subtitles = alt.stream.subtitles,
+                    latencyMs = alt.latencyMs,
+                )
+            }
+        }
+        rankedAll.forEach { cand ->
+            cand.intraBackups.forEach { b ->
+                if (seen.add(b.streamUrl) && backups.size < MAX_VERIFIED_BACKUPS) {
+                    backups += b
+                }
+            }
+        }
+        return winner.stream.copy(verifiedBackups = backups)
     }
 
     private fun recordAnimeFailure(failure: ProviderResult.Failure) {
@@ -487,5 +667,9 @@ class FallbackAnimeStreamCoordinator(
     companion object {
         // Short 15-minute TTL for expiring HLS stream links
         const val DEFAULT_STREAM_TTL_MS: Long = 15L * 60L * 1000L
+        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 6_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
+        const val MAX_VERIFIED_BACKUPS: Int = 3
+        private const val DEFAULT_ANIME_EPISODE_DURATION_SEC: Long = 1_440L
     }
 }

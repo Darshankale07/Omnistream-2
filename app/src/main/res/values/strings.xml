@@ -309,7 +309,7 @@
     <string name="player_switch_server_auto_next">Switch to Next Available Mirror</string>
     <string name="player_playing_official_trailer">Playing Official Trailer</string>
     <string name="player_trailer_reload">Reload Trailer</string>
-    <string name="player_trailer_renderer_fallback_body">The embedded video player could not initialize on this device graphics driver. Tap Reload Trailer or Switch Server to try another stream.</string>
+    <string name="player_trailer_renderer_fallback_body">The embedded video player could not initialize on this device graphics driver. Tap Reload Trailer to try again.</string>
     <string name="player_offline_title">No Internet Connection</string>
     <string name="player_offline_body">Connect to Wi-Fi or mobile data and tap Retry to start playback.</string>
     <string name="settings_doh_section">DNS-over-HTTPS (DoH)</string>

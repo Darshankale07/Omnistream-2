@@ -10,6 +10,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
+import com.example.data.remote.provider.StreamContentFilter
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import kotlinx.coroutines.Dispatchers
@@ -384,6 +385,7 @@ class RemoteProviderConfigRepository(
         val cachedStremioList = parseCachedEndpoints(prefs[KEY_STREMIO_ADDONS_JSON], defaultType = "stremio")
         val userStremioUrls = developerStremioAddonsProvider()
             .mapNotNull { UrlSecurity.sanitizeConfiguredProviderUrlOrNull(it)?.trimEnd('/') }
+            .filterNot { StreamContentFilter.isBlockedAddonHost(it) }
             .distinct()
         val mergedStremioAddons = buildList {
             userStremioUrls.forEachIndexed { idx, manifestUrl ->
@@ -395,11 +397,13 @@ class RemoteProviderConfigRepository(
                     ),
                 )
             }
-            cachedStremioList.forEach { ep ->
-                if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
-                    add(ep.copy(type = "stremio"))
+            cachedStremioList
+                .filterNot { StreamContentFilter.isBlockedAddonEndpoint(it.id, it.baseUrl) }
+                .forEach { ep ->
+                    if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
+                        add(ep.copy(type = "stremio"))
+                    }
                 }
-            }
             cachedMovieTvList
                 .filter { it.type.equals("stremio", ignoreCase = true) }
                 .forEach { ep ->
@@ -522,6 +526,7 @@ class RemoteProviderConfigRepository(
             else -> null
         }
     }.distinctBy { it.baseUrl?.lowercase() }
+        .filterNot { StreamContentFilter.isBlockedAddonEndpoint(it.id, it.baseUrl) }
 
     private fun parseCachedEndpoints(
         rawJson: String?,
@@ -535,6 +540,9 @@ class RemoteProviderConfigRepository(
                 )?.trimEnd('/') ?: return@mapIndexedNotNull null
                 val cleanType = dto.type?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: defaultType
                 val cleanId = dto.id?.trim()?.takeIf { it.isNotEmpty() } ?: "${cleanType}_${idx + 1}"
+                if (StreamContentFilter.isBlockedAddonEndpoint(cleanId, safeUrl)) {
+                    return@mapIndexedNotNull null
+                }
                 ResolvedProviderEndpoint(id = cleanId, type = cleanType, baseUrl = safeUrl)
             }
         }.getOrDefault(emptyList())
@@ -566,18 +574,9 @@ class RemoteProviderConfigRepository(
         const val DEFAULT_CACHE_TTL_MS: Long = 6L * 60L * 60L * 1000L
         const val DEFAULT_ANIVEXA_BASE_URL: String = "https://anivexa-api-wd1r.onrender.com"
 
-        val DEFAULT_STREMIO_ADDON_ENDPOINTS: List<ResolvedProviderEndpoint> = listOf(
-            ResolvedProviderEndpoint(
-                id = "stremio_pengu",
-                type = "stremio",
-                baseUrl = "https://pengu.uk/manifest.json",
-            ),
-            ResolvedProviderEndpoint(
-                id = "stremio_notorrent2",
-                type = "stremio",
-                baseUrl = "https://addon.notorrent2.workers.dev/manifest.json",
-            ),
-        )
+        // Login-wall / dead addons (e.g., pengu.uk, notorrent2.workers.dev) are intentionally excluded;
+        // live verified addons are loaded dynamically from providers.json.
+        val DEFAULT_STREMIO_ADDON_ENDPOINTS: List<ResolvedProviderEndpoint> = emptyList()
 
         private val KEY_PRIMARY_URL = stringPreferencesKey("remote_primary_base_url")
         private val KEY_PRIMARY_TYPE = stringPreferencesKey("remote_primary_type")

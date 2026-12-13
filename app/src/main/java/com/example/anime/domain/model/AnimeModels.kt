@@ -258,6 +258,16 @@ data class AnimeAudioVariant(
     val requestHeaders: Map<String, String> = headers.toRequestProperties(),
 )
 
+data class AnimeVerifiedBackupStream(
+    val streamUrl: String,
+    val providerId: String,
+    val quality: String = "Auto",
+    val isM3u8: Boolean = true,
+    val headers: AnimeStreamHeaders = AnimeStreamHeaders(),
+    val subtitles: List<AnimeSubtitleTrack> = emptyList(),
+    val latencyMs: Long = 0L,
+)
+
 data class AnimeResolvedStream(
     val anilistId: Int,
     val episodeNumber: Int = 1,
@@ -271,6 +281,7 @@ data class AnimeResolvedStream(
     val availableAudioVariants: List<AnimeAudioVariant> = emptyList(),
     val availableServers: List<String> = emptyList(),
     val requestHeaders: Map<String, String> = headers.toRequestProperties(),
+    val verifiedBackups: List<AnimeVerifiedBackupStream> = emptyList(),
 )
 
 data class AnimeCollectionEntry(
