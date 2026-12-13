@@ -95,10 +95,19 @@ class MiruroStreamProvider(
         for ((upstream, matchedEp) in matchedCandidates) {
             val encodedEpId = encodeParam(matchedEp.episodeId)
             val encodedProvider = encodeParam(upstream)
-            val candidateUrls = listOf(
-                "$baseUrl/sources?episodeId=$encodedEpId&provider=$encodedProvider&category=${audioTrack.apiParam}",
-                "$baseUrl/watch/$encodedProvider/$anilistId/${audioTrack.apiParam}/${encodeParam("$upstream-$episodeNumber")}",
-            )
+            val candidateUrls = if (audioTrack == AnimeAudioTrack.HINDI) {
+                listOf(
+                    "$baseUrl/sources?episodeId=$encodedEpId&provider=$encodedProvider&category=hindi",
+                    "$baseUrl/sources?episodeId=$encodedEpId&provider=$encodedProvider&category=hi",
+                    "$baseUrl/watch/$encodedProvider/$anilistId/hindi/${encodeParam("$upstream-$episodeNumber")}",
+                    "$baseUrl/sources?episodeId=$encodedEpId&provider=$encodedProvider&category=dub",
+                )
+            } else {
+                listOf(
+                    "$baseUrl/sources?episodeId=$encodedEpId&provider=$encodedProvider&category=${audioTrack.apiParam}",
+                    "$baseUrl/watch/$encodedProvider/$anilistId/${audioTrack.apiParam}/${encodeParam("$upstream-$episodeNumber")}",
+                )
+            }
 
             for (streamUrl in candidateUrls) {
                 val body = executeGet(streamUrl)

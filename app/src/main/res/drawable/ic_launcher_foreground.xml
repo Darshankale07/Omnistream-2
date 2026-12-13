@@ -1,8 +1,74 @@
 <?xml version="1.0" encoding="utf-8"?>
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item
-        android:width="66dp"
-        android:height="66dp"
-        android:drawable="@drawable/img_omnistream_icon_1796788972899"
-        android:gravity="center" />
-</layer-list>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle inner midnight glow within safe 66dp zone -->
+    <path android:pathData="M54,24 A30,30 0 1,1 53.99,24 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54"
+                android:centerY="54"
+                android:gradientRadius="30"
+                android:startColor="#386C5CE7"
+                android:centerColor="#148B5CF6"
+                android:endColor="#000E0E1A" />
+        </aapt:attr>
+    </path>
+
+    <!-- Upper-left flowing circular / infinity stream arc -->
+    <path
+        android:pathData="M31.5,58.5 C28.5,35.5 55.5,24.5 72.5,39.0 C79.8,45.2 78.2,55.5 71.0,60.0"
+        android:strokeWidth="5.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="28"
+                android:startY="30"
+                android:endX="80"
+                android:endY="64"
+                android:startColor="#6C5CE7"
+                android:centerColor="#8B5CF6"
+                android:endColor="#A78BFA" />
+        </aapt:attr>
+    </path>
+
+    <!-- Lower-right complementary circular / infinity stream arc -->
+    <path
+        android:pathData="M76.5,49.5 C79.5,72.5 52.5,83.5 35.5,69.0 C28.2,62.8 29.8,52.5 37.0,48.0"
+        android:strokeWidth="5.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="80"
+                android:startY="78"
+                android:endX="28"
+                android:endY="44"
+                android:startColor="#A78BFA"
+                android:centerColor="#8B5CF6"
+                android:endColor="#6C5CE7" />
+        </aapt:attr>
+    </path>
+
+    <!-- Soft rounded play triangle centered inside the infinity stream -->
+    <path android:pathData="M48.5,43.2 L64.2,52.3 Q67.2,54.0 64.2,55.7 L48.5,64.8 Q45.6,66.4 45.6,63.0 L45.6,45.0 Q45.6,41.6 48.5,43.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="45"
+                android:startY="42"
+                android:endX="66"
+                android:endY="66"
+                android:startColor="#F8FAFC"
+                android:endColor="#DDD6FE" />
+        </aapt:attr>
+    </path>
+</vector>

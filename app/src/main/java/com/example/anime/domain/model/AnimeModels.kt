@@ -36,14 +36,24 @@ enum class AnimeCollectionStatus(val label: String) {
     }
 }
 
-enum class AnimeAudioTrack(val apiParam: String) {
-    SUB("sub"),
-    DUB("dub"),
+enum class AnimeAudioTrack(
+    val apiParam: String,
+    val displayLabel: String,
+    val shortLabel: String,
+) {
+    SUB("sub", "Japanese (SUB)", "Sub"),
+    DUB("dub", "English (DUB)", "Eng Dub"),
+    HINDI("hindi", "Hindi (DUB)", "Hindi"),
     ;
 
     companion object {
-        fun fromNameOrDefault(raw: String?): AnimeAudioTrack =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: SUB
+        fun fromNameOrDefault(raw: String?): AnimeAudioTrack {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.equals("hindi_dub", ignoreCase = true) || cleaned.equals("hi", ignoreCase = true)) {
+                return HINDI
+            }
+            return entries.firstOrNull { it.name.equals(cleaned, ignoreCase = true) } ?: SUB
+        }
     }
 }
 
@@ -68,6 +78,16 @@ data class AnimeStreamingLink(
     val url: String,
 )
 
+data class AnimeSeasonLink(
+    val anilistId: Int,
+    val title: String,
+    val seasonLabel: String,
+    val episodeCount: Int? = null,
+    val seasonYear: Int? = null,
+    val coverImageUrl: String? = null,
+    val isCurrent: Boolean = false,
+)
+
 data class AnimeItem(
     val anilistId: Int,
     val title: String,
@@ -79,6 +99,7 @@ data class AnimeItem(
     val tags: List<String> = emptyList(),
     val averageScore: Int? = null,
     val episodeCount: Int? = null,
+    val airedEpisodeCount: Int? = null,
     val status: AnimeStatus? = null,
     val seasonYear: Int? = null,
     val format: String? = null,
@@ -87,6 +108,8 @@ data class AnimeItem(
     val trailerSite: String? = null,
     val streamingLinks: List<AnimeStreamingLink> = emptyList(),
     val malId: Int? = null,
+    val hasHindiDub: Boolean = false,
+    val relatedSeasons: List<AnimeSeasonLink> = emptyList(),
 )
 
 data class AnimeEpisode(
@@ -97,6 +120,7 @@ data class AnimeEpisode(
     val isFiller: Boolean = false,
     val hasSub: Boolean = true,
     val hasDub: Boolean = false,
+    val hasHindiDub: Boolean = false,
 )
 
 data class AnimeStreamQualitySource(

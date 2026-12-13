@@ -301,7 +301,7 @@ class HeroBannerAndSwitchServerTest {
     }
 
     @Test
-    fun `watch now falls back to official trailer only when zero full streams exist online and shows offline error offline`() {
+    fun `watch now never silently redirects to YouTube trailer when zero full streams exist and shows offline error offline`() {
         val mainDispatcher = UnconfinedTestDispatcher()
         Dispatchers.setMain(mainDispatcher)
         try {
@@ -342,7 +342,7 @@ class HeroBannerAndSwitchServerTest {
                 cinemetaRepository = CinemetaRepository(primaryApi = cinemetaApi),
             )
 
-            // 1. Online with zero playable full streams -> falls back cleanly to official YouTube trailer
+            // 1. Online with zero playable full streams -> MUST NOT silently play a YouTube trailer
             val onlineViewModel = PlayerViewModel(
                 appContext = context,
                 mediaHttpClient = OkHttpClient(),
@@ -362,12 +362,12 @@ class HeroBannerAndSwitchServerTest {
 
             awaitCondition {
                 !onlineViewModel.uiState.value.isResolving &&
-                    onlineViewModel.uiState.value.isPlayingTrailer
+                    onlineViewModel.uiState.value.error != null
             }
-            assertNull(onlineViewModel.uiState.value.error)
+            assertEquals(FriendlyError.STREAM_UNVERIFIED, onlineViewModel.uiState.value.error)
             assertFalse(onlineViewModel.uiState.value.isOfflineError)
-            assertTrue(onlineViewModel.uiState.value.isPlayingTrailer)
-            assertEquals("Way9Dexny3w", onlineViewModel.uiState.value.fallbackTrailerYoutubeId)
+            assertFalse("Playing a title must never auto-redirect to a YouTube trailer", onlineViewModel.uiState.value.isPlayingTrailer)
+            assertNull(onlineViewModel.uiState.value.fallbackTrailerYoutubeId)
             assertTrue(onlineViewModel.uiState.value.serverStatuses.none { it.health.label.contains("Not Configured", ignoreCase = true) })
 
             // 2. Offline device -> shows clean offline error state without trailer fallback

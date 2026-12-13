@@ -70,12 +70,14 @@ class LibraryRepository(
     fun observeIsInWatchlist(source: MediaSource, exactId: String): Flow<Boolean> =
         watchlistDao.observeIsSaved(MediaItem.buildMediaKey(source, exactId))
 
+    fun observePlaybackHistoryEntry(source: MediaSource, exactId: String): Flow<PlaybackHistoryEntity?> =
+        playbackHistoryDao.observeEntry(MediaItem.buildMediaKey(source, exactId))
+
     fun observeResumePositionMs(source: MediaSource, exactId: String): Flow<Long> =
         playbackHistoryDao.observeResumePosition(MediaItem.buildMediaKey(source, exactId))
             .map { it ?: 0L }
 
-    fun observeWatchlistCount(): Flow<Int> =
-        mediaCollectionDao?.observeCount() ?: watchlistDao.observeCount()
+    fun observeWatchlistCount(): Flow<Int> = watchlistDao.observeCount()
 
     fun observeHistoryCount(): Flow<Int> = playbackHistoryDao.observeCount()
 
@@ -107,7 +109,7 @@ class LibraryRepository(
                 updatedAt = now,
             ),
         )
-        // Keep legacy watchlist table synchronized
+        // Explicit user save writes to watchlist table
         watchlistDao.upsert(
             WatchlistEntity(
                 mediaKey = item.mediaKey,
@@ -159,6 +161,10 @@ class LibraryRepository(
         if (entry == null || entry.completed || entry.isLive) 0L else entry.positionMs
     }
 
+    /**
+     * Automatically persists playback position and episode completion (>= 85%) into
+     * playback_history and episode_progress ONLY. Never writes to watchlist or media_collection.
+     */
     suspend fun savePlaybackProgress(
         item: MediaItem,
         positionMs: Long,
@@ -168,17 +174,45 @@ class LibraryRepository(
         episodeTitle: String? = null,
         totalEpisodes: Int? = null,
         isFinalEpisode: Boolean = false,
+        markCompleted: Boolean = false,
+        nextSeasonNumber: Int? = null,
+        nextEpisodeNumber: Int? = null,
     ) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val isLive = item.source.isLive
         val safePos = if (isLive) 0L else positionMs.coerceAtLeast(0L)
         val safeDur = if (isLive) 0L else durationMs.coerceAtLeast(0L)
         val isSeriesEpisode = item.source.isSeries && seasonNumber != null && episodeNumber != null
-        val reachedCompletion = !isLive && safeDur > 60_000L && safePos >= (safeDur * 0.90).toLong()
+        val reachedCompletion = !isLive && (
+            markCompleted || com.example.domain.model.PlaybackProgressCtaHelper.isCompleted(safePos, safeDur)
+            )
         val completedWholeItem = if (isSeriesEpisode) {
             reachedCompletion && isFinalEpisode
         } else {
-            !isLive && safeDur > 60_000L && safePos >= (safeDur * 0.95).toLong()
+            reachedCompletion
+        }
+
+        val historySeason = when {
+            !isSeriesEpisode -> null
+            reachedCompletion && !isFinalEpisode -> nextSeasonNumber ?: seasonNumber
+            else -> seasonNumber
+        }
+        val historyEpisode = when {
+            !isSeriesEpisode -> null
+            reachedCompletion && !isFinalEpisode -> nextEpisodeNumber ?: (episodeNumber + 1)
+            else -> episodeNumber
+        }
+        val historyPos = when {
+            completedWholeItem -> 0L
+            isSeriesEpisode && reachedCompletion && !isFinalEpisode -> 0L
+            else -> safePos
+        }
+        val historyDur = if (isSeriesEpisode && reachedCompletion && !isFinalEpisode) 0L else safeDur
+        val historySubtitle = if (isSeriesEpisode && historySeason != null && historyEpisode != null) {
+            val base = "S$historySeason • E$historyEpisode"
+            if (!reachedCompletion && !episodeTitle.isNullOrBlank()) "$base • $episodeTitle" else base
+        } else {
+            item.subtitle
         }
 
         playbackHistoryDao.upsert(
@@ -187,51 +221,19 @@ class LibraryRepository(
                 exactId = item.exactId,
                 source = item.source.name,
                 title = item.title,
-                subtitle = if (isSeriesEpisode) {
-                    "S${seasonNumber} • E${episodeNumber}" + (episodeTitle?.takeIf { it.isNotBlank() }?.let { " • $it" } ?: "")
-                } else {
-                    item.subtitle
-                },
+                subtitle = historySubtitle,
                 posterUrl = item.posterUrl,
                 backdropUrl = item.backdropUrl,
-                positionMs = if (completedWholeItem) 0L else safePos,
-                durationMs = safeDur,
+                positionMs = historyPos,
+                durationMs = historyDur,
                 isLive = isLive,
                 completed = completedWholeItem,
                 lastWatchedAt = now,
+                seasonNumber = historySeason,
+                episodeNumber = historyEpisode,
+                totalEpisodes = totalEpisodes,
             ),
         )
-
-        if (!isLive && mediaCollectionDao != null) {
-            val existing = mediaCollectionDao.getEntry(item.mediaKey)
-            val resolvedStatus = when {
-                completedWholeItem || (!isSeriesEpisode && reachedCompletion) -> MediaCollectionStatus.COMPLETED
-                else -> MediaCollectionStatus.WATCHING
-            }
-            val resolvedSeason = (seasonNumber ?: existing?.lastWatchedSeason ?: 1).coerceAtLeast(1)
-            val resolvedEpisode = (episodeNumber ?: existing?.lastWatchedEpisode ?: 1).coerceAtLeast(1)
-            mediaCollectionDao.upsert(
-                MediaCollectionEntity(
-                    mediaKey = item.mediaKey,
-                    exactId = item.exactId,
-                    source = item.source.name,
-                    mediaType = MediaCollectionCategory.fromSource(item.source).name,
-                    title = item.title,
-                    subtitle = item.subtitle,
-                    posterUrl = item.posterUrl,
-                    backdropUrl = item.backdropUrl,
-                    year = item.year,
-                    rating = item.rating,
-                    status = resolvedStatus.name,
-                    lastWatchedSeason = resolvedSeason,
-                    lastWatchedEpisode = resolvedEpisode,
-                    lastPositionMs = if (reachedCompletion) 0L else safePos,
-                    lastDurationMs = safeDur,
-                    totalEpisodes = totalEpisodes ?: existing?.totalEpisodes,
-                    updatedAt = now,
-                ),
-            )
-        }
 
         if (isSeriesEpisode && episodeProgressDao != null) {
             val epKey = TvEpisodeProgress.buildEpisodeKey(item.mediaKey, seasonNumber, episodeNumber)
@@ -277,30 +279,6 @@ class LibraryRepository(
                 updatedAt = now,
             ),
         )
-        if (watched && mediaCollectionDao != null) {
-            val existingCol = mediaCollectionDao.getEntry(item.mediaKey)
-            mediaCollectionDao.upsert(
-                MediaCollectionEntity(
-                    mediaKey = item.mediaKey,
-                    exactId = item.exactId,
-                    source = item.source.name,
-                    mediaType = MediaCollectionCategory.SERIES.name,
-                    title = item.title,
-                    subtitle = item.subtitle,
-                    posterUrl = item.posterUrl,
-                    backdropUrl = item.backdropUrl,
-                    year = item.year,
-                    rating = item.rating,
-                    status = existingCol?.status ?: MediaCollectionStatus.WATCHING.name,
-                    lastWatchedSeason = seasonNumber,
-                    lastWatchedEpisode = episodeNumber,
-                    lastPositionMs = 0L,
-                    lastDurationMs = existingCol?.lastDurationMs ?: 0L,
-                    totalEpisodes = existingCol?.totalEpisodes,
-                    updatedAt = now,
-                ),
-            )
-        }
     }
 
     suspend fun removeHistoryItem(mediaKey: String) = withContext(Dispatchers.IO) {

@@ -634,16 +634,17 @@ class StremioAddonProvider(
         private fun detectAudioLanguage(text: String): Pair<String, String>? {
             val lower = text.lowercase()
             return when {
-                lower.contains("hindi") -> "hi" to "Hindi"
+                lower.contains("hindi") ||
+                    Regex("""\b(hin|hi-in)\b""").containsMatchIn(lower) -> "hi" to "Hindi"
                 lower.contains("tamil") -> "ta" to "Tamil"
                 lower.contains("telugu") -> "te" to "Telugu"
                 lower.contains("malayalam") -> "ml" to "Malayalam"
                 lower.contains("kannada") -> "kn" to "Kannada"
-                lower.contains("japanese") -> "ja" to "Japanese"
+                lower.contains("japanese") || Regex("""\b(jpn|jap)\b""").containsMatchIn(lower) -> "ja" to "Japanese"
                 lower.contains("korean") -> "ko" to "Korean"
                 lower.contains("spanish") -> "es" to "Spanish"
                 lower.contains("french") -> "fr" to "French"
-                lower.contains("english") -> "en" to "English"
+                lower.contains("english") || Regex("""\beng\b""").containsMatchIn(lower) -> "en" to "English"
                 else -> null
             }
         }

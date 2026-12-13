@@ -39,6 +39,30 @@ data class AniListTrailerDto(
     val site: String? = null,
 )
 
+data class AniListNextAiringEpisodeDto(
+    val episode: Int? = null,
+    val airingAt: Long? = null,
+)
+
+data class AniListRelationConnectionDto(
+    val edges: List<AniListRelationEdgeDto> = emptyList(),
+)
+
+data class AniListRelationEdgeDto(
+    val relationType: String? = null,
+    val node: AniListRelatedMediaNodeDto? = null,
+)
+
+data class AniListRelatedMediaNodeDto(
+    val id: Int,
+    val title: AniListTitleDto? = null,
+    val format: String? = null,
+    val episodes: Int? = null,
+    val seasonYear: Int? = null,
+    val coverImage: AniListCoverImageDto? = null,
+    val isAdult: Boolean? = false,
+)
+
 data class AniListMediaDto(
     val id: Int,
     val idMal: Int? = null,
@@ -50,6 +74,7 @@ data class AniListMediaDto(
     val tags: List<AniListTagDto> = emptyList(),
     val averageScore: Int? = null,
     val episodes: Int? = null,
+    val nextAiringEpisode: AniListNextAiringEpisodeDto? = null,
     val status: String? = null,
     val seasonYear: Int? = null,
     val format: String? = null,
@@ -57,6 +82,7 @@ data class AniListMediaDto(
     val trailer: AniListTrailerDto? = null,
     val studios: AniListStudioConnectionDto? = null,
     val externalLinks: List<AniListExternalLinkDto> = emptyList(),
+    val relations: AniListRelationConnectionDto? = null,
 )
 
 data class AniListStudioConnectionDto(

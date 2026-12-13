@@ -36,6 +36,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -230,6 +231,8 @@ class AnimeRepositoryAndFallbackTest {
             streamCoordinator = coordinator,
             metadataCacheDao = db.animeMetadataCacheDao(),
             collectionDao = db.animeCollectionDao(),
+            playbackHistoryDao = db.playbackHistoryDao(),
+            episodeProgressDao = db.episodeProgressDao(),
             metadataTtlMs = 6L * 60L * 60L * 1000L,
             clock = { currentTimeMs },
         )
@@ -260,7 +263,7 @@ class AnimeRepositoryAndFallbackTest {
         repo.saveToCollection(aot, AnimeCollectionStatus.PLAN_TO_WATCH)
         assertEquals(1, repo.observeCollectionByStatus(AnimeCollectionStatus.PLAN_TO_WATCH).first().size)
 
-        // Playing Ep 7 automatically transitions PLAN_TO_WATCH -> WATCHING
+        // Playing Ep 7 records progress in episode_progress & playback_history WITHOUT mutating anime_collection
         repo.recordEpisodeProgress(
             item = aot,
             episodeNumber = 7,
@@ -269,12 +272,13 @@ class AnimeRepositoryAndFallbackTest {
             durationMs = 1_440_000L,
         )
         val entry = repo.observeCollectionEntry(16498).first()!!
-        assertEquals(AnimeCollectionStatus.WATCHING, entry.status)
-        assertEquals(7, entry.lastWatchedEpisodeNumber)
-        assertEquals("hianime-7", entry.lastWatchedEpisodeId)
-        assertEquals(420_000L, entry.lastPositionMs)
+        assertEquals(AnimeCollectionStatus.PLAN_TO_WATCH, entry.status)
+        val ep7 = repo.observeEpisodeProgress(16498).first()[7]
+        assertNotNull(ep7)
+        assertEquals(420_000L, ep7!!.positionMs)
+        assertFalse(ep7.watched)
 
-        // Watching >= 90% of final episode (Ep 25) automatically transitions to COMPLETED
+        // Watching >= 85% of final episode (Ep 25) marks Ep 25 watched automatically while leaving My List untouched
         repo.recordEpisodeProgress(
             item = aot,
             episodeNumber = 25,
@@ -282,8 +286,10 @@ class AnimeRepositoryAndFallbackTest {
             positionMs = 1_320_000L,
             durationMs = 1_440_000L,
         )
-        val completedEntry = repo.observeCollectionEntry(16498).first()!!
-        assertEquals(AnimeCollectionStatus.COMPLETED, completedEntry.status)
-        assertEquals(25, completedEntry.lastWatchedEpisodeNumber)
+        val ep25 = repo.observeEpisodeProgress(16498).first()[25]
+        assertNotNull(ep25)
+        assertTrue(ep25!!.watched)
+        val stillPlanToWatch = repo.observeCollectionEntry(16498).first()!!
+        assertEquals(AnimeCollectionStatus.PLAN_TO_WATCH, stillPlanToWatch.status)
     }
 }

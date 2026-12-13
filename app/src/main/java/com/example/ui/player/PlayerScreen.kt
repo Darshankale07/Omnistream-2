@@ -133,9 +133,32 @@ fun PlayerScreen(
     var showWatchPartySheet by remember { mutableStateOf(false) }
     var showFullscreenSideDrawer by remember { mutableStateOf(false) }
     var showFullscreenPartyChat by remember { mutableStateOf(false) }
+    var settingsInitialPage by remember { mutableStateOf(PlayerSettingsPage.MAIN) }
     var pendingJoinCodeInput by remember { mutableStateOf("") }
     var dismissedNextEpKey by remember { mutableStateOf<String?>(null) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+
+    val settingsAudioChoices = remember(
+        state.isAnime,
+        state.animeAudioTrack,
+        state.audioVariants,
+        state.activeAudioVariantId,
+        state.embeddedAudioTracks,
+    ) {
+        buildList<OttAudioChoice> {
+            if (state.isAnime) {
+                add(OttAudioChoice.AnimeMode(AnimeAudioTrack.HINDI, "Hindi (DUB)", state.animeAudioTrack == AnimeAudioTrack.HINDI))
+                add(OttAudioChoice.AnimeMode(AnimeAudioTrack.DUB, "English (DUB)", state.animeAudioTrack == AnimeAudioTrack.DUB))
+                add(OttAudioChoice.AnimeMode(AnimeAudioTrack.SUB, "Japanese (SUB)", state.animeAudioTrack == AnimeAudioTrack.SUB))
+            }
+            state.audioVariants.forEach { variant ->
+                add(OttAudioChoice.ProviderVariant(variant, state.activeAudioVariantId == variant.id))
+            }
+            state.embeddedAudioTracks.forEach { track ->
+                add(OttAudioChoice.Embedded(track))
+            }
+        }
+    }
 
     val ambientGlowColor = rememberAmbientWashColor(
         imageUrl = state.posterUrl,
@@ -503,6 +526,11 @@ fun PlayerScreen(
                             onSeekTo = viewModel::seekTo,
                             onOpenQuality = { showQualityDialog = true },
                             onOpenSpeed = { showSpeedDialog = true },
+                            onOpenCast = {
+                                if (!CastAndExternalPlayerBridge.openCastSettings(context)) {
+                                    viewModel.showTransientMessage("Cast settings unavailable")
+                                }
+                            },
                             onOpenMoreOptions = { showMoreOptionsSheet = true },
                             onEnterFullscreen = { onModeChanged(WatchPresentationMode.FULLSCREEN) },
                         )
@@ -715,14 +743,22 @@ fun PlayerScreen(
                             onNextEpisode = viewModel::playNextEpisode,
                             onOpenSwitchServer = {
                                 viewModel.refreshServerStatuses()
-                                showSwitchServerSheet = true
+                                settingsInitialPage = PlayerSettingsPage.SWITCH_SERVER
+                                showMoreOptionsSheet = true
                             },
                             onOpenEpisodesDrawer = { showFullscreenSideDrawer = true },
-                            onOpenQuality = { showQualityDialog = true },
-                            onOpenSpeed = { showSpeedDialog = true },
+                            onOpenQuality = {
+                                settingsInitialPage = PlayerSettingsPage.QUALITY
+                                showMoreOptionsSheet = true
+                            },
+                            onOpenSpeed = {
+                                settingsInitialPage = PlayerSettingsPage.SPEED
+                                showMoreOptionsSheet = true
+                            },
                             onOpenAudioSubtitles = {
                                 viewModel.searchOnlineSubtitles(state.baseTitle.ifBlank { state.title })
-                                showAudioSubtitleSheet = true
+                                settingsInitialPage = PlayerSettingsPage.AUDIO_SUBTITLES
+                                showMoreOptionsSheet = true
                             },
                             onCycleAspectRatio = viewModel::cycleAspectRatio,
                             onLockScreen = {
@@ -732,41 +768,28 @@ fun PlayerScreen(
                             },
                             onEnterPip = triggerPip,
                             onToggleFullscreen = { onModeChanged(WatchPresentationMode.PORTRAIT) },
+                            onOpenCast = {
+                                if (!CastAndExternalPlayerBridge.openCastSettings(context)) {
+                                    viewModel.showTransientMessage("Cast settings unavailable")
+                                }
+                            },
+                            onOpenSettings = {
+                                settingsInitialPage = PlayerSettingsPage.MAIN
+                                showMoreOptionsSheet = true
+                            },
                         )
 
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .safeDrawingPadding()
-                                .padding(top = 60.dp, end = 14.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        if (state.watchParty.isActive) {
                             Surface(
-                                color = Color(0xAA090B10),
+                                color = MaterialTheme.colorScheme.primary,
                                 shape = CircleShape,
                                 modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .safeDrawingPadding()
+                                    .padding(top = 60.dp, end = 14.dp)
                                     .size(44.dp)
                                     .clip(CircleShape)
-                                    .clickable { showMoreOptionsSheet = true }
-                                    .testTag("fullscreen_more_options_button"),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.player_more_options_title), tint = Color.White, modifier = Modifier.size(20.dp))
-                                }
-                            }
-                            Surface(
-                                color = if (state.watchParty.isActive) MaterialTheme.colorScheme.primary else Color(0xAA090B10),
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .clickable {
-                                        if (state.watchParty.isActive) {
-                                            showFullscreenPartyChat = !showFullscreenPartyChat
-                                        } else {
-                                            showWatchPartySheet = true
-                                        }
-                                    }
+                                    .clickable { showFullscreenPartyChat = !showFullscreenPartyChat }
                                     .testTag("fullscreen_watch_party_button"),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -891,14 +914,119 @@ fun PlayerScreen(
                         )
                     }
                 }
+
+                if (showMoreOptionsSheet && effectiveMode == WatchPresentationMode.FULLSCREEN && !isInPipMode) {
+                    PlayerSettingsMenu(
+                        state = state,
+                        isLandscapeDrawer = true,
+                        initialPage = settingsInitialPage,
+                        audioChoices = settingsAudioChoices,
+                        onSelectAutoQuality = viewModel::selectAutoQuality,
+                        onSelectFallbackQuality = viewModel::selectVideoQuality,
+                        onSelectEmbeddedVideoTrack = viewModel::selectEmbeddedVideoQuality,
+                        onSelectProviderQuality = viewModel::selectProviderQuality,
+                        onSelectAudio = { choice ->
+                            when (choice) {
+                                is OttAudioChoice.ProviderVariant -> viewModel.selectAudioVariant(choice.variant)
+                                is OttAudioChoice.Embedded -> viewModel.selectEmbeddedAudioTrack(choice.option)
+                                is OttAudioChoice.AnimeMode -> viewModel.switchAnimeAudioTrack(choice.track)
+                            }
+                        },
+                        onDisableSubtitles = viewModel::disableSubtitles,
+                        onSelectEmbeddedSubtitle = viewModel::selectEmbeddedSubtitle,
+                        onOpenFullSubtitleStyleAndSync = {
+                            viewModel.searchOnlineSubtitles(state.baseTitle.ifBlank { state.title })
+                            showAudioSubtitleSheet = true
+                        },
+                        onSelectSpeed = viewModel::setPlaybackSpeed,
+                        onSelectAspectRatio = viewModel::selectAspectRatio,
+                        onSelectServer = { id, name ->
+                            viewModel.switchServer(targetProviderId = id, displayName = name)
+                        },
+                        onSetDspEnabled = viewModel::setAudioDspEnabled,
+                        onSelectDspPreset = viewModel::selectAudioDspPreset,
+                        onSetDspBand = viewModel::setAudioDspBandLevel,
+                        onSetBassBoost = viewModel::setBassBoostStrength,
+                        onSetVolumeBoost = viewModel::setVolumeBoostPercent,
+                        onUpdateCalibration = viewModel::updateVideoCalibration,
+                        onResetCalibration = viewModel::resetVideoCalibration,
+                        onToggleAbRepeat = viewModel::toggleAbRepeatStep,
+                        onClearAbRepeat = viewModel::clearAbRepeat,
+                        onSelectSleepTimer = viewModel::selectSleepTimer,
+                        onToggleAudioOnly = viewModel::toggleAudioOnlyBackground,
+                        onCaptureScreenshot = captureScreenshot,
+                        onLaunchExternalPlayer = {
+                            val url = viewModel.getActivePlayableUrl()
+                            if (url.isNullOrBlank()) {
+                                viewModel.showTransientMessage("No active video stream")
+                            } else {
+                                val launched = CastAndExternalPlayerBridge.launchExternalPlayer(
+                                    context = context,
+                                    streamUrl = url,
+                                    title = state.title,
+                                    positionMs = state.currentPositionMs,
+                                    chooserTitle = context.getString(R.string.player_external_handoff),
+                                )
+                                if (!launched) viewModel.showTransientMessage("No external video player found")
+                            }
+                        },
+                        onOpenCastSettings = {
+                            if (!CastAndExternalPlayerBridge.openCastSettings(context)) {
+                                viewModel.showTransientMessage("Cast settings unavailable")
+                            }
+                        },
+                        onToggleLanCastBridge = {
+                            if (state.lanCastUrl != null) {
+                                viewModel.stopLanCastBridge()
+                            } else {
+                                viewModel.startLanCastBridge()
+                            }
+                        },
+                        onOpenWatchParty = {
+                            if (state.watchParty.isActive) {
+                                showFullscreenPartyChat = true
+                            } else {
+                                showWatchPartySheet = true
+                            }
+                        },
+                        onDismiss = {
+                            showMoreOptionsSheet = false
+                            settingsInitialPage = PlayerSettingsPage.MAIN
+                        },
+                    )
+                }
             }
         }
     }
 
-    if (showMoreOptionsSheet) {
-        PlayerMoreOptionsSheet(
+    if (showMoreOptionsSheet && effectiveMode != WatchPresentationMode.FULLSCREEN) {
+        PlayerSettingsMenu(
             state = state,
+            isLandscapeDrawer = false,
+            initialPage = settingsInitialPage,
+            audioChoices = settingsAudioChoices,
+            onSelectAutoQuality = viewModel::selectAutoQuality,
+            onSelectFallbackQuality = viewModel::selectVideoQuality,
+            onSelectEmbeddedVideoTrack = viewModel::selectEmbeddedVideoQuality,
+            onSelectProviderQuality = viewModel::selectProviderQuality,
+            onSelectAudio = { choice ->
+                when (choice) {
+                    is OttAudioChoice.ProviderVariant -> viewModel.selectAudioVariant(choice.variant)
+                    is OttAudioChoice.Embedded -> viewModel.selectEmbeddedAudioTrack(choice.option)
+                    is OttAudioChoice.AnimeMode -> viewModel.switchAnimeAudioTrack(choice.track)
+                }
+            },
+            onDisableSubtitles = viewModel::disableSubtitles,
+            onSelectEmbeddedSubtitle = viewModel::selectEmbeddedSubtitle,
+            onOpenFullSubtitleStyleAndSync = {
+                viewModel.searchOnlineSubtitles(state.baseTitle.ifBlank { state.title })
+                showAudioSubtitleSheet = true
+            },
+            onSelectSpeed = viewModel::setPlaybackSpeed,
             onSelectAspectRatio = viewModel::selectAspectRatio,
+            onSelectServer = { id, name ->
+                viewModel.switchServer(targetProviderId = id, displayName = name)
+            },
             onSetDspEnabled = viewModel::setAudioDspEnabled,
             onSelectDspPreset = viewModel::selectAudioDspPreset,
             onSetDspBand = viewModel::setAudioDspBandLevel,
@@ -938,35 +1066,18 @@ fun PlayerScreen(
                     viewModel.startLanCastBridge()
                 }
             },
-            onNotify = viewModel::showTransientMessage,
-            onDismiss = { showMoreOptionsSheet = false },
+            onOpenWatchParty = { showWatchPartySheet = true },
+            onDismiss = {
+                showMoreOptionsSheet = false
+                settingsInitialPage = PlayerSettingsPage.MAIN
+            },
         )
     }
 
     if (showAudioSubtitleSheet) {
-        val audioChoices = remember(
-            state.isAnime,
-            state.animeAudioTrack,
-            state.audioVariants,
-            state.activeAudioVariantId,
-            state.embeddedAudioTracks,
-        ) {
-            buildList<OttAudioChoice> {
-                if (state.isAnime) {
-                    add(OttAudioChoice.AnimeMode(AnimeAudioTrack.SUB, "Japanese (SUB)", state.animeAudioTrack == AnimeAudioTrack.SUB))
-                    add(OttAudioChoice.AnimeMode(AnimeAudioTrack.DUB, "English (DUB)", state.animeAudioTrack == AnimeAudioTrack.DUB))
-                }
-                state.audioVariants.forEach { variant ->
-                    add(OttAudioChoice.ProviderVariant(variant, state.activeAudioVariantId == variant.id))
-                }
-                state.embeddedAudioTracks.forEach { track ->
-                    add(OttAudioChoice.Embedded(track))
-                }
-            }
-        }
         UpgradedAudioSubtitlesSheet(
             state = state,
-            audioChoices = audioChoices,
+            audioChoices = settingsAudioChoices,
             onSelectAudio = { choice ->
                 when (choice) {
                     is OttAudioChoice.ProviderVariant -> viewModel.selectAudioVariant(choice.variant)

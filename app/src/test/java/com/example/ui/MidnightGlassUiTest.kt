@@ -97,7 +97,7 @@ class MidnightGlassUiTest {
             }
         }
 
-        composeTestRule.onNodeWithText("Omnistream").assertIsDisplayed()
+        composeTestRule.onNodeWithText("OmniStream").assertIsDisplayed()
         composeTestRule.onNodeWithTag("top_bar_search_button").assertIsDisplayed().performClick()
         composeTestRule.onNodeWithTag("top_bar_alerts_button").assertIsDisplayed().performClick()
         composeTestRule.onNodeWithTag("top_bar_profile_button").assertIsDisplayed().performClick()

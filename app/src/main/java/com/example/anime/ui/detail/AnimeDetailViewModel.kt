@@ -5,8 +5,6 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.anime.data.repository.AnimeRepository
 import com.example.anime.domain.model.AnimeAudioTrack
-import com.example.anime.domain.model.AnimeCollectionEntry
-import com.example.anime.domain.model.AnimeCollectionStatus
 import com.example.anime.domain.model.AnimeEpisode
 import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeItem
@@ -17,6 +15,7 @@ import com.example.data.local.entity.ContentReactionType
 import com.example.data.repository.RecommendationRepository
 import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
+import com.example.domain.model.TvEpisodeProgress
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -31,7 +30,8 @@ data class AnimeDetailUiState(
     val isLoadingDetails: Boolean = true,
     val detailError: AnimeErrorReason? = null,
     val rateLimitNoticeSeconds: Int? = null,
-    val collectionEntry: AnimeCollectionEntry? = null,
+    val isInWatchlist: Boolean = false,
+    val episodeProgress: Map<Int, TvEpisodeProgress> = emptyMap(),
     val episodes: List<AnimeEpisode> = emptyList(),
     val isLoadingEpisodes: Boolean = false,
     val usingFallbackEpisodes: Boolean = false,
@@ -42,8 +42,9 @@ data class AnimeDetailUiState(
 
 /**
  * Anime Detail ViewModel combining AniList metadata (6h Room cache + HTTP 429 fallback),
- * My List status + "+1 episode watched" tracking, and live Sub/Dub episode catalogs from
- * Anivexa-API with automatic metadata fallback (`1..episodes`) while the stream server wakes up.
+ * automatic per-episode playback progress (`episode_progress` + `playback_history`),
+ * explicit My List toggle (`anime_collection`), and live Sub/Dub episode catalogs from
+ * Anivexa-API with automatic metadata fallback (`1..episodes`).
  */
 class AnimeDetailViewModel(
     private val anilistId: Int,
@@ -85,24 +86,32 @@ class AnimeDetailViewModel(
         AnimeEpisodesMeta(episodes, isLoading, usingFallback, audioTrack)
     }
 
+    private val userProgressAndListFlow = combine(
+        animeRepository.observeIsInWatchlist(anilistId),
+        animeRepository.observeEpisodeProgress(anilistId),
+        recommendationRepository?.observeReaction(mediaKey) ?: flowOf(null),
+    ) { inWatchlist, epProgress, reaction ->
+        AnimeUserMeta(inWatchlist, epProgress, reaction)
+    }
+
     val uiState: StateFlow<AnimeDetailUiState> = combine(
         metaFlow,
-        animeRepository.observeCollectionEntry(anilistId),
+        userProgressAndListFlow,
         episodesStateFlow,
-        recommendationRepository?.observeReaction(mediaKey) ?: flowOf(null),
         snackbarMessageFlow,
-    ) { meta, entry, epMeta, reaction, snackbar ->
+    ) { meta, userMeta, epMeta, snackbar ->
         AnimeDetailUiState(
             item = meta.item,
             isLoadingDetails = meta.loading && meta.item == null,
             detailError = meta.err,
             rateLimitNoticeSeconds = meta.rateLimitSeconds,
-            collectionEntry = entry,
+            isInWatchlist = userMeta.inWatchlist,
+            episodeProgress = userMeta.episodeProgress,
             episodes = epMeta.episodes,
             isLoadingEpisodes = epMeta.isLoading,
             usingFallbackEpisodes = epMeta.usingFallback,
             selectedAudioTrack = epMeta.audioTrack,
-            selectedReaction = reaction,
+            selectedReaction = userMeta.reaction,
             snackbarMessage = snackbar,
         )
     }.stateIn(
@@ -158,6 +167,14 @@ class AnimeDetailViewModel(
         loadEpisodes(item = item, audioTrack = track)
     }
 
+    fun toggleWatchlist() {
+        val item = itemFlow.value ?: return
+        viewModelScope.launch {
+            val added = animeRepository.toggleWatchlist(item)
+            snackbarMessageFlow.value = if (added) "Added to My List" else "Removed from My List"
+        }
+    }
+
     fun toggleReaction(reaction: ContentReactionType) {
         val repo = recommendationRepository ?: return
         val item = itemFlow.value ?: return
@@ -193,57 +210,22 @@ class AnimeDetailViewModel(
             ) {
                 is AnimeServiceResult.Success -> {
                     if (res.data.isNotEmpty()) {
-                        episodesFlow.value = res.data
+                        episodesFlow.value = mergeWithExpectedEpisodeCount(item, res.data)
                         usingFallbackEpisodesFlow.value = false
                     } else {
-                        episodesFlow.value = buildFallbackEpisodes(item)
-                        usingFallbackEpisodesFlow.value = true
+                        val fallback = buildFallbackEpisodes(item)
+                        episodesFlow.value = fallback
+                        usingFallbackEpisodesFlow.value = fallback.isNotEmpty()
                     }
                 }
 
                 is AnimeServiceResult.Failure -> {
-                    episodesFlow.value = buildFallbackEpisodes(item)
-                    usingFallbackEpisodesFlow.value = true
+                    val fallback = buildFallbackEpisodes(item)
+                    episodesFlow.value = fallback
+                    usingFallbackEpisodesFlow.value = fallback.isNotEmpty()
                 }
             }
             episodesLoadingFlow.value = false
-        }
-    }
-
-    fun onEpisodePlayStarted(episode: AnimeEpisode) {
-        val item = itemFlow.value ?: return
-        viewModelScope.launch {
-            animeRepository.recordEpisodeProgress(
-                item = item,
-                episodeNumber = episode.number,
-                episodeId = episode.episodeId,
-                positionMs = 0L,
-            )
-        }
-    }
-
-    fun setCollectionStatus(status: AnimeCollectionStatus) {
-        val item = itemFlow.value ?: return
-        viewModelScope.launch {
-            animeRepository.saveToCollection(item, status)
-        }
-    }
-
-    fun incrementEpisodeWatched() {
-        val item = itemFlow.value ?: return
-        viewModelScope.launch {
-            val updated = animeRepository.incrementEpisodeWatched(item)
-            snackbarMessageFlow.value = if (updated.totalEpisodes != null && updated.totalEpisodes > 0) {
-                "Watched ${updated.lastWatchedEpisodeNumber} / ${updated.totalEpisodes} episodes"
-            } else {
-                "Watched episode ${updated.lastWatchedEpisodeNumber}"
-            }
-        }
-    }
-
-    fun removeFromCollection() {
-        viewModelScope.launch {
-            animeRepository.removeFromCollection(anilistId)
         }
     }
 
@@ -255,8 +237,38 @@ class AnimeDetailViewModel(
         snackbarMessageFlow.value = null
     }
 
+    private fun mergeWithExpectedEpisodeCount(
+        item: AnimeItem,
+        liveEpisodes: List<AnimeEpisode>,
+    ): List<AnimeEpisode> {
+        val sortedLive = liveEpisodes.distinctBy { it.number }.sortedBy { it.number }
+        val expectedCount = resolveTotalEpisodeCount(item) ?: return sortedLive
+        val maxLive = sortedLive.maxOfOrNull { it.number } ?: 0
+        if (maxLive >= expectedCount) return sortedLive
+
+        val byNum = sortedLive.associateBy { it.number }.toMutableMap()
+        val anyHindi = sortedLive.any { it.hasHindiDub }
+        val anyDub = sortedLive.any { it.hasDub }
+        val prefix = sortedLive.firstOrNull()?.episodeId?.substringBeforeLast('-', "hianime")
+            ?.takeIf { it.isNotBlank() } ?: "hianime"
+        for (epNum in 1..expectedCount) {
+            if (!byNum.containsKey(epNum)) {
+                byNum[epNum] = AnimeEpisode(
+                    episodeId = "$prefix-$epNum",
+                    number = epNum,
+                    title = "Episode $epNum",
+                    thumbnailUrl = item.bannerImageUrl ?: item.coverImageUrl,
+                    hasSub = true,
+                    hasDub = anyDub,
+                    hasHindiDub = anyHindi,
+                )
+            }
+        }
+        return byNum.values.sortedBy { it.number }
+    }
+
     private fun buildFallbackEpisodes(item: AnimeItem): List<AnimeEpisode> {
-        val count = item.episodeCount?.takeIf { it > 0 } ?: DEFAULT_FALLBACK_EPISODE_COUNT
+        val count = resolveTotalEpisodeCount(item) ?: return emptyList()
         return (1..count).map { epNum ->
             AnimeEpisode(
                 episodeId = "hianime-$epNum",
@@ -265,9 +277,14 @@ class AnimeDetailViewModel(
                 thumbnailUrl = item.bannerImageUrl ?: item.coverImageUrl,
                 hasSub = true,
                 hasDub = true,
+                hasHindiDub = item.hasHindiDub,
             )
         }
     }
+
+    private fun resolveTotalEpisodeCount(item: AnimeItem): Int? =
+        item.episodeCount?.takeIf { it > 0 }
+            ?: item.airedEpisodeCount?.takeIf { it > 0 }
 
     private data class AnimeDetailMeta(
         val item: AnimeItem?,
@@ -281,6 +298,12 @@ class AnimeDetailViewModel(
         val isLoading: Boolean,
         val usingFallback: Boolean,
         val audioTrack: AnimeAudioTrack,
+    )
+
+    private data class AnimeUserMeta(
+        val inWatchlist: Boolean,
+        val episodeProgress: Map<Int, TvEpisodeProgress>,
+        val reaction: ContentReactionType?,
     )
 
     class Factory(
@@ -299,9 +322,5 @@ class AnimeDetailViewModel(
                 recommendationRepository = recommendationRepository,
                 settingsStore = settingsStore,
             ) as T
-    }
-
-    companion object {
-        private const val DEFAULT_FALLBACK_EPISODE_COUNT = 12
     }
 }

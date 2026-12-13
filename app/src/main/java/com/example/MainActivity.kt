@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
         )
         handleWatchPartyIntent(intent)
         val container = (application as OmniStreamApp).container
+        container.backendWarmupManager.startForegroundKeepAlive(this)
 
         setContent {
             val amoledPureBlack by container.settingsStore.amoledPureBlack

@@ -4,6 +4,7 @@ import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeFeedSection
 import com.example.anime.domain.model.AnimeItem
 import com.example.anime.domain.model.AnimeSearchFilter
+import com.example.anime.domain.model.AnimeSeasonLink
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.AnimeStatus
 import com.example.anime.domain.model.AnimeStreamingLink
@@ -317,6 +318,17 @@ class AniListService(
             .distinctBy { it.url }
             .toList()
 
+        val airedCount = nextAiringEpisode?.episode?.let { (it - 1).coerceAtLeast(1) }
+            ?: episodes
+        val relatedSeasons = buildRelatedSeasons(
+            currentId = id,
+            currentTitle = displayTitle,
+            currentEpisodes = episodes ?: airedCount,
+            currentYear = seasonYear,
+            currentCoverUrl = coverUrl,
+            edges = relations?.edges.orEmpty(),
+        )
+
         return AnimeItem(
             anilistId = id,
             title = displayTitle,
@@ -328,6 +340,7 @@ class AniListService(
             tags = cleanTags,
             averageScore = averageScore,
             episodeCount = episodes,
+            airedEpisodeCount = airedCount,
             status = AnimeStatus.fromApiOrNull(status),
             seasonYear = seasonYear,
             format = format,
@@ -336,7 +349,98 @@ class AniListService(
             trailerSite = if (trailerId != null) rawTrailerSite else null,
             streamingLinks = safeStreamingLinks,
             malId = idMal,
+            relatedSeasons = relatedSeasons,
         )
+    }
+
+    private fun buildRelatedSeasons(
+        currentId: Int,
+        currentTitle: String,
+        currentEpisodes: Int?,
+        currentYear: Int?,
+        currentCoverUrl: String?,
+        edges: List<AniListRelationEdgeDto>,
+    ): List<AnimeSeasonLink> {
+        val allowedFormats = setOf("TV", "TV_SHORT", "ONA")
+        val prequels = mutableListOf<AniListRelatedMediaNodeDto>()
+        val sequels = mutableListOf<AniListRelatedMediaNodeDto>()
+        edges.forEach { edge ->
+            val relType = edge.relationType?.trim()?.uppercase() ?: return@forEach
+            val node = edge.node ?: return@forEach
+            if (node.isAdult == true || node.id == currentId) return@forEach
+            val fmt = node.format?.trim()?.uppercase()
+            if (fmt != null && fmt !in allowedFormats) return@forEach
+            when (relType) {
+                "PREQUEL" -> prequels.add(node)
+                "SEQUEL" -> sequels.add(node)
+            }
+        }
+        if (prequels.isEmpty() && sequels.isEmpty()) return emptyList()
+
+        val sortedPrequels = prequels.distinctBy { it.id }.sortedWith(compareBy<AniListRelatedMediaNodeDto> { it.seasonYear ?: Int.MAX_VALUE }.thenBy { it.id })
+        val sortedSequels = sequels.distinctBy { it.id }.sortedWith(compareBy<AniListRelatedMediaNodeDto> { it.seasonYear ?: Int.MAX_VALUE }.thenBy { it.id })
+
+        val ordered = mutableListOf<AnimeSeasonLink>()
+        sortedPrequels.forEach { node ->
+            val t = node.title?.english?.takeIf { it.isNotBlank() }
+                ?: node.title?.romaji?.takeIf { it.isNotBlank() }
+                ?: node.title?.native?.takeIf { it.isNotBlank() }
+                ?: "Season ${ordered.size + 1}"
+            ordered.add(
+                AnimeSeasonLink(
+                    anilistId = node.id,
+                    title = t,
+                    seasonLabel = extractSeasonLabel(t, ordered.size + 1),
+                    episodeCount = node.episodes,
+                    seasonYear = node.seasonYear,
+                    coverImageUrl = UrlSecurity.sanitizeHttpsUrlOrNull(node.coverImage?.large ?: node.coverImage?.medium),
+                    isCurrent = false,
+                ),
+            )
+        }
+        ordered.add(
+            AnimeSeasonLink(
+                anilistId = currentId,
+                title = currentTitle,
+                seasonLabel = extractSeasonLabel(currentTitle, ordered.size + 1),
+                episodeCount = currentEpisodes,
+                seasonYear = currentYear,
+                coverImageUrl = currentCoverUrl,
+                isCurrent = true,
+            ),
+        )
+        sortedSequels.forEach { node ->
+            val t = node.title?.english?.takeIf { it.isNotBlank() }
+                ?: node.title?.romaji?.takeIf { it.isNotBlank() }
+                ?: node.title?.native?.takeIf { it.isNotBlank() }
+                ?: "Season ${ordered.size + 1}"
+            ordered.add(
+                AnimeSeasonLink(
+                    anilistId = node.id,
+                    title = t,
+                    seasonLabel = extractSeasonLabel(t, ordered.size + 1),
+                    episodeCount = node.episodes,
+                    seasonYear = node.seasonYear,
+                    coverImageUrl = UrlSecurity.sanitizeHttpsUrlOrNull(node.coverImage?.large ?: node.coverImage?.medium),
+                    isCurrent = false,
+                ),
+            )
+        }
+        return ordered.distinctBy { it.anilistId }
+    }
+
+    private fun extractSeasonLabel(title: String, fallbackIndex: Int): String {
+        val seasonMatch = Regex("""(?:season|part|cour)\s*(\d+)""", RegexOption.IGNORE_CASE).find(title)
+        if (seasonMatch != null) {
+            val num = seasonMatch.groupValues.getOrNull(1)?.toIntOrNull()
+            if (num != null && num > 0) return "Season $num"
+        }
+        val ordinalMatch = Regex("""(\d+)(?:nd|rd|th)\s+season""", RegexOption.IGNORE_CASE).find(title)
+        if (ordinalMatch != null) {
+            val num = ordinalMatch.groupValues.getOrNull(1)?.toIntOrNull()
+            if (num != null && num > 0) return "Season $num"
+        }
+        return "Season $fallbackIndex"
     }
 
     companion object {
@@ -388,6 +492,7 @@ class AniListService(
             tags { name isMediaSpoiler }
             averageScore
             episodes
+            nextAiringEpisode { episode airingAt }
             status
             seasonYear
             format
@@ -430,6 +535,20 @@ class AniListService(
             query (${'$'}id: Int, ${'$'}isAdult: Boolean) {
               Media(id: ${'$'}id, type: ANIME, isAdult: ${'$'}isAdult) {
                 $MEDIA_FIELDS
+                relations {
+                  edges {
+                    relationType
+                    node {
+                      id
+                      title { english romaji native }
+                      format
+                      episodes
+                      seasonYear
+                      coverImage { large medium }
+                      isAdult
+                    }
+                  }
+                }
               }
             }
         """

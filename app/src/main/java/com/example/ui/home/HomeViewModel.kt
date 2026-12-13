@@ -145,7 +145,7 @@ class HomeViewModel(
         HomeSection.entries.associateWith { SectionNetworkStatus(isLoading = true) },
     )
     private val filterStateFlow = MutableStateFlow(HomeFilterState())
-    private val regionalRowsFlow = MutableStateFlow(HomeRegionalRowsState())
+    private val regionalStatusFlow = MutableStateFlow(RegionalNetworkStatus())
     private val liveTvFilterFlow = MutableStateFlow(IptvLanguageFilter.ALL)
     private val liveTvFilteredSectionFlow = MutableStateFlow<HomeSectionState?>(null)
     private val isRefreshingFlow = MutableStateFlow(false)
@@ -175,52 +175,89 @@ class HomeViewModel(
         )
     }
 
+    private val regionalRowsFlow = combine(
+        catalogRepository.observeCachedSectionKey(REGIONAL_KEY_HINDI),
+        catalogRepository.observeCachedSectionKey(REGIONAL_KEY_SOUTH_INDIAN),
+        catalogRepository.observeCachedSectionKey(REGIONAL_KEY_HOLLYWOOD),
+        catalogRepository.observeCachedSectionKey(REGIONAL_KEY_KDRAMAS),
+        regionalStatusFlow,
+    ) { hindi, south, hollywood, kdramas, status ->
+        HomeRegionalRowsState(
+            hindiBollywood = HomeSectionState(
+                items = hindi,
+                isLoading = status.isLoading && hindi.isEmpty(),
+                error = if (hindi.isEmpty()) status.hindiError else null,
+            ),
+            southIndianHits = HomeSectionState(
+                items = south,
+                isLoading = status.isLoading && south.isEmpty(),
+                error = if (south.isEmpty()) status.southError else null,
+            ),
+            hollywood = HomeSectionState(
+                items = hollywood,
+                isLoading = status.isLoading && hollywood.isEmpty(),
+                error = if (hollywood.isEmpty()) status.hollywoodError else null,
+            ),
+            kDramas = HomeSectionState(
+                items = kdramas,
+                isLoading = status.isLoading && kdramas.isEmpty(),
+                error = if (kdramas.isEmpty()) status.kDramaError else null,
+            ),
+        )
+    }
+
+    /**
+     * Strictly driven by `playback_history` (Movies, Series, and Anime).
+     * Never reads or mutates `watchlist` / `media_collection` / `anime_collection`.
+     */
     private val unifiedContinueWatchingFlow = combine(
         libraryRepository.continueWatching,
-        libraryRepository.continueWatchingCollection,
         animeRepository.observeRecentlyWatchedAnime(),
-    ) { movies, collectionWatching, anime ->
+    ) { historyEntries, animeEntries ->
         val items = mutableListOf<HomeContinueWatchingItem>()
         val seenMediaKeys = mutableSetOf<String>()
 
-        collectionWatching.forEach { entry ->
-            seenMediaKeys += entry.mediaKey
-            if (entry.source.isSeries) {
-                items += HomeContinueWatchingItem.Series(entry)
-            } else {
-                items += HomeContinueWatchingItem.Movie(
-                    ContinueWatchingEntry(
-                        item = entry.toMediaItem(),
-                        positionMs = entry.lastPositionMs,
-                        durationMs = entry.lastDurationMs,
-                        lastWatchedAt = entry.updatedAt,
-                        seasonNumber = null,
-                        episodeNumber = null,
-                    ),
-                )
+        historyEntries
+            .filter { !it.item.source.isAnime }
+            .forEach { entry ->
+                if (seenMediaKeys.add(entry.item.mediaKey)) {
+                    if (entry.item.source.isSeries) {
+                        items += HomeContinueWatchingItem.Series(
+                            MediaCollectionEntry(
+                                mediaKey = entry.item.mediaKey,
+                                exactId = entry.item.exactId,
+                                source = entry.item.source,
+                                category = com.example.domain.model.MediaCollectionCategory.SERIES,
+                                title = entry.item.title,
+                                subtitle = entry.item.subtitle,
+                                posterUrl = entry.item.posterUrl,
+                                backdropUrl = entry.item.backdropUrl,
+                                year = entry.item.year,
+                                rating = entry.item.rating,
+                                status = com.example.domain.model.MediaCollectionStatus.WATCHING,
+                                lastWatchedSeason = (entry.seasonNumber ?: 1).coerceAtLeast(1),
+                                lastWatchedEpisode = (entry.episodeNumber ?: 1).coerceAtLeast(1),
+                                lastPositionMs = entry.positionMs,
+                                lastDurationMs = entry.durationMs,
+                                updatedAt = entry.lastWatchedAt,
+                            ),
+                        )
+                    } else {
+                        items += HomeContinueWatchingItem.Movie(entry)
+                    }
+                }
             }
-        }
 
-        movies.forEach { entry ->
-            if (seenMediaKeys.add(entry.item.mediaKey)) {
-                items += HomeContinueWatchingItem.Movie(entry)
-            }
-        }
-
-        anime.forEach { entry ->
+        animeEntries.forEach { entry ->
             items += HomeContinueWatchingItem.Anime(entry)
         }
 
         items.sortedByDescending { it.sortTimestamp }
     }
 
-    private val savedKeysFlow = combine(
-        libraryRepository.watchlist,
-        libraryRepository.mediaCollection,
-    ) { watchlist, collection ->
-        buildSet {
-            watchlist.forEach { add(it.mediaKey) }
-            collection.forEach { add(it.mediaKey) }
+    private val savedKeysFlow = libraryRepository.watchlist.let { flow ->
+        combine(flow) { arrays ->
+            arrays[0].map { it.mediaKey }.toSet()
         }
     }
 
@@ -298,7 +335,7 @@ class HomeViewModel(
             return HomeSectionState(
                 items = items,
                 isLoading = status.isLoading && items.isEmpty(),
-                error = status.error,
+                error = if (items.isEmpty()) status.error else null,
             )
         }
         val trendingState = buildSection(HomeSection.TRENDING)
@@ -412,14 +449,12 @@ class HomeViewModel(
             when (item) {
                 is HomeContinueWatchingItem.Movie -> {
                     libraryRepository.removeHistoryItem(item.entry.item.mediaKey)
-                    libraryRepository.removeFromCollection(item.entry.item.mediaKey)
                 }
                 is HomeContinueWatchingItem.Series -> {
                     libraryRepository.removeHistoryItem(item.entry.mediaKey)
-                    libraryRepository.removeFromCollection(item.entry.mediaKey)
                 }
                 is HomeContinueWatchingItem.Anime -> {
-                    animeRepository.removeFromCollection(item.entry.anilistId)
+                    animeRepository.removeFromContinueWatching(item.entry.anilistId)
                 }
             }
         }
@@ -610,6 +645,7 @@ class HomeViewModel(
     }
 
     private suspend fun fetchRegionalRows() {
+        regionalStatusFlow.update { it.copy(isLoading = true) }
         val hindiDeferred = viewModelScope.async {
             catalogRepository.discoverByFilters(
                 category = SearchCategory.MOVIES,
@@ -657,21 +693,25 @@ class HomeViewModel(
             if (teluguRes is RepoResult.Success) addAll(teluguRes.data)
         }.distinctBy { it.mediaKey }
 
-        fun toSection(res: RepoResult<List<MediaItem>>): HomeSectionState = when (res) {
-            is RepoResult.Success -> HomeSectionState(items = res.data, isLoading = false)
-            RepoResult.MissingTmdbKey -> HomeSectionState(isLoading = false)
-            is RepoResult.Error -> HomeSectionState(isLoading = false, error = res.error)
+        if (hindiRes is RepoResult.Success && hindiRes.data.isNotEmpty()) {
+            catalogRepository.cacheSectionByKey(REGIONAL_KEY_HINDI, hindiRes.data)
+        }
+        if (southCombined.isNotEmpty()) {
+            catalogRepository.cacheSectionByKey(REGIONAL_KEY_SOUTH_INDIAN, southCombined)
+        }
+        if (hollywoodRes is RepoResult.Success && hollywoodRes.data.isNotEmpty()) {
+            catalogRepository.cacheSectionByKey(REGIONAL_KEY_HOLLYWOOD, hollywoodRes.data)
+        }
+        if (kDramaRes is RepoResult.Success && kDramaRes.data.isNotEmpty()) {
+            catalogRepository.cacheSectionByKey(REGIONAL_KEY_KDRAMAS, kDramaRes.data)
         }
 
-        regionalRowsFlow.value = HomeRegionalRowsState(
-            hindiBollywood = toSection(hindiRes),
-            southIndianHits = HomeSectionState(
-                items = southCombined,
-                isLoading = false,
-                error = if (southCombined.isEmpty() && tamilRes is RepoResult.Error) tamilRes.error else null,
-            ),
-            hollywood = toSection(hollywoodRes),
-            kDramas = toSection(kDramaRes),
+        regionalStatusFlow.value = RegionalNetworkStatus(
+            isLoading = false,
+            hindiError = (hindiRes as? RepoResult.Error)?.error,
+            southError = if (southCombined.isEmpty()) (tamilRes as? RepoResult.Error)?.error else null,
+            hollywoodError = (hollywoodRes as? RepoResult.Error)?.error,
+            kDramaError = (kDramaRes as? RepoResult.Error)?.error,
         )
     }
 
@@ -734,4 +774,19 @@ class HomeViewModel(
                 recommendationRepository = recommendationRepository,
             ) as T
     }
+
+    companion object {
+        const val REGIONAL_KEY_HINDI = "REGIONAL_HINDI"
+        const val REGIONAL_KEY_SOUTH_INDIAN = "REGIONAL_SOUTH_INDIAN"
+        const val REGIONAL_KEY_HOLLYWOOD = "REGIONAL_HOLLYWOOD"
+        const val REGIONAL_KEY_KDRAMAS = "REGIONAL_KDRAMAS"
+    }
 }
+
+private data class RegionalNetworkStatus(
+    val isLoading: Boolean = true,
+    val hindiError: FriendlyError? = null,
+    val southError: FriendlyError? = null,
+    val hollywoodError: FriendlyError? = null,
+    val kDramaError: FriendlyError? = null,
+)

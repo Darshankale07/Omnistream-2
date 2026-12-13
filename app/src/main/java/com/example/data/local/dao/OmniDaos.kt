@@ -75,17 +75,29 @@ interface PlaybackHistoryDao {
     @Query(
         """
         SELECT * FROM playback_history
-        WHERE isLive = 0 AND completed = 0 AND positionMs > 0
+        WHERE isLive = 0 AND completed = 0 AND (positionMs >= 10000 OR episodeNumber IS NOT NULL)
         ORDER BY lastWatchedAt DESC
         """,
     )
     fun observeContinueWatching(): Flow<List<PlaybackHistoryEntity>>
+
+    @Query(
+        """
+        SELECT * FROM playback_history
+        WHERE source = :source AND isLive = 0 AND completed = 0 AND (positionMs >= 10000 OR episodeNumber IS NOT NULL)
+        ORDER BY lastWatchedAt DESC
+        """,
+    )
+    fun observeContinueWatchingBySource(source: String): Flow<List<PlaybackHistoryEntity>>
 
     @Query("SELECT * FROM playback_history ORDER BY lastWatchedAt DESC")
     fun observeHistory(): Flow<List<PlaybackHistoryEntity>>
 
     @Query("SELECT * FROM playback_history WHERE mediaKey = :mediaKey LIMIT 1")
     suspend fun getByMediaKey(mediaKey: String): PlaybackHistoryEntity?
+
+    @Query("SELECT * FROM playback_history WHERE mediaKey = :mediaKey LIMIT 1")
+    fun observeEntry(mediaKey: String): Flow<PlaybackHistoryEntity?>
 
     @Query("SELECT positionMs FROM playback_history WHERE mediaKey = :mediaKey LIMIT 1")
     fun observeResumePosition(mediaKey: String): Flow<Long?>

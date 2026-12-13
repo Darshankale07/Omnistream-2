@@ -91,6 +91,25 @@ class AppContainer(context: Context) {
             developerStremioAddonsProvider = { settingsStore.getStremioAddonManifestUrls() },
         ).also { remoteConfigRef = it }
 
+    val backendWarmupManager: BackendWarmupManager = BackendWarmupManager(
+        httpClient = networkModule.mediaHttpClient,
+        baseUrlsProvider = {
+            buildList {
+                remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { add(it) }
+                remoteProviderConfigRepository.getFallbackMiruroBaseUrl()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { add(it) }
+                com.example.BuildConfig.ANIVEXA_DEFAULT_URL
+                    .takeIf { it.isNotBlank() }
+                    ?.let { add(it) }
+            }.distinct()
+        },
+    ).also { warmup ->
+        warmup.triggerLaunchPreWarm(appScope)
+    }
+
     val openSubtitlesV3Client: OpenSubtitlesV3Client = OpenSubtitlesV3Client(
         httpClient = networkModule.mediaHttpClient,
         moshi = networkModule.moshi,
@@ -247,6 +266,8 @@ class AppContainer(context: Context) {
         cinemetaRepository = cinemetaRepository,
         imdbSuggestionRepository = imdbSuggestionRepository,
         deepMetadataHydrator = deepMetadataHydrator,
+        networkResponseCacheDao = database.networkResponseCacheDao(),
+        moshi = networkModule.moshi,
         isTmdbConfigured = {
             !settingsStore.getTmdbApiKey().isNullOrBlank() ||
                 remoteProviderConfigRepository.getTmdbProxyBaseUrl().isNotBlank()
@@ -266,6 +287,25 @@ class AppContainer(context: Context) {
                 httpClient = networkModule.anivexaHttpClient,
                 moshi = networkModule.moshi,
                 baseUrlProvider = { remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl() },
+                providerId = AnivexaStreamProvider.PROVIDER_ID,
+                preferredUpstreamIndex = 0,
+                serverHint = "hd-1",
+            ),
+            AnivexaStreamProvider(
+                httpClient = networkModule.anivexaHttpClient,
+                moshi = networkModule.moshi,
+                baseUrlProvider = { remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl() },
+                providerId = "${AnivexaStreamProvider.PROVIDER_ID}_mirror_2",
+                preferredUpstreamIndex = 1,
+                serverHint = "hd-2",
+            ),
+            AnivexaStreamProvider(
+                httpClient = networkModule.anivexaHttpClient,
+                moshi = networkModule.moshi,
+                baseUrlProvider = { remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl() },
+                providerId = "${AnivexaStreamProvider.PROVIDER_ID}_mirror_3",
+                preferredUpstreamIndex = 2,
+                serverHint = "megacloud",
             ),
             MiruroStreamProvider(
                 httpClient = networkModule.mediaHttpClient,
@@ -284,6 +324,8 @@ class AppContainer(context: Context) {
         metadataCacheDao = database.animeMetadataCacheDao(),
         collectionDao = database.animeCollectionDao(),
         deepMetadataHydrator = deepMetadataHydrator,
+        playbackHistoryDao = database.playbackHistoryDao(),
+        episodeProgressDao = database.episodeProgressDao(),
     )
 
     val omniDownloadEngine: OmniDownloadEngine = OmniDownloadEngine(

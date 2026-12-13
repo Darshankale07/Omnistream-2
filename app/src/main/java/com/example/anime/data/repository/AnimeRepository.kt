@@ -16,12 +16,23 @@ import com.example.anime.domain.model.AnimeFeedSection
 import com.example.anime.domain.model.AnimeItem
 import com.example.anime.domain.model.AnimeResolvedStream
 import com.example.anime.domain.model.AnimeSearchFilter
+import com.example.anime.domain.model.AnimeSeasonLink
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.ProviderHealthResult
+import java.util.concurrent.ConcurrentHashMap
+import com.example.data.local.dao.EpisodeProgressDao
+import com.example.data.local.dao.PlaybackHistoryDao
+import com.example.data.local.entity.EpisodeProgressEntity
+import com.example.data.local.entity.PlaybackHistoryEntity
 import com.example.data.repository.AnimeThemePreview
 import com.example.data.repository.DeepMetadataHydrator
+import com.example.domain.model.MediaItem
+import com.example.domain.model.MediaSource
+import com.example.domain.model.PlaybackProgressCtaHelper
+import com.example.domain.model.TvEpisodeProgress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
@@ -36,9 +47,17 @@ class AnimeRepository(
     private val metadataCacheDao: AnimeMetadataCacheDao,
     private val collectionDao: AnimeCollectionDao,
     private val deepMetadataHydrator: DeepMetadataHydrator? = null,
+    private val playbackHistoryDao: PlaybackHistoryDao? = null,
+    private val episodeProgressDao: EpisodeProgressDao? = null,
     private val metadataTtlMs: Long = DEFAULT_METADATA_TTL_MS,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
+    private data class CachedDetailExtras(
+        val airedEpisodeCount: Int?,
+        val relatedSeasons: List<AnimeSeasonLink>,
+    )
+
+    private val detailExtrasCache = ConcurrentHashMap<Int, CachedDetailExtras>()
 
     fun observeFeed(section: AnimeFeedSection): Flow<List<AnimeItem>> =
         metadataCacheDao.observeFeedSection(section.name).map { rows ->
@@ -104,13 +123,22 @@ class AnimeRepository(
     ): AnimeServiceResult<AnimeItem> = withContext(Dispatchers.IO) {
         val now = clock()
         val cached = metadataCacheDao.getDetail(anilistId)
+        val cachedExtras = detailExtrasCache[anilistId]
 
-        if (!forceRefresh && cached != null && cached.expiresAt > now) {
-            return@withContext AnimeServiceResult.Success(cached.toDomain(), fromCache = true)
+        if (!forceRefresh && cached != null && cached.expiresAt > now && cachedExtras != null) {
+            val restored = cached.toDomain().copy(
+                airedEpisodeCount = cachedExtras.airedEpisodeCount ?: cached.episodeCount,
+                relatedSeasons = cachedExtras.relatedSeasons,
+            )
+            return@withContext AnimeServiceResult.Success(restored, fromCache = true)
         }
 
         when (val remote = aniListService.fetchAnimeDetails(anilistId)) {
             is AnimeServiceResult.Success -> {
+                detailExtrasCache[anilistId] = CachedDetailExtras(
+                    airedEpisodeCount = remote.data.airedEpisodeCount,
+                    relatedSeasons = remote.data.relatedSeasons,
+                )
                 metadataCacheDao.upsertDetail(
                     remote.data.toDetailCacheEntity(
                         cachedAt = now,
@@ -127,8 +155,12 @@ class AnimeRepository(
                     } else {
                         null
                     }
+                    val restored = cached.toDomain().copy(
+                        airedEpisodeCount = cachedExtras?.airedEpisodeCount ?: cached.episodeCount,
+                        relatedSeasons = cachedExtras?.relatedSeasons.orEmpty(),
+                    )
                     AnimeServiceResult.Success(
-                        data = cached.toDomain(),
+                        data = restored,
                         fromCache = true,
                         rateLimitedRetryAfterSeconds = retryAfter,
                     )
@@ -240,18 +272,66 @@ class AnimeRepository(
     fun observeCollectionEntry(anilistId: Int): Flow<AnimeCollectionEntry?> =
         collectionDao.observeEntry(anilistId).map { it?.toDomain() }
 
+    fun observeIsInWatchlist(anilistId: Int): Flow<Boolean> =
+        collectionDao.observeEntry(anilistId).map { it != null }
+
+    fun observeEpisodeProgress(anilistId: Int): Flow<Map<Int, TvEpisodeProgress>> {
+        val mediaKey = MediaItem.buildMediaKey(MediaSource.ANIME, anilistId.toString())
+        return episodeProgressDao?.observeForShow(mediaKey)?.map { list ->
+            list.associate { it.episodeNumber to it.toDomain() }
+        } ?: flowOf(emptyMap())
+    }
+
+    suspend fun getEpisodeResumePositionMs(
+        anilistId: Int,
+        episodeNumber: Int,
+    ): Long = withContext(Dispatchers.IO) {
+        val mediaKey = MediaItem.buildMediaKey(MediaSource.ANIME, anilistId.toString())
+        val epKey = TvEpisodeProgress.buildEpisodeKey(mediaKey, 1, episodeNumber.coerceAtLeast(1))
+        val ep = episodeProgressDao?.getEpisode(epKey)
+        if (ep == null || ep.watched) 0L else ep.positionMs
+    }
+
     /**
      * Emits recently watched anime episodes for surfacing in the main Home "Continue Watching" row.
+     * Strictly driven by playback_history (never anime_collection / My List).
      */
-    fun observeRecentlyWatchedAnime(): Flow<List<AnimeCollectionEntry>> =
-        collectionDao.observeAll().map { rows ->
-            rows.map { it.toDomain() }
-                .filter { entry ->
-                    entry.lastWatchedEpisodeNumber > 0 &&
-                        !entry.lastWatchedEpisodeId.isNullOrBlank() &&
-                        entry.status != AnimeCollectionStatus.DROPPED
-                }
+    fun observeRecentlyWatchedAnime(): Flow<List<AnimeCollectionEntry>> {
+        val dao = playbackHistoryDao ?: return flowOf(emptyList())
+        return dao.observeContinueWatchingBySource(MediaSource.ANIME.name).map { rows ->
+            rows.mapNotNull { row ->
+                val anilistId = row.exactId.toIntOrNull() ?: return@mapNotNull null
+                val epNum = (row.episodeNumber ?: 1).coerceAtLeast(1)
+                AnimeCollectionEntry(
+                    anilistId = anilistId,
+                    title = row.title,
+                    coverImageUrl = row.posterUrl,
+                    bannerImageUrl = row.backdropUrl,
+                    totalEpisodes = row.totalEpisodes,
+                    status = AnimeCollectionStatus.WATCHING,
+                    lastWatchedEpisodeNumber = epNum,
+                    lastWatchedEpisodeId = row.episodeId,
+                    lastPositionMs = row.positionMs,
+                    updatedAt = row.lastWatchedAt,
+                )
+            }
         }
+    }
+
+    /**
+     * Explicitly adds or removes an anime from the user's My List (`anime_collection`).
+     * Playback never calls this method.
+     */
+    suspend fun toggleWatchlist(item: AnimeItem): Boolean = withContext(Dispatchers.IO) {
+        val existing = collectionDao.getEntry(item.anilistId)
+        if (existing != null) {
+            collectionDao.delete(item.anilistId)
+            false
+        } else {
+            saveToCollection(item, AnimeCollectionStatus.PLAN_TO_WATCH)
+            true
+        }
+    }
 
     suspend fun saveToCollection(
         item: AnimeItem,
@@ -276,46 +356,10 @@ class AnimeRepository(
     }
 
     /**
-     * Increments the user's watched episode counter by +1 and saves it in Room.
-     * Automatically sets Watching, and promotes to Completed once the final episode is reached.
-     */
-    suspend fun incrementEpisodeWatched(
-        item: AnimeItem,
-    ): AnimeCollectionEntry = withContext(Dispatchers.IO) {
-        val existing = collectionDao.getEntry(item.anilistId)
-        val now = clock()
-        val totalEpisodes = item.episodeCount ?: existing?.totalEpisodes
-        val rawNext = (existing?.lastWatchedEpisodeNumber ?: 0) + 1
-        val nextEpisode = if (totalEpisodes != null && totalEpisodes > 0) {
-            rawNext.coerceAtMost(totalEpisodes)
-        } else {
-            rawNext
-        }
-        val nextStatus = if (totalEpisodes != null && totalEpisodes > 0 && nextEpisode >= totalEpisodes) {
-            AnimeCollectionStatus.COMPLETED
-        } else {
-            AnimeCollectionStatus.WATCHING
-        }
-        val entity = AnimeCollectionEntity(
-            anilistId = item.anilistId,
-            title = item.title,
-            coverImageUrl = item.coverImageUrl ?: existing?.coverImageUrl,
-            bannerImageUrl = item.bannerImageUrl ?: existing?.bannerImageUrl,
-            totalEpisodes = totalEpisodes,
-            status = nextStatus.name,
-            lastWatchedEpisodeNumber = nextEpisode,
-            lastWatchedEpisodeId = existing?.lastWatchedEpisodeId,
-            lastPositionMs = existing?.lastPositionMs ?: 0L,
-            updatedAt = now,
-        )
-        collectionDao.upsert(entity)
-        entity.toDomain()
-    }
-
-    /**
-     * Records episode resume progress.
-     * - Automatically sets collection status to WATCHING when playback starts.
-     * - Automatically promotes status to COMPLETED once >= 90% of the final episode is watched.
+     * Automatically records anime episode playback progress into `episode_progress` and `playback_history` ONLY.
+     * - NEVER writes to `anime_collection` (My List / Watchlist).
+     * - Automatically marks an episode watched once playback reaches >= 85% (or `markCompleted = true`).
+     * - Auto-advances Continue Watching to Episode N+1 unless the final episode was completed.
      */
     suspend fun recordEpisodeProgress(
         item: AnimeItem,
@@ -323,37 +367,71 @@ class AnimeRepository(
         episodeId: String,
         positionMs: Long,
         durationMs: Long = 0L,
+        episodeTitle: String = "",
+        markCompleted: Boolean = false,
+        nextEpisodeId: String? = null,
     ) = withContext(Dispatchers.IO) {
-        val existing = collectionDao.getEntry(item.anilistId)
         val now = clock()
-        val totalEpisodes = item.episodeCount ?: existing?.totalEpisodes
-        val isFinalEpisode = totalEpisodes != null && totalEpisodes > 0 && episodeNumber >= totalEpisodes
-        val reachedCompletion = isFinalEpisode &&
-            durationMs > 0L &&
-            positionMs >= (durationMs * COMPLETION_THRESHOLD_RATIO).toLong()
+        val safeEp = episodeNumber.coerceAtLeast(1)
+        val safePos = positionMs.coerceAtLeast(0L)
+        val safeDur = durationMs.coerceAtLeast(0L)
+        val totalEpisodes = item.episodeCount?.takeIf { it > 0 }
+        val isFinalEpisode = totalEpisodes != null && safeEp >= totalEpisodes
+        val reachedCompletion = markCompleted || PlaybackProgressCtaHelper.isCompleted(safePos, safeDur)
+        val completedWholeShow = reachedCompletion && isFinalEpisode
+        val mediaKey = MediaItem.buildMediaKey(MediaSource.ANIME, item.anilistId.toString())
 
-        val autoStatus = when {
-            reachedCompletion -> AnimeCollectionStatus.COMPLETED.name
-            existing?.status == AnimeCollectionStatus.COMPLETED.name && isFinalEpisode -> {
-                AnimeCollectionStatus.COMPLETED.name
-            }
-            else -> AnimeCollectionStatus.WATCHING.name
+        episodeProgressDao?.let { epDao ->
+            val epKey = TvEpisodeProgress.buildEpisodeKey(mediaKey, 1, safeEp)
+            val existingEp = epDao.getEpisode(epKey)
+            val watched = reachedCompletion || (existingEp?.watched == true && safePos == 0L)
+            epDao.upsert(
+                EpisodeProgressEntity(
+                    episodeKey = epKey,
+                    mediaKey = mediaKey,
+                    seasonNumber = 1,
+                    episodeNumber = safeEp,
+                    episodeTitle = episodeTitle.ifBlank { "Episode $safeEp" },
+                    positionMs = if (reachedCompletion) 0L else safePos,
+                    durationMs = safeDur,
+                    watched = watched,
+                    updatedAt = now,
+                ),
+            )
         }
 
-        collectionDao.upsert(
-            AnimeCollectionEntity(
-                anilistId = item.anilistId,
+        val nextEpNum = if (reachedCompletion && !isFinalEpisode) safeEp + 1 else safeEp
+        val historyEpId = if (reachedCompletion && !isFinalEpisode) {
+            nextEpisodeId ?: episodeId.takeIf { it.isNotBlank() }
+        } else {
+            episodeId.takeIf { it.isNotBlank() }
+        }
+
+        playbackHistoryDao?.upsert(
+            PlaybackHistoryEntity(
+                mediaKey = mediaKey,
+                exactId = item.anilistId.toString(),
+                source = MediaSource.ANIME.name,
                 title = item.title,
-                coverImageUrl = item.coverImageUrl ?: existing?.coverImageUrl,
-                bannerImageUrl = item.bannerImageUrl ?: existing?.bannerImageUrl,
+                subtitle = "Ep $nextEpNum",
+                posterUrl = item.coverImageUrl,
+                backdropUrl = item.bannerImageUrl ?: item.coverImageUrl,
+                positionMs = if (reachedCompletion) 0L else safePos,
+                durationMs = if (reachedCompletion && !isFinalEpisode) 0L else safeDur,
+                isLive = false,
+                completed = completedWholeShow,
+                lastWatchedAt = now,
+                seasonNumber = 1,
+                episodeNumber = nextEpNum,
+                episodeId = historyEpId,
                 totalEpisodes = totalEpisodes,
-                status = autoStatus,
-                lastWatchedEpisodeNumber = episodeNumber.coerceAtLeast(1),
-                lastWatchedEpisodeId = episodeId,
-                lastPositionMs = positionMs.coerceAtLeast(0L),
-                updatedAt = now,
             ),
         )
+    }
+
+    suspend fun removeFromContinueWatching(anilistId: Int) = withContext(Dispatchers.IO) {
+        val mediaKey = MediaItem.buildMediaKey(MediaSource.ANIME, anilistId.toString())
+        playbackHistoryDao?.delete(mediaKey)
     }
 
     suspend fun removeFromCollection(anilistId: Int) = withContext(Dispatchers.IO) {
@@ -419,6 +497,6 @@ class AnimeRepository(
     companion object {
         // Long 6-hour TTL for AniList metadata to avoid rate limits and enable instant loads
         const val DEFAULT_METADATA_TTL_MS: Long = 6L * 60L * 60L * 1000L
-        const val COMPLETION_THRESHOLD_RATIO: Double = 0.90
+        const val COMPLETION_THRESHOLD_RATIO: Double = PlaybackProgressCtaHelper.COMPLETION_THRESHOLD_RATIO
     }
 }

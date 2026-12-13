@@ -28,9 +28,10 @@ class AnivexaStreamProvider(
     private val httpClient: OkHttpClient,
     moshi: Moshi,
     private val baseUrlProvider: suspend () -> String?,
+    override val providerId: String = PROVIDER_ID,
+    private val preferredUpstreamIndex: Int = 0,
+    private val serverHint: String? = null,
 ) : AnimeStreamProvider {
-
-    override val providerId: String = PROVIDER_ID
 
     private val parser = MultiProviderJsonParser(moshi)
     private val upstreamCatalogCache = ConcurrentHashMap<Pair<Int, AnimeAudioTrack>, List<UpstreamEpisodeBucket>>()
@@ -52,13 +53,20 @@ class AnivexaStreamProvider(
             return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
         }
 
-        // Merge episodes across all upstream providers by exact episode number, preferring the first provider
+        // Merge ALL episodes across all upstream providers by exact episode number (never capped!)
         val mergedByNumber = linkedMapOf<Int, AnimeEpisode>()
         buckets.forEach { bucket ->
             bucket.episodes.forEach { ep ->
-                if (!mergedByNumber.containsKey(ep.number)) {
+                val existing = mergedByNumber[ep.number]
+                if (existing == null) {
                     mergedByNumber[ep.number] = ep.copy(
                         episodeId = "${bucket.providerName}-${ep.number}",
+                    )
+                } else {
+                    mergedByNumber[ep.number] = existing.copy(
+                        hasSub = existing.hasSub || ep.hasSub,
+                        hasDub = existing.hasDub || ep.hasDub,
+                        hasHindiDub = existing.hasHindiDub || ep.hasHindiDub,
                     )
                 }
             }
@@ -90,12 +98,12 @@ class AnivexaStreamProvider(
             ?: fetchAndCacheBuckets(baseUrl, anilistId, audioTrack).orEmpty()
 
         val preferredPrefix = extractProviderPrefix(episodeId, episodeNumber)
-        val candidateProviders = buildList {
+        val rawCandidates = buildList {
             // 1. Prioritize providers that actually list this exact episodeNumber
             val matchingBuckets = buckets.filter { bucket ->
                 bucket.episodes.any { it.number == episodeNumber }
             }
-            if (preferredPrefix != null) {
+            if (preferredPrefix != null && preferredUpstreamIndex == 0) {
                 matchingBuckets.firstOrNull { it.providerName == preferredPrefix }?.let { add(it.providerName) }
             }
             matchingBuckets.forEach { bucket ->
@@ -110,52 +118,75 @@ class AnivexaStreamProvider(
             }
         }
 
+        val candidateProviders = if (rawCandidates.size > 1 && preferredUpstreamIndex > 0) {
+            val offset = preferredUpstreamIndex % rawCandidates.size
+            rawCandidates.drop(offset) + rawCandidates.take(offset)
+        } else {
+            rawCandidates
+        }
+
         if (candidateProviders.isEmpty()) {
             return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
+        }
+
+        val trackParamsToTry = when (audioTrack) {
+            AnimeAudioTrack.HINDI -> listOf("hindi", "hi", "dub")
+            AnimeAudioTrack.DUB -> listOf("dub")
+            AnimeAudioTrack.SUB -> listOf("sub")
         }
 
         var lastError = AnimeErrorReason.NO_PLAYABLE_STREAM
         for (upstream in candidateProviders) {
             val encodedProvider = encodeSegment(upstream)
             val encodedEpSlug = encodeSegment("$upstream-$episodeNumber")
-            val watchUrl = "$baseUrl/watch/$encodedProvider/$anilistId/${audioTrack.apiParam}/$encodedEpSlug"
+            for (trackParam in trackParamsToTry) {
+                val serverQuery = serverHint?.takeIf { it.isNotBlank() }?.let { "?server=${encodeSegment(it)}" }.orEmpty()
+                val watchUrls = buildList {
+                    if (serverQuery.isNotEmpty()) {
+                        add("$baseUrl/watch/$encodedProvider/$anilistId/$trackParam/$encodedEpSlug$serverQuery")
+                    }
+                    add("$baseUrl/watch/$encodedProvider/$anilistId/$trackParam/$encodedEpSlug")
+                }
 
-            val body = executeGet(watchUrl)
-            if (body == null) {
-                lastError = AnimeErrorReason.NETWORK_ERROR
-                AppLogger.w("AnivexaProvider", "Upstream '$upstream' failed HTTP for Ep $episodeNumber; trying next")
-                continue
-            }
+                for (watchUrl in watchUrls) {
+                    val body = executeGet(watchUrl)
+                    if (body == null) {
+                        lastError = AnimeErrorReason.NETWORK_ERROR
+                        AppLogger.w("AnivexaProvider", "Upstream '$upstream' ($providerId) failed HTTP for Ep $episodeNumber; trying next")
+                        continue
+                    }
 
-            val parsed = parser.parseWatchPayload(body)
-            if (parsed == null) {
-                lastError = AnimeErrorReason.INVALID_RESPONSE
-                continue
-            }
-            if (parsed.hasNonHttpsOnly) {
-                lastError = AnimeErrorReason.NON_HTTPS_BLOCKED
-                continue
-            }
-            if (parsed.sources.isEmpty()) {
-                lastError = AnimeErrorReason.NO_PLAYABLE_STREAM
-                AppLogger.w("AnivexaProvider", "Upstream '$upstream' returned no playable sources; trying next")
-                continue
-            }
+                    val parsed = parser.parseWatchPayload(body)
+                    if (parsed == null) {
+                        lastError = AnimeErrorReason.INVALID_RESPONSE
+                        continue
+                    }
+                    if (parsed.hasNonHttpsOnly) {
+                        lastError = AnimeErrorReason.NON_HTTPS_BLOCKED
+                        continue
+                    }
+                    if (parsed.sources.isEmpty()) {
+                        lastError = AnimeErrorReason.NO_PLAYABLE_STREAM
+                        AppLogger.w("AnivexaProvider", "Upstream '$upstream' ($providerId) returned no playable sources; trying next")
+                        continue
+                    }
 
-            val preferredSource = parsed.sources.firstOrNull { it.isM3u8 } ?: parsed.sources.first()
-            return@withContext ProviderResult.Success(
-                AnimeResolvedStream(
-                    anilistId = anilistId,
-                    episodeNumber = episodeNumber,
-                    episodeId = "$upstream-$episodeNumber",
-                    audioTrack = audioTrack,
-                    providerId = providerId,
-                    primaryUrl = preferredSource.url,
-                    sources = parsed.sources,
-                    headers = parsed.headers,
-                    subtitles = parsed.subtitles,
-                ),
-            )
+                    val preferredSource = parsed.sources.firstOrNull { it.isM3u8 } ?: parsed.sources.first()
+                    return@withContext ProviderResult.Success(
+                        AnimeResolvedStream(
+                            anilistId = anilistId,
+                            episodeNumber = episodeNumber,
+                            episodeId = "$upstream-$episodeNumber",
+                            audioTrack = audioTrack,
+                            providerId = providerId,
+                            primaryUrl = preferredSource.url,
+                            sources = parsed.sources,
+                            headers = parsed.headers,
+                            subtitles = parsed.subtitles,
+                        ),
+                    )
+                }
+            }
         }
 
         ProviderResult.Failure(providerId, lastError)

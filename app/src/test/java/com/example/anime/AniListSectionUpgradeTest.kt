@@ -452,38 +452,23 @@ class AniListSectionUpgradeTest {
             episodeCount = 3,
         )
 
-        // Add to Plan to Watch
-        repo.saveToCollection(anime, AnimeCollectionStatus.PLAN_TO_WATCH)
+        // Explicitly toggle My List on
+        val added = repo.toggleWatchlist(anime)
+        assertTrue(added)
         var entry = repo.observeCollectionEntry(2026).first()
         assertNotNull(entry)
         assertEquals(AnimeCollectionStatus.PLAN_TO_WATCH, entry!!.status)
         assertEquals(0, entry.lastWatchedEpisodeNumber)
 
-        // +1 episode watched -> ep 1, auto-switches to Watching
-        val ep1 = repo.incrementEpisodeWatched(anime)
-        assertEquals(1, ep1.lastWatchedEpisodeNumber)
-        assertEquals(AnimeCollectionStatus.WATCHING, ep1.status)
+        // Explicitly toggle My List off
+        val stillInList = repo.toggleWatchlist(anime)
+        assertFalse(stillInList)
+        assertNull(repo.observeCollectionEntry(2026).first())
 
-        // +1 -> ep 2, stays Watching
-        val ep2 = repo.incrementEpisodeWatched(anime)
-        assertEquals(2, ep2.lastWatchedEpisodeNumber)
-        assertEquals(AnimeCollectionStatus.WATCHING, ep2.status)
-
-        // +1 -> ep 3 (final episode), auto-promotes to Completed
-        val ep3 = repo.incrementEpisodeWatched(anime)
-        assertEquals(3, ep3.lastWatchedEpisodeNumber)
-        assertEquals(AnimeCollectionStatus.COMPLETED, ep3.status)
-
-        // +1 again clamps at totalEpisodes = 3
-        val epClamped = repo.incrementEpisodeWatched(anime)
-        assertEquals(3, epClamped.lastWatchedEpisodeNumber)
-        assertEquals(AnimeCollectionStatus.COMPLETED, epClamped.status)
-
-        // Explicit Dropped status preserves lastWatchedEpisodeNumber = 3
+        // Explicit saveToCollection still stores user-chosen status
         repo.saveToCollection(anime, AnimeCollectionStatus.DROPPED)
         entry = repo.observeCollectionEntry(2026).first()
         assertEquals(AnimeCollectionStatus.DROPPED, entry!!.status)
-        assertEquals(3, entry.lastWatchedEpisodeNumber)
     }
 
     @Test
@@ -603,6 +588,7 @@ class AniListSectionUpgradeTest {
                 OmniDatabase.MIGRATION_7_8,
                 OmniDatabase.MIGRATION_8_9,
                 OmniDatabase.MIGRATION_9_10,
+                OmniDatabase.MIGRATION_10_11,
             )
             .allowMainThreadQueries()
             .build()

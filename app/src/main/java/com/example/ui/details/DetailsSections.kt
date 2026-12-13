@@ -412,10 +412,50 @@ fun TvSeasonsAndEpisodesSection(
                     }
                 }
             }
+
+            if (seasons.size > 1) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.testTag("details_season_tabs"),
+                ) {
+                    items(items = seasons, key = { "tv_season_tab_${it.seasonNumber}" }) { season ->
+                        val isSelected = season.seasonNumber == seasonState.selectedSeasonNumber
+                        androidx.compose.material3.FilterChip(
+                            selected = isSelected,
+                            onClick = { onSelectSeason(season.seasonNumber) },
+                            label = { Text("S${season.seasonNumber}") },
+                            modifier = Modifier.testTag("season_tab_${season.seasonNumber}"),
+                        )
+                    }
+                }
+            }
         }
 
         AnimatedVisibility(visible = episodesExpanded) {
+            val episodePages = remember(seasonState.episodes) {
+                if (seasonState.episodes.size > 50) seasonState.episodes.chunked(50) else listOf(seasonState.episodes)
+            }
+            var selectedEpPage by rememberSaveable(seasonState.selectedSeasonNumber) {
+                androidx.compose.runtime.mutableIntStateOf(0)
+            }
+            val safeEpPage = selectedEpPage.coerceIn(0, (episodePages.size - 1).coerceAtLeast(0))
+            val displayedEpisodes = episodePages.getOrNull(safeEpPage).orEmpty()
+
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (episodePages.size > 1 && !seasonState.isLoading && seasonState.error == null) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(episodePages.indices.toList(), key = { "tv_ep_range_$it" }) { pageIdx ->
+                            val firstEp = episodePages[pageIdx].firstOrNull()?.episodeNumber ?: 1
+                            val lastEp = episodePages[pageIdx].lastOrNull()?.episodeNumber ?: firstEp
+                            androidx.compose.material3.FilterChip(
+                                selected = pageIdx == safeEpPage,
+                                onClick = { selectedEpPage = pageIdx },
+                                label = { Text("$firstEp–$lastEp") },
+                                modifier = Modifier.testTag("tv_episode_range_$pageIdx"),
+                            )
+                        }
+                    }
+                }
                 when {
                     seasonState.isLoading -> {
                         Box(
@@ -447,7 +487,7 @@ fun TvSeasonsAndEpisodesSection(
                     }
 
                     else -> {
-                        seasonState.episodes.forEach { episode ->
+                        displayedEpisodes.forEach { episode ->
                             val progress = episodeProgress[episode.seasonNumber to episode.episodeNumber]
                             val epDownload = downloads.firstOrNull {
                                 it.season == episode.seasonNumber && it.episode == episode.episodeNumber
@@ -476,18 +516,21 @@ private fun TvEpisodeRowCard(
     downloadStatus: DownloadStatus?,
     canPlayInApp: Boolean,
     onPlay: () -> Unit,
+    @Suppress("UNUSED_PARAMETER")
     onToggleWatched: () -> Unit,
     onDownload: (() -> Unit)?,
 ) {
     val isWatched = progress?.watched == true
-    val hasResume = !isWatched && (progress?.positionMs ?: 0L) > 0L
+    val hasResume = !isWatched &&
+        progress != null &&
+        progress.positionMs >= com.example.domain.model.PlaybackProgressCtaHelper.MIN_RESUME_POSITION_MS
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .clickable(role = Role.Button) {
-                if (canPlayInApp) onPlay() else onToggleWatched()
+                if (canPlayInApp) onPlay()
             }
             .testTag("tv_episode_s${episode.seasonNumber}_e${episode.episodeNumber}"),
         colors = CardDefaults.cardColors(
@@ -577,9 +620,17 @@ private fun TvEpisodeRowCard(
                             episode.runtimeMinutes?.let { add("${it}m") }
                             episode.airDate?.let { add(it) }
                             if (hasResume && progress != null) {
-                                add("Resume ${DurationUtils.formatDurationMs(progress.positionMs)}")
+                                if (progress.durationMs > 0L) {
+                                    val minsLeft = com.example.domain.model.PlaybackProgressCtaHelper.remainingMinutes(
+                                        progress.positionMs,
+                                        progress.durationMs,
+                                    )
+                                    add("${minsLeft}m left")
+                                } else {
+                                    add("Resume ${DurationUtils.formatDurationMs(progress.positionMs)}")
+                                }
                             } else if (isWatched) {
-                                add("Watched")
+                                add("✓ Watched")
                             }
                         }.joinToString(" • ")
                     }
@@ -589,6 +640,7 @@ private fun TvEpisodeRowCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = when {
                                 hasResume -> MaterialTheme.colorScheme.primary
+                                isWatched -> MaterialTheme.colorScheme.secondary
                                 episode.imdbRating != null -> Color(0xFFF5C518)
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
@@ -654,28 +706,19 @@ private fun TvEpisodeRowCard(
                             }
                         }
                     }
-                    IconButton(
-                        onClick = onToggleWatched,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("tv_episode_watched_s${episode.seasonNumber}_e${episode.episodeNumber}"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Check,
-                            contentDescription = if (isWatched) "Mark unwatched" else "Mark watched",
-                            tint = if (isWatched) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                            },
-                        )
-                    }
                 }
             }
 
-            if (hasResume && progress != null && progress.progressFraction > 0f) {
+            if (hasResume && progress != null) {
+                val fraction = if (progress.durationMs > 0L) {
+                    com.example.domain.model.PlaybackProgressCtaHelper
+                        .progressFraction(progress.positionMs, progress.durationMs)
+                        .coerceIn(0.04f, 0.98f)
+                } else {
+                    0.15f
+                }
                 LinearProgressIndicator(
-                    progress = { progress.progressFraction },
+                    progress = { fraction },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(3.dp),

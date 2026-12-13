@@ -95,6 +95,10 @@ data class PlaybackHistoryEntity(
     val isLive: Boolean,
     val completed: Boolean,
     val lastWatchedAt: Long,
+    val seasonNumber: Int? = null,
+    val episodeNumber: Int? = null,
+    val episodeId: String? = null,
+    val totalEpisodes: Int? = null,
 ) {
     fun toContinueWatchingOrNull(): ContinueWatchingEntry? {
         val parsedSource = MediaSource.fromNameOrNull(source) ?: return null
@@ -112,6 +116,8 @@ data class PlaybackHistoryEntity(
             positionMs = positionMs,
             durationMs = durationMs,
             lastWatchedAt = lastWatchedAt,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
         )
     }
 }

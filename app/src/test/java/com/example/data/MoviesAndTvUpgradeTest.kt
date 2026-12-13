@@ -394,7 +394,7 @@ class MoviesAndTvUpgradeTest {
         assertEquals(MediaCollectionCategory.SERIES, savedEntry?.category)
         assertEquals(MediaCollectionStatus.PLAN_TO_WATCH, savedEntry?.status)
 
-        // Save mid-episode playback progress for S2 E5 -> auto-promotes collection to WATCHING with exact S2 E5 position
+        // Save mid-episode playback progress for S2 E5 -> updates playback_history & episode_progress WITHOUT mutating media_collection
         libraryRepository.savePlaybackProgress(
             item = seriesItem,
             positionMs = 420_000L,
@@ -404,11 +404,13 @@ class MoviesAndTvUpgradeTest {
             episodeTitle = "Breakage",
         )
 
-        val updatedEntry = libraryRepository.observeCollectionEntry(MediaSource.TMDB_TV, "1396").first()
-        assertEquals(MediaCollectionStatus.WATCHING, updatedEntry?.status)
-        assertEquals(2, updatedEntry?.lastWatchedSeason)
-        assertEquals(5, updatedEntry?.lastWatchedEpisode)
-        assertEquals(420_000L, updatedEntry?.lastPositionMs)
+        val untouchedCollection = libraryRepository.observeCollectionEntry(MediaSource.TMDB_TV, "1396").first()
+        assertEquals(MediaCollectionStatus.PLAN_TO_WATCH, untouchedCollection?.status)
+        val historyEntry = libraryRepository.observePlaybackHistoryEntry(MediaSource.TMDB_TV, "1396").first()
+        assertNotNull(historyEntry)
+        assertEquals(2, historyEntry?.seasonNumber)
+        assertEquals(5, historyEntry?.episodeNumber)
+        assertEquals(420_000L, historyEntry?.positionMs)
 
         // Save >= 90% progress -> marks episode watched automatically
         libraryRepository.savePlaybackProgress(

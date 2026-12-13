@@ -395,7 +395,7 @@ class PlayerViewModel(
                 )
             }
             if (playbackState == Player.STATE_ENDED) {
-                persistCurrentProgress()
+                persistCurrentProgress(markCompleted = true)
                 evaluatePostWatchReactionPrompt(posMs = duration.coerceAtLeast(1L), durationMs = duration.coerceAtLeast(1L))
                 if (_uiState.value.sleepTimerOption == SleepTimerOption.END_OF_EPISODE) {
                     player.pause()
@@ -743,16 +743,7 @@ class PlayerViewModel(
         val targetStartPos = when {
             explicitStartPosMs != null -> explicitStartPosMs.coerceAtLeast(0L)
             lastKnownPositionMs > 0L -> lastKnownPositionMs
-            else -> {
-                val saved = repo.observeCollectionEntry(anilistId).firstOrNull()
-                if (saved != null &&
-                    (saved.lastWatchedEpisodeId == currentAnimeEpisodeId || saved.lastWatchedEpisodeNumber == epNumber)
-                ) {
-                    saved.lastPositionMs.coerceAtLeast(0L)
-                } else {
-                    0L
-                }
-            }
+            else -> repo.getEpisodeResumePositionMs(anilistId, epNumber)
         }
         lastKnownPositionMs = targetStartPos
 
@@ -799,7 +790,6 @@ class PlayerViewModel(
             is AnimeServiceResult.Failure -> {
                 handleUnavailableDirectStream(
                     defaultError = FriendlyError.STREAM_UNVERIFIED,
-                    allowTrailerFallback = true,
                 )
             }
 
@@ -872,7 +862,6 @@ class PlayerViewModel(
         if (resolver == null) {
             handleUnavailableDirectStream(
                 defaultError = FriendlyError.STREAM_UNVERIFIED,
-                allowTrailerFallback = source.supportsStreamAdapter,
             )
             return
         }
@@ -907,7 +896,6 @@ class PlayerViewModel(
                 }
                 handleUnavailableDirectStream(
                     defaultError = friendly,
-                    allowTrailerFallback = source.supportsStreamAdapter,
                 )
             }
 
@@ -930,41 +918,16 @@ class PlayerViewModel(
     }
 
     /**
-     * Only falls back to the official YouTube trailer when online, [allowTrailerFallback] is true
-     * (Movies / TV Series / Anime), and every configured stream server returned zero playable URLs.
-     * Never substitutes a different title, and always shows "Stream unavailable" when offline or no trailer exists.
+     * When all configured stream servers fail for a movie or episode, shows a clean in-player error
+     * state with Retry and Switch Server actions. Never silently redirects to a YouTube trailer
+     * (trailers stay strictly behind the dedicated "Watch Trailer" button on detail screens).
      */
     private suspend fun handleUnavailableDirectStream(
         defaultError: FriendlyError,
-        allowTrailerFallback: Boolean,
     ) {
         wakingServerJob?.cancel()
         val offline = !isNetworkAvailableProvider()
         _playerFlow.value?.pause()
-
-        if (!offline && allowTrailerFallback) {
-            val trailerId = resolveOfficialTrailerYoutubeId()
-            if (!trailerId.isNullOrBlank()) {
-                _uiState.update {
-                    it.copy(
-                        isResolving = false,
-                        isRecoveringStream = false,
-                        isReconnecting = false,
-                        reconnectAttempt = 0,
-                        isWakingServer = false,
-                        isBuffering = false,
-                        isPlaying = false,
-                        connectingServerName = null,
-                        fallbackTrailerYoutubeId = trailerId,
-                        embedWebUrl = null,
-                        isOfflineError = false,
-                        error = null,
-                    )
-                }
-                refreshServerStatuses()
-                return
-            }
-        }
 
         _uiState.update {
             it.copy(
@@ -983,20 +946,6 @@ class PlayerViewModel(
             )
         }
         refreshServerStatuses()
-    }
-
-    private suspend fun resolveOfficialTrailerYoutubeId(): String? {
-        val rawId = if (source.isAnime) {
-            animeItemForCollection.trailerYoutubeId
-                ?: animeRepository?.getOfficialTrailerYoutubeId(anilistId)
-        } else {
-            catalogRepository?.getOfficialTrailerYoutubeId(
-                source = source,
-                exactId = exactId,
-                fallbackTitle = mediaItemForLibrary?.title ?: initialTitle,
-            )
-        }
-        return UrlSecurity.sanitizeYoutubeVideoIdOrNull(rawId)
     }
 
     private fun mapAnimeStreamToResolvedPlayback(stream: AnimeResolvedStream): ResolvedPlayback {
@@ -2515,15 +2464,17 @@ class PlayerViewModel(
     fun playNextEpisode() {
         if (source.isAnime) {
             val next = findNextAnimeEpisode() ?: return
-            jumpToAnimeEpisode(next)
+            persistCurrentProgress(markCompleted = true)
+            jumpToAnimeEpisode(next, alreadyPersisted = true)
         } else {
             val next = findNextEpisodeTarget() ?: return
-            jumpToEpisode(next)
+            persistCurrentProgress(markCompleted = true)
+            jumpToEpisode(next, alreadyPersisted = true)
         }
     }
 
-    fun jumpToAnimeEpisode(episode: AnimeEpisode) {
-        persistCurrentProgress()
+    fun jumpToAnimeEpisode(episode: AnimeEpisode, alreadyPersisted: Boolean = false) {
+        if (!alreadyPersisted) persistCurrentProgress()
         currentEpisodeNumber = episode.number
         currentAnimeEpisodeId = episode.episodeId
         currentEpisodeTitle = episode.title
@@ -2535,8 +2486,8 @@ class PlayerViewModel(
         resolveAndPrepare(forceRefresh = false, explicitStartPosMs = 0L)
     }
 
-    fun jumpToEpisode(target: TvEpisode) {
-        persistCurrentProgress()
+    fun jumpToEpisode(target: TvEpisode, alreadyPersisted: Boolean = false) {
+        if (!alreadyPersisted) persistCurrentProgress()
         val switchedSeason = target.seasonNumber != currentSeasonNumber
         currentSeasonNumber = target.seasonNumber
         currentEpisodeNumber = target.episodeNumber
@@ -2991,6 +2942,7 @@ class PlayerViewModel(
     private fun persistCurrentProgress(
         explicitPosMs: Long? = null,
         playerOverride: ExoPlayer? = null,
+        markCompleted: Boolean = false,
     ) {
         val player = playerOverride ?: _playerFlow.value
         val pos = explicitPosMs ?: player?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
@@ -3005,6 +2957,8 @@ class PlayerViewModel(
             val repo = animeRepository ?: return
             val epNum = (currentEpisodeNumber ?: 1).coerceAtLeast(1)
             val epId = currentAnimeEpisodeId
+            val epTitleSnap = currentEpisodeTitle.orEmpty()
+            val nextAnimeEp = findNextAnimeEpisode()
             val itemSnapshot = animeItemForCollection
             persistProgressJob?.cancel()
             persistProgressJob = viewModelScope.launch {
@@ -3016,6 +2970,9 @@ class PlayerViewModel(
                         episodeId = epId,
                         positionMs = pos,
                         durationMs = dur,
+                        episodeTitle = epTitleSnap,
+                        markCompleted = markCompleted,
+                        nextEpisodeId = nextAnimeEp?.episodeId,
                     )
                 }
             }
@@ -3024,7 +2981,8 @@ class PlayerViewModel(
 
         val item = mediaItemForLibrary ?: return
         val libRepo = libraryRepository ?: return
-        val isFinalEpisode = source.isSeries && findNextEpisodeTarget() == null && seasonEpisodes.isNotEmpty()
+        val nextTarget = if (source.isSeries) findNextEpisodeTarget() else null
+        val isFinalEpisode = source.isSeries && nextTarget == null && seasonEpisodes.isNotEmpty()
         val seasonSnap = currentSeasonNumber
         val episodeSnap = currentEpisodeNumber
         val episodeTitleSnap = currentEpisodeTitle
@@ -3040,6 +2998,9 @@ class PlayerViewModel(
                     episodeNumber = episodeSnap,
                     episodeTitle = episodeTitleSnap,
                     isFinalEpisode = isFinalEpisode,
+                    markCompleted = markCompleted,
+                    nextSeasonNumber = nextTarget?.seasonNumber,
+                    nextEpisodeNumber = nextTarget?.episodeNumber,
                 )
             }
         }

@@ -820,6 +820,11 @@ private fun OmniMainAppShell(
                                 title = title,
                             )
                         },
+                        onSelectSeason = { targetAnilistId ->
+                            navController.navigate(OmniRoutes.animeDetails(targetAnilistId)) {
+                                launchSingleTop = true
+                            }
+                        },
                     )
                 }
 

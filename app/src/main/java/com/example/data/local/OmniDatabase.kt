@@ -22,6 +22,7 @@ import com.example.data.local.dao.MediaCollectionDao
 import com.example.data.local.dao.MediaRatingsCacheDao
 import com.example.data.local.dao.MediaStreamCacheDao
 import com.example.data.local.dao.MirrorHealthDao
+import com.example.data.local.dao.NetworkResponseCacheDao
 import com.example.data.local.dao.OfflineDownloadDao
 import com.example.data.local.dao.PlaybackHistoryDao
 import com.example.data.local.dao.TelemetryEventDao
@@ -36,6 +37,7 @@ import com.example.data.local.entity.MediaCollectionEntity
 import com.example.data.local.entity.MediaRatingsCacheEntity
 import com.example.data.local.entity.MediaStreamCacheEntity
 import com.example.data.local.entity.MirrorHealthEntity
+import com.example.data.local.entity.NetworkResponseCacheEntity
 import com.example.data.local.entity.OfflineDownloadEntity
 import com.example.data.local.entity.PlaybackHistoryEntity
 import com.example.data.local.entity.TelemetryEventEntity
@@ -62,8 +64,9 @@ import com.example.data.local.entity.WatchlistEntity
         TelemetryEventEntity::class,
         ContentReactionEntity::class,
         MirrorHealthEntity::class,
+        NetworkResponseCacheEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class OmniDatabase : RoomDatabase() {
@@ -81,6 +84,7 @@ abstract class OmniDatabase : RoomDatabase() {
     abstract fun telemetryEventDao(): TelemetryEventDao
     abstract fun contentReactionDao(): ContentReactionDao
     abstract fun mirrorHealthDao(): MirrorHealthDao
+    abstract fun networkResponseCacheDao(): NetworkResponseCacheDao
 
     abstract fun animeMetadataCacheDao(): AnimeMetadataCacheDao
     abstract fun animeStreamCacheDao(): AnimeStreamCacheDao
@@ -539,6 +543,41 @@ abstract class OmniDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `playback_history` ADD COLUMN `seasonNumber` INTEGER DEFAULT NULL",
+                )
+                db.execSQL(
+                    "ALTER TABLE `playback_history` ADD COLUMN `episodeNumber` INTEGER DEFAULT NULL",
+                )
+                db.execSQL(
+                    "ALTER TABLE `playback_history` ADD COLUMN `episodeId` TEXT DEFAULT NULL",
+                )
+                db.execSQL(
+                    "ALTER TABLE `playback_history` ADD COLUMN `totalEpisodes` INTEGER DEFAULT NULL",
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `network_response_cache` (
+                        `cacheKey` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `cachedAt` INTEGER NOT NULL,
+                        `expiresAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`cacheKey`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_network_response_cache_category_cachedAt` ON `network_response_cache` (`category`, `cachedAt`)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_network_response_cache_expiresAt` ON `network_response_cache` (`expiresAt`)",
+                )
+            }
+        }
+
         fun build(context: Context): OmniDatabase = Room.databaseBuilder(
             context.applicationContext,
             OmniDatabase::class.java,
@@ -554,6 +593,7 @@ abstract class OmniDatabase : RoomDatabase() {
                 MIGRATION_7_8,
                 MIGRATION_8_9,
                 MIGRATION_9_10,
+                MIGRATION_10_11,
             )
             .build()
     }

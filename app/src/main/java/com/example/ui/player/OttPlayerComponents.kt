@@ -201,6 +201,7 @@ fun OttScrubBar(
     var scrubValue by remember { mutableFloatStateOf(0f) }
 
     val displayPos = if (isScrubbing) scrubValue.toLong() else positionMs.coerceIn(0L, durationMs)
+    val playedFraction = (displayPos.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     val bufferedFraction = (bufferedPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
 
     Column(
@@ -209,9 +210,9 @@ fun OttScrubBar(
     ) {
         if (isScrubbing) {
             Surface(
-                color = com.example.ui.theme.MidnightSheet.copy(alpha = 0.94f),
+                color = Color(0xEC0E0E1A),
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)),
+                border = BorderStroke(1.dp, Color(0xFF6C5CE7).copy(alpha = 0.7f)),
                 modifier = Modifier
                     .padding(bottom = 4.dp)
                     .testTag("player_scrub_timestamp_preview"),
@@ -230,13 +231,13 @@ fun OttScrubBar(
             modifier = Modifier.fillMaxWidth(),
             contentAlignment = Alignment.Center,
         ) {
-            // Buffered progress underlay + AniSkip/IntroDB chapter markers aligned cleanly with slider track
+            // Base track, buffered progress, chapter markers, and smooth indigo-to-red active fill
             androidx.compose.foundation.Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp)
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(4.dp))
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
                     .testTag("player_scrub_markers_canvas"),
             ) {
                 val trackHeight = size.height
@@ -245,7 +246,7 @@ fun OttScrubBar(
                     size = size,
                 )
                 drawRect(
-                    color = Color.White.copy(alpha = 0.50f),
+                    color = Color.White.copy(alpha = 0.48f),
                     size = androidx.compose.ui.geometry.Size(size.width * bufferedFraction, trackHeight),
                 )
                 skipSegments.forEach { seg ->
@@ -263,6 +264,14 @@ fun OttScrubBar(
                         size = androidx.compose.ui.geometry.Size(segWidth, trackHeight),
                     )
                 }
+                if (playedFraction > 0f) {
+                    drawRect(
+                        brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
+                            colors = listOf(Color(0xFF6C5CE7), Color(0xFFE11D48)),
+                        ),
+                        size = androidx.compose.ui.geometry.Size(size.width * playedFraction, trackHeight),
+                    )
+                }
             }
 
             Slider(
@@ -277,8 +286,8 @@ fun OttScrubBar(
                 },
                 valueRange = 0f..durationMs.toFloat(),
                 colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    thumbColor = Color(0xFFE11D48),
+                    activeTrackColor = Color.Transparent,
                     inactiveTrackColor = Color.Transparent,
                 ),
                 modifier = Modifier

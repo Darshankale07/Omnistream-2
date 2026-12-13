@@ -24,6 +24,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
@@ -71,12 +73,15 @@ import com.example.core.UrlSecurity
 import com.example.data.download.DownloadStatus
 import com.example.data.download.OfflineDownloadItem
 import com.example.data.local.entity.ContentReactionType
+import com.example.data.local.entity.PlaybackHistoryEntity
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.CastMember
 import com.example.domain.model.MediaCollectionEntry
 import com.example.domain.model.MediaDetails
 import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
+import com.example.domain.model.PlaybackProgressCtaHelper
+import com.example.domain.model.PrimaryPlayCta
 import com.example.domain.model.SubtitleLanguagePreference
 import com.example.domain.model.TvEpisode
 import com.example.domain.model.TvEpisodeProgress
@@ -107,7 +112,6 @@ fun DetailsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val haptics = LocalHapticFeedback.current
     val linkErrorMessage = stringResource(R.string.error_open_link_failed)
-    var showCollectionDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.snackbarMessage) {
@@ -146,7 +150,7 @@ fun DetailsScreen(
                     DetailsContent(
                         details = loadState.details,
                         isInWatchlist = state.isInWatchlist,
-                        collectionEntry = state.collectionEntry,
+                        playbackHistory = state.playbackHistory,
                         resumePositionMs = state.resumePositionMs,
                         seasonState = state.seasonState,
                         episodeProgress = state.episodeProgress,
@@ -155,9 +159,9 @@ fun DetailsScreen(
                         preferredSubtitleLanguage = state.preferredSubtitleLanguage,
                         selectedReaction = state.selectedReaction,
                         onToggleReaction = viewModel::toggleReaction,
-                        onOpenCollectionPicker = {
+                        onToggleWatchlist = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            showCollectionDialog = true
+                            viewModel.toggleWatchlist()
                         },
                         onOpenLanguagePicker = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -214,15 +218,6 @@ fun DetailsScreen(
         }
     }
 
-    if (showCollectionDialog) {
-        CollectionStatusDialog(
-            currentStatus = state.collectionEntry?.status,
-            onSelectStatus = { status -> viewModel.setCollectionStatus(status) },
-            onRemove = { viewModel.removeFromCollection() },
-            onDismiss = { showCollectionDialog = false },
-        )
-    }
-
     if (showLanguageDialog) {
         DefaultPlaybackLanguageDialog(
             currentAudio = state.preferredAudioLanguage,
@@ -245,7 +240,7 @@ fun DetailsScreen(
 private fun DetailsContent(
     details: MediaDetails,
     isInWatchlist: Boolean,
-    collectionEntry: MediaCollectionEntry?,
+    playbackHistory: PlaybackHistoryEntity?,
     resumePositionMs: Long,
     seasonState: SeasonEpisodesState,
     episodeProgress: Map<Pair<Int, Int>, TvEpisodeProgress>,
@@ -254,7 +249,7 @@ private fun DetailsContent(
     preferredSubtitleLanguage: SubtitleLanguagePreference,
     selectedReaction: ContentReactionType?,
     onToggleReaction: (ContentReactionType) -> Unit,
-    onOpenCollectionPicker: () -> Unit,
+    onToggleWatchlist: () -> Unit,
     onOpenLanguagePicker: () -> Unit,
     onPlay: () -> Unit,
     onWatchTrailer: (String) -> Unit,
@@ -270,49 +265,50 @@ private fun DetailsContent(
     val trailerUrl = remember(details.trailerYoutubeId) {
         UrlSecurity.buildAnimeTrailerUrlOrNull(details.trailerYoutubeId, "youtube")
     }
-    val primarySeriesTarget = remember(
+    val livePlayLabel = stringResource(R.string.details_play_live)
+    val primaryCta: PrimaryPlayCta = remember(
         item.source,
-        collectionEntry,
+        item.durationSeconds,
+        playbackHistory,
+        resumePositionMs,
         episodeProgress,
-        seasonState.episodes,
         details.seasons,
+        seasonState.episodes,
+        livePlayLabel,
+    ) {
+        when {
+            item.source.isLive -> PrimaryPlayCta(label = livePlayLabel)
+            item.source.isSeries -> PlaybackProgressCtaHelper.computeSeriesCta(
+                episodeProgress = episodeProgress,
+                seasons = details.seasons,
+                loadedSeasonEpisodes = seasonState.episodes,
+            )
+            else -> {
+                val posMs = playbackHistory?.positionMs ?: resumePositionMs
+                val durMs = playbackHistory?.durationMs?.takeIf { it > 0L }
+                    ?: item.durationSeconds?.takeIf { it > 0 }?.times(1000L)
+                    ?: 0L
+                PlaybackProgressCtaHelper.computeMovieCta(
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    completed = playbackHistory?.completed == true,
+                )
+            }
+        }
+    }
+    val primarySeriesEpisode: TvEpisode? = remember(
+        item.source,
+        primaryCta.targetSeason,
+        primaryCta.targetEpisode,
+        seasonState.episodes,
     ) {
         if (!item.source.isSeries) {
             null
         } else {
-            val inProgress = episodeProgress.values
-                .filter { !it.watched && it.positionMs > 0L }
-                .maxByOrNull { it.updatedAt }
-            val savedSeason = inProgress?.seasonNumber
-                ?: collectionEntry?.takeIf {
-                    it.lastPositionMs > 0L || it.lastWatchedSeason > 1 || it.lastWatchedEpisode > 1
-                }?.lastWatchedSeason?.coerceAtLeast(1)
-            val savedEpisode = inProgress?.episodeNumber
-                ?: collectionEntry?.takeIf {
-                    it.lastPositionMs > 0L || it.lastWatchedSeason > 1 || it.lastWatchedEpisode > 1
-                }?.lastWatchedEpisode?.coerceAtLeast(1)
-
-            if (savedSeason != null && savedEpisode != null) {
-                val matched = seasonState.episodes.firstOrNull {
-                    it.seasonNumber == savedSeason && it.episodeNumber == savedEpisode
-                } ?: TvEpisode(
-                    seasonNumber = savedSeason,
-                    episodeNumber = savedEpisode,
-                    title = "Episode $savedEpisode",
-                )
-                matched to true
-            } else {
-                val firstSeasonNum = details.seasons.firstOrNull()?.seasonNumber?.coerceAtLeast(1) ?: 1
-                val firstEpisode = seasonState.episodes.firstOrNull {
-                    it.seasonNumber == firstSeasonNum && it.episodeNumber == 1
-                } ?: seasonState.episodes.firstOrNull()
-                    ?: TvEpisode(
-                        seasonNumber = firstSeasonNum,
-                        episodeNumber = 1,
-                        title = "Episode 1",
-                    )
-                firstEpisode to false
-            }
+            val s = (primaryCta.targetSeason ?: 1).coerceAtLeast(1)
+            val e = (primaryCta.targetEpisode ?: 1).coerceAtLeast(1)
+            seasonState.episodes.firstOrNull { it.seasonNumber == s && it.episodeNumber == e }
+                ?: TvEpisode(seasonNumber = s, episodeNumber = e, title = "Episode $e")
         }
     }
     LazyColumn(
@@ -442,14 +438,9 @@ private fun DetailsContent(
             }
         }
 
-        // Primary Actions: Midnight Glass Watch Now CTA + secondary frosted Watch Trailer, My List & Download
+        // Primary Actions: Midnight Glass Watch Now / Resume CTA + compact horizontal action strip (+ My List, Trailer, Download)
         item(key = "details_actions") {
-            val savedStatus = collectionEntry?.status
-            val watchlistLabel = savedStatus?.displayLabel ?: if (isInWatchlist) {
-                stringResource(R.string.details_watchlist_added)
-            } else {
-                stringResource(R.string.anime_add_to_list)
-            }
+            val watchlistLabel = if (isInWatchlist) "In My List" else "My List"
 
             Column(
                 modifier = Modifier
@@ -457,25 +448,12 @@ private fun DetailsContent(
                     .padding(horizontal = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                val playLabel = when {
-                    item.source.isLive -> stringResource(R.string.details_play_live)
-                    primarySeriesTarget != null && primarySeriesTarget.second -> stringResource(
-                        R.string.details_resume_episode,
-                        primarySeriesTarget.first.seasonNumber,
-                        primarySeriesTarget.first.episodeNumber,
-                    )
-                    !item.source.isSeries && resumePositionMs > 0L -> stringResource(
-                        R.string.details_resume,
-                        DurationUtils.formatDurationMs(resumePositionMs),
-                    )
-                    else -> stringResource(R.string.details_watch_now)
-                }
-
                 MidnightGradientPlayButton(
-                    text = playLabel,
+                    text = primaryCta.label,
+                    progressFraction = primaryCta.progressFraction,
                     onClick = {
-                        if (primarySeriesTarget != null) {
-                            onPlayEpisode(primarySeriesTarget.first)
+                        if (primarySeriesEpisode != null) {
+                            onPlayEpisode(primarySeriesEpisode)
                         } else {
                             onPlay()
                         }
@@ -486,14 +464,24 @@ private fun DetailsContent(
                         .testTag("details_play_button"),
                 )
 
-                // Secondary Row: Watch Trailer (frosted glass) + My List (and Download for Archive.org)
+                // Compact Horizontal Action Strip: + My List / ✓ In My List, Trailer, Download (when downloadable)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    MidnightGlassPillButton(
+                        text = watchlistLabel,
+                        onClick = onToggleWatchlist,
+                        icon = if (isInWatchlist) Icons.Filled.Check else Icons.Filled.Add,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("details_watchlist_button"),
+                    )
+
                     if (trailerUrl != null) {
                         MidnightGlassPillButton(
-                            text = stringResource(R.string.anime_watch_trailer),
+                            text = "Trailer",
                             onClick = { onWatchTrailer(trailerUrl) },
                             icon = Icons.Filled.PlayArrow,
                             modifier = Modifier
@@ -551,16 +539,6 @@ private fun DetailsContent(
                             )
                         }
                     }
-
-                    MidnightGlassPillButton(
-                        text = watchlistLabel,
-                        onClick = onOpenCollectionPicker,
-                        icon = if (isInWatchlist || savedStatus != null) OmniIcons.BookmarkFilled else OmniIcons.BookmarkOutline,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("details_watchlist_button"),
-                    )
                 }
 
                 ContentReactionBar(

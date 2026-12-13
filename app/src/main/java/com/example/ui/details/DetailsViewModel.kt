@@ -11,6 +11,7 @@ import com.example.data.download.OfflineDownloadItem
 import com.example.data.download.OfflineDownloadRepository
 import com.example.data.download.StorageSpaceChecker
 import com.example.data.local.entity.ContentReactionType
+import com.example.data.local.entity.PlaybackHistoryEntity
 import com.example.data.repository.CatalogRepository
 import com.example.data.repository.LibraryRepository
 import com.example.data.repository.RecommendationRepository
@@ -53,6 +54,7 @@ data class DetailsUiState(
     val loadState: DetailsLoadState = DetailsLoadState.Loading,
     val isInWatchlist: Boolean = false,
     val collectionEntry: MediaCollectionEntry? = null,
+    val playbackHistory: PlaybackHistoryEntity? = null,
     val resumePositionMs: Long = 0L,
     val seasonState: SeasonEpisodesState = SeasonEpisodesState(),
     val episodeProgress: Map<Pair<Int, Int>, TvEpisodeProgress> = emptyMap(),
@@ -87,10 +89,10 @@ class DetailsViewModel(
         loadStateFlow,
         libraryRepository.observeIsInWatchlist(source, exactId),
         libraryRepository.observeCollectionEntry(source, exactId),
-        libraryRepository.observeResumePositionMs(source, exactId),
+        libraryRepository.observePlaybackHistoryEntry(source, exactId),
         recommendationRepository?.observeReaction(mediaKey) ?: flowOf(null),
-    ) { loadState, inWatchlist, collectionEntry, resumePos, reaction ->
-        BaseDetailsMeta(loadState, inWatchlist, collectionEntry, resumePos, reaction)
+    ) { loadState, inWatchlist, collectionEntry, historyEntry, reaction ->
+        BaseDetailsMeta(loadState, inWatchlist, collectionEntry, historyEntry, reaction)
     }
 
     private val languageAndDownloadsFlow = combine(
@@ -109,11 +111,14 @@ class DetailsViewModel(
         libraryRepository.observeEpisodeProgress(source, exactId),
         languageAndDownloadsFlow,
     ) { base, seasonState, epProgress, extra ->
+        val resumePos = base.historyEntry?.takeIf { !it.completed }?.positionMs ?: 0L
         DetailsUiState(
             loadState = base.loadState,
-            isInWatchlist = base.inWatchlist || base.collectionEntry != null,
+            // Strictly explicit My List membership; playback history never marks a title as saved.
+            isInWatchlist = base.inWatchlist,
             collectionEntry = base.collectionEntry,
-            resumePositionMs = base.resumePos,
+            playbackHistory = base.historyEntry,
+            resumePositionMs = resumePos,
             seasonState = seasonState,
             episodeProgress = epProgress,
             hasInAppStreamAdapter = true,
@@ -146,7 +151,9 @@ class DetailsViewModel(
                         if (details.initialSeasonEpisodes.isNotEmpty()) {
                             seasonCache[firstSeason] = details.initialSeasonEpisodes
                         }
-                        val preferredSeason = uiState.value.collectionEntry?.lastWatchedSeason
+                        val historySeason = uiState.value.playbackHistory?.seasonNumber
+                            ?: uiState.value.episodeProgress.values.maxByOrNull { it.updatedAt }?.seasonNumber
+                        val preferredSeason = historySeason
                             ?.takeIf { saved -> details.seasons.any { it.seasonNumber == saved } }
                             ?: firstSeason
                         selectSeason(preferredSeason)
@@ -337,7 +344,8 @@ class DetailsViewModel(
     fun toggleWatchlist() {
         val current = (loadStateFlow.value as? DetailsLoadState.Success)?.details?.item ?: return
         viewModelScope.launch {
-            libraryRepository.toggleWatchlist(current)
+            val added = libraryRepository.toggleWatchlist(current)
+            snackbarMessageFlow.value = if (added) "Added to My List" else "Removed from My List"
         }
     }
 
@@ -378,7 +386,7 @@ class DetailsViewModel(
         val loadState: DetailsLoadState,
         val inWatchlist: Boolean,
         val collectionEntry: MediaCollectionEntry?,
-        val resumePos: Long,
+        val historyEntry: PlaybackHistoryEntity?,
         val reaction: ContentReactionType?,
     )
 

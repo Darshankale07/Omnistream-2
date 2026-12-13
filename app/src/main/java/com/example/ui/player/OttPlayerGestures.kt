@@ -364,7 +364,7 @@ fun OttPlayerGestureLayer(
             }
         }
 
-        // Brightness / Volume (+DSP Boost) / Scrub HUD Pill
+        // Slim Minimal Vertical HUD Bars (Brightness left / Volume right) & Horizontal Scrub Pill
         AnimatedVisibility(
             visible = hudState != null && !isInPipMode,
             enter = fadeIn(),
@@ -380,49 +380,82 @@ fun OttPlayerGestureLayer(
                 .padding(horizontal = 24.dp),
         ) {
             hudState?.let { hud ->
-                val label = when (hud.type) {
-                    GestureHudType.BRIGHTNESS -> "☀ ${hud.displayPercent}%"
-                    GestureHudType.VOLUME -> {
-                        if (hud.displayPercent > 100) {
-                            "🔊 ${hud.displayPercent}% Boost"
-                        } else {
-                            "🔊 ${hud.displayPercent}%"
+                val barColor = if (hud.type == GestureHudType.VOLUME && hud.displayPercent > 100) {
+                    Color(0xFFE11D48)
+                } else {
+                    Color(0xFF6C5CE7)
+                }
+                if (hud.type == GestureHudType.SCRUB) {
+                    Surface(
+                        color = Color(0xDC0E0E1A),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.testTag("player_gesture_hud_scrub"),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .width(180.dp)
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = hud.scrubPreviewText.orEmpty(),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                            )
+                            LinearProgressIndicator(
+                                progress = { hud.fraction.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .width(144.dp)
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = barColor,
+                                trackColor = Color.White.copy(alpha = 0.22f),
+                            )
                         }
                     }
-                    GestureHudType.SCRUB -> hud.scrubPreviewText.orEmpty()
-                }
-                val barColor = if (hud.type == GestureHudType.VOLUME && hud.displayPercent > 100) {
-                    MaterialTheme.colorScheme.tertiary
                 } else {
-                    MaterialTheme.colorScheme.primary
-                }
-                Surface(
-                    color = Color(0xCC090B10),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.testTag("player_gesture_hud_${hud.type.name.lowercase()}"),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .width(if (hud.type == GestureHudType.SCRUB) 180.dp else 136.dp)
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    val iconGlyph = if (hud.type == GestureHudType.BRIGHTNESS) "☀" else "🔊"
+                    Surface(
+                        color = Color(0xCC0E0E1A),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.testTag("player_gesture_hud_${hud.type.name.lowercase()}"),
                     ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                        )
-                        LinearProgressIndicator(
-                            progress = { hud.fraction.coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .width(if (hud.type == GestureHudType.SCRUB) 144.dp else 96.dp)
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(4.dp)),
-                            color = barColor,
-                            trackColor = Color.White.copy(alpha = 0.25f),
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = iconGlyph,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .width(5.dp)
+                                    .height(96.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                contentAlignment = Alignment.BottomCenter,
+                            ) {
+                                androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                                    drawRect(color = Color.White.copy(alpha = 0.22f), size = size)
+                                    val filledH = size.height * hud.fraction.coerceIn(0f, 1f)
+                                    drawRect(
+                                        color = barColor,
+                                        topLeft = androidx.compose.ui.geometry.Offset(0f, size.height - filledH),
+                                        size = androidx.compose.ui.geometry.Size(size.width, filledH),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "${hud.displayPercent}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                            )
+                        }
                     }
                 }
             }

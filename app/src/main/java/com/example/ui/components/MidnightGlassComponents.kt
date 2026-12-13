@@ -119,7 +119,9 @@ fun Modifier.pressScaleClickable(
 }
 
 /**
- * Custom rounded play-triangle prism mark drawn in Compose Canvas with #3B82F6 -> #9333EA gradient.
+ * Redesigned eye-friendly OmniStream geometric emblem:
+ * Circular / infinity stream motif in smooth indigo-violet gradient (#6C5CE7 -> #8B5CF6 -> #A78BFA)
+ * framing a soft rounded play triangle over a dark midnight-navy (#0E0E1A) badge.
  */
 @Composable
 fun OmniStreamLogoMark(
@@ -129,72 +131,108 @@ fun OmniStreamLogoMark(
     Canvas(modifier = modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
-        val prismBrush = Brush.linearGradient(
-            colors = BrandLogoGradientColors,
-            start = Offset(0f, 0f),
-            end = Offset(w, h),
+        val center = Offset(w * 0.5f, h * 0.5f)
+        val radius = w * 0.46f
+
+        val streamGradient = Brush.linearGradient(
+            colors = listOf(Color(0xFF6C5CE7), Color(0xFF8B5CF6), Color(0xFFA78BFA)),
+            start = Offset(w * 0.1f, h * 0.15f),
+            end = Offset(w * 0.9f, h * 0.85f),
+        )
+        val reverseStreamGradient = Brush.linearGradient(
+            colors = listOf(Color(0xFFA78BFA), Color(0xFF8B5CF6), Color(0xFF6C5CE7)),
+            start = Offset(w * 0.9f, h * 0.2f),
+            end = Offset(w * 0.1f, h * 0.85f),
         )
 
-        // Subtle outer soft prism halo
+        // Subtle dark midnight-navy circular badge
+        drawCircle(
+            color = Color(0xFF0E0E1A),
+            radius = radius,
+            center = center,
+        )
+
+        // Soft ambient purple-indigo radial glow inside badge
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    BrandElectricBlue.copy(alpha = 0.28f),
-                    BrandPrismPurple.copy(alpha = 0.08f),
+                    Color(0xFF6C5CE7).copy(alpha = 0.28f),
+                    Color(0xFF8B5CF6).copy(alpha = 0.08f),
                     Color.Transparent,
                 ),
-                center = Offset(w * 0.5f, h * 0.5f),
-                radius = w * 0.62f,
+                center = center,
+                radius = radius,
             ),
-            radius = w * 0.62f,
-            center = Offset(w * 0.5f, h * 0.5f),
+            radius = radius,
+            center = center,
         )
 
-        // Rounded play-triangle prism path
-        val path = Path().apply {
-            moveTo(w * 0.24f, h * 0.14f)
-            lineTo(w * 0.84f, h * 0.45f)
-            quadraticTo(w * 0.92f, h * 0.50f, w * 0.84f, h * 0.55f)
-            lineTo(w * 0.24f, h * 0.86f)
-            quadraticTo(w * 0.15f, h * 0.90f, w * 0.15f, h * 0.79f)
-            lineTo(w * 0.15f, h * 0.21f)
-            quadraticTo(w * 0.15f, h * 0.10f, w * 0.24f, h * 0.14f)
-            close()
+        val strokeW = (w * 0.085f).coerceAtLeast(1.8f)
+
+        // Primary flowing circular / infinity stream upper-left arc
+        val upperStream = Path().apply {
+            moveTo(w * 0.20f, h * 0.56f)
+            cubicTo(
+                w * 0.16f, h * 0.24f,
+                w * 0.54f, h * 0.10f,
+                w * 0.78f, h * 0.30f,
+            )
+            cubicTo(
+                w * 0.88f, h * 0.38f,
+                w * 0.86f, h * 0.52f,
+                w * 0.76f, h * 0.58f,
+            )
         }
+        drawPath(
+            path = upperStream,
+            brush = streamGradient,
+            style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
 
-        drawPath(path = path, brush = prismBrush)
+        // Complementary lower-right infinity stream loop
+        val lowerStream = Path().apply {
+            moveTo(w * 0.80f, h * 0.44f)
+            cubicTo(
+                w * 0.84f, h * 0.76f,
+                w * 0.46f, h * 0.90f,
+                w * 0.22f, h * 0.70f,
+            )
+            cubicTo(
+                w * 0.12f, h * 0.62f,
+                w * 0.14f, h * 0.48f,
+                w * 0.24f, h * 0.42f,
+            )
+        }
+        drawPath(
+            path = lowerStream,
+            brush = reverseStreamGradient,
+            style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
 
-        // Specular prism facet highlight along top edge
-        val facet = Path().apply {
-            moveTo(w * 0.22f, h * 0.20f)
-            lineTo(w * 0.75f, h * 0.48f)
-            lineTo(w * 0.22f, h * 0.50f)
+        // Soft rounded play triangle centered inside the stream emblem
+        val playTriangle = Path().apply {
+            moveTo(w * 0.43f, h * 0.36f)
+            lineTo(w * 0.64f, h * 0.48f)
+            quadraticTo(w * 0.68f, h * 0.50f, w * 0.64f, h * 0.52f)
+            lineTo(w * 0.43f, h * 0.64f)
+            quadraticTo(w * 0.39f, h * 0.66f, w * 0.39f, h * 0.61f)
+            lineTo(w * 0.39f, h * 0.39f)
+            quadraticTo(w * 0.39f, h * 0.34f, w * 0.43f, h * 0.36f)
             close()
         }
         drawPath(
-            path = facet,
+            path = playTriangle,
             brush = Brush.linearGradient(
-                colors = listOf(Color.White.copy(alpha = 0.34f), Color.Transparent),
-                start = Offset(w * 0.15f, h * 0.15f),
-                end = Offset(w * 0.75f, h * 0.52f),
+                colors = listOf(Color(0xFFF8FAFC), Color(0xFFDDD6FE)),
+                start = Offset(w * 0.38f, h * 0.34f),
+                end = Offset(w * 0.66f, h * 0.66f),
             ),
-        )
-
-        // Subtle crisp outline
-        drawPath(
-            path = path,
-            brush = Brush.linearGradient(
-                colors = listOf(Color.White.copy(alpha = 0.42f), Color.Transparent),
-                start = Offset(0f, 0f),
-                end = Offset(w, h),
-            ),
-            style = Stroke(width = w * 0.045f, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
     }
 }
 
 /**
- * Brand wordmark: "Omni" (White Bold) + "stream" (Electric Blue -> Violet Bold gradient).
+ * Clean modern sans-serif brand wordmark: "Omni" (Crisp White) + "Stream" (#6C5CE7 -> #8B5CF6 gradient).
  */
 @Composable
 fun OmniStreamWordmark(
@@ -209,12 +247,12 @@ fun OmniStreamWordmark(
             withStyle(
                 SpanStyle(
                     brush = Brush.horizontalGradient(
-                        listOf(BrandElectricBlue, BrandVividViolet, BrandMagentaPurple),
+                        listOf(Color(0xFF6C5CE7), Color(0xFF8B5CF6), Color(0xFFA78BFA)),
                     ),
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                 ),
             ) {
-                append("stream")
+                append("Stream")
             }
         }
     }
@@ -222,7 +260,7 @@ fun OmniStreamWordmark(
         text = brandText,
         fontFamily = OutfitFontFamily,
         fontSize = fontSize,
-        letterSpacing = (-0.3).sp,
+        letterSpacing = (-0.25).sp,
         modifier = modifier,
     )
 }
@@ -278,8 +316,10 @@ fun MidnightGradientPlayButton(
     modifier: Modifier = Modifier,
     icon: ImageVector? = Icons.Filled.PlayArrow,
     enabled: Boolean = true,
+    progressFraction: Float = 0f,
 ) {
     val shape = RoundedCornerShape(999.dp)
+    val clampedProgress = progressFraction.coerceIn(0f, 1f)
     Box(
         modifier = modifier
             .defaultMinSize(minHeight = 48.dp)
@@ -313,11 +353,11 @@ fun MidnightGradientPlayButton(
                 ),
                 shape = shape,
             )
-            .pressScaleClickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .pressScaleClickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Row(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
@@ -338,6 +378,22 @@ fun MidnightGradientPlayButton(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (clampedProgress > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .background(Color.White.copy(alpha = 0.22f)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(clampedProgress)
+                        .height(3.dp)
+                        .background(Color.White),
+                )
+            }
         }
     }
 }

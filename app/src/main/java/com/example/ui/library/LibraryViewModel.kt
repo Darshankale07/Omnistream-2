@@ -167,41 +167,17 @@ class LibraryViewModel(
         val upcomingTvMap = base.upcomingTvMap
         val merged = buildList<UnifiedLibraryEntry> {
             val seenMediaKeys = mutableSetOf<String>()
+            val explicitWatchlistKeys = snapshot.watchlist.map { it.mediaKey }.toSet()
 
-            snapshot.collection.forEach { entry ->
-                seenMediaKeys += entry.mediaKey
-                add(UnifiedLibraryEntry.Media(entry))
-            }
-
-            // Include any in-progress history items (e.g. Archive.org films) not yet in media_collection
-            snapshot.continueList.forEach { cw ->
-                if (seenMediaKeys.add(cw.item.mediaKey)) {
-                    add(
-                        UnifiedLibraryEntry.Media(
-                            MediaCollectionEntry(
-                                mediaKey = cw.item.mediaKey,
-                                exactId = cw.item.exactId,
-                                source = cw.item.source,
-                                category = MediaCollectionCategory.fromSource(cw.item.source),
-                                title = cw.item.title,
-                                subtitle = cw.item.subtitle,
-                                posterUrl = cw.item.posterUrl,
-                                backdropUrl = cw.item.backdropUrl,
-                                year = cw.item.year,
-                                rating = cw.item.rating,
-                                status = MediaCollectionStatus.WATCHING,
-                                lastWatchedSeason = cw.seasonNumber ?: 1,
-                                lastWatchedEpisode = cw.episodeNumber ?: 1,
-                                lastPositionMs = cw.positionMs,
-                                lastDurationMs = cw.durationMs,
-                                updatedAt = cw.lastWatchedAt,
-                            ),
-                        ),
-                    )
+            // Only include media_collection entries that are explicitly saved in watchlist
+            snapshot.collection
+                .filter { it.mediaKey in explicitWatchlistKeys }
+                .forEach { entry ->
+                    seenMediaKeys += entry.mediaKey
+                    add(UnifiedLibraryEntry.Media(entry))
                 }
-            }
 
-            // Include legacy watchlist entries if not yet mirrored in media_collection
+            // Include all explicitly saved watchlist items
             snapshot.watchlist.forEach { item ->
                 if (seenMediaKeys.add(item.mediaKey)) {
                     add(
@@ -225,6 +201,7 @@ class LibraryViewModel(
                 }
             }
 
+            // Explicit user-saved Anime My List entries only
             animeList.forEach { animeEntry ->
                 add(UnifiedLibraryEntry.Anime(animeEntry))
             }

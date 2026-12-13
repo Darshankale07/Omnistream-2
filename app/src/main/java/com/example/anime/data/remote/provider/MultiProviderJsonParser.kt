@@ -176,7 +176,12 @@ internal class MultiProviderJsonParser(moshi: Moshi) {
 
             val episodesList = extractEpisodesForTrack(rawValue, audioTrack)
             if (episodesList.isNotEmpty()) {
-                val parsed = parseEpisodeItems(episodesList, providerName, audioTrack)
+                val parsed = parseEpisodeItems(
+                    rawList = episodesList,
+                    providerName = providerName,
+                    audioTrack = audioTrack,
+                    bucketHasHindi = hasExplicitHindiBucket(rawValue),
+                )
                 if (parsed.isNotEmpty()) {
                     out.add(UpstreamEpisodeBucket(providerName, parsed))
                 }
@@ -196,7 +201,12 @@ internal class MultiProviderJsonParser(moshi: Moshi) {
             if (providerName.isNotEmpty()) {
                 val epItems = extractEpisodesForTrack(map, audioTrack)
                 if (epItems.isNotEmpty()) {
-                    val parsed = parseEpisodeItems(epItems, providerName, audioTrack)
+                    val parsed = parseEpisodeItems(
+                        rawList = epItems,
+                        providerName = providerName,
+                        audioTrack = audioTrack,
+                        bucketHasHindi = hasExplicitHindiBucket(map),
+                    )
                     if (parsed.isNotEmpty()) {
                         out.add(UpstreamEpisodeBucket(providerName, parsed))
                     }
@@ -213,22 +223,57 @@ internal class MultiProviderJsonParser(moshi: Moshi) {
                 val episodesField = node["episodes"]
                 when (episodesField) {
                     is List<*> -> episodesField
-                    is Map<*, *> -> (episodesField[trackKey] as? List<*>)
-                        ?: (if (audioTrack == AnimeAudioTrack.SUB) episodesField["sub"] as? List<*> else null)
-                        ?: emptyList<Any>()
-                    else -> (node[trackKey] as? List<*>) ?: emptyList<Any>()
+                    is Map<*, *> -> when (audioTrack) {
+                        AnimeAudioTrack.HINDI -> findHindiList(episodesField)
+                            ?: (episodesField["dub"] as? List<*>)
+                            ?: (episodesField["sub"] as? List<*>)
+                            ?: emptyList<Any>()
+                        AnimeAudioTrack.DUB -> (episodesField["dub"] as? List<*>)
+                            ?: emptyList<Any>()
+                        AnimeAudioTrack.SUB -> (episodesField[trackKey] as? List<*>)
+                            ?: (episodesField["sub"] as? List<*>)
+                            ?: emptyList<Any>()
+                    }
+                    else -> when (audioTrack) {
+                        AnimeAudioTrack.HINDI -> findHindiList(node)
+                            ?: (node["dub"] as? List<*>)
+                            ?: (node["sub"] as? List<*>)
+                            ?: emptyList<Any>()
+                        else -> (node[trackKey] as? List<*>) ?: emptyList<Any>()
+                    }
                 }
             }
             else -> emptyList<Any>()
         }
     }
 
+    private fun hasExplicitHindiBucket(node: Any?): Boolean {
+        val map = node as? Map<*, *> ?: return false
+        if (findHindiList(map)?.isNotEmpty() == true) return true
+        val episodesField = map["episodes"] as? Map<*, *> ?: return false
+        return findHindiList(episodesField)?.isNotEmpty() == true
+    }
+
+    private fun findHindiList(map: Map<*, *>): List<*>? {
+        for (key in HINDI_TRACK_KEYS) {
+            val found = map[key] as? List<*>
+            if (!found.isNullOrEmpty()) return found
+        }
+        return map.entries.firstOrNull { (k, v) ->
+            val key = k?.toString()?.trim()?.lowercase().orEmpty()
+            v is List<*> && v.isNotEmpty() && (key.contains("hindi") || key == "hi" || key == "hin")
+        }?.value as? List<*>
+    }
+
     private fun parseEpisodeItems(
         rawList: List<*>,
         providerName: String,
         audioTrack: AnimeAudioTrack,
+        bucketHasHindi: Boolean = false,
     ): List<AnimeEpisode> {
         val isDub = audioTrack == AnimeAudioTrack.DUB
+        val isHindi = audioTrack == AnimeAudioTrack.HINDI
+        val providerHintHindi = providerName.contains("hindi") || providerName.contains("india")
         return rawList.mapIndexedNotNull { idx, item ->
             val map = item as? Map<*, *> ?: return@mapIndexedNotNull null
             val number = (map["number"] as? Number)?.toInt()
@@ -243,6 +288,18 @@ internal class MultiProviderJsonParser(moshi: Moshi) {
                 (map["image"] ?: map["img"] ?: map["thumbnail"])?.toString(),
             )
             val isFiller = (map["isFiller"] as? Boolean) ?: (map["filler"] as? Boolean) ?: false
+            val langBlob = listOfNotNull(
+                map["languages"]?.toString(),
+                map["audio"]?.toString(),
+                map["dubLanguages"]?.toString(),
+            ).joinToString(" ").lowercase()
+            val hasHindiFlag = bucketHasHindi ||
+                providerHintHindi ||
+                (map["hasHindi"] as? Boolean == true) ||
+                (map["hasHindiDub"] as? Boolean == true) ||
+                (map["hindi"] as? Boolean == true) ||
+                langBlob.contains("hindi") ||
+                Regex("""\b(hi|hin)\b""").containsMatchIn(langBlob)
 
             AnimeEpisode(
                 episodeId = episodeId,
@@ -252,6 +309,7 @@ internal class MultiProviderJsonParser(moshi: Moshi) {
                 isFiller = isFiller,
                 hasSub = !isDub || (map["hasSub"] as? Boolean != false),
                 hasDub = isDub || (map["hasDub"] as? Boolean == true),
+                hasHindiDub = hasHindiFlag || (isHindi && bucketHasHindi),
             )
         }.sortedBy { it.number }
     }
@@ -272,5 +330,9 @@ internal class MultiProviderJsonParser(moshi: Moshi) {
         list.forEach { item ->
             if (item is Map<*, *>) dest.add(item)
         }
+    }
+
+    companion object {
+        private val HINDI_TRACK_KEYS = listOf("hindi", "hi", "hin", "hindi-dub", "dub-hi", "hindi_dub")
     }
 }

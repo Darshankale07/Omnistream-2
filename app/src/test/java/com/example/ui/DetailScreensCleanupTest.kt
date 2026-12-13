@@ -178,18 +178,18 @@ class DetailScreensCleanupTest {
 
         composeTestRule.onNodeWithText("Chronicle of Stars").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_play_button").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Watch Now").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Watch Ep 1").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_trailer_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_watchlist_button").assertIsDisplayed()
 
-        // Tapping Watch Now starts S1:E1
+        // Tapping Watch Ep 1 starts S1:E1
         composeTestRule.onNodeWithTag("details_play_button").performClick()
         composeTestRule.waitForIdle()
         assertEquals(1, playedEpisodes.size)
         assertEquals(1, playedEpisodes.first().second.seasonNumber)
         assertEquals(1, playedEpisodes.first().second.episodeNumber)
 
-        // Scroll to seasons/episodes section and verify every episode row has Play and Watched controls
+        // Scroll to seasons/episodes section and verify episode row has Play control and NO manual watched checkmark toggle
         composeTestRule.onNodeWithTag("details_content_list").performScrollToKey("details_tv_seasons")
         composeTestRule.waitUntil(timeoutMillis = 5_000) {
             composeTestRule.onAllNodesWithTag("tv_episode_play_s1_e1").fetchSemanticsNodes().isNotEmpty()
@@ -199,7 +199,7 @@ class DetailScreensCleanupTest {
         composeTestRule.onNodeWithTag("details_tv_seasons_section").assertIsDisplayed()
         composeTestRule.onNodeWithTag("tv_episode_s1_e1").assertIsDisplayed()
         composeTestRule.onNodeWithTag("tv_episode_play_s1_e1").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("tv_episode_watched_s1_e1").assertIsDisplayed()
+        assertTagDoesNotExist("tv_episode_watched_s1_e1")
 
         composeTestRule.onNodeWithTag("tv_episode_play_s1_e1").performClick()
         composeTestRule.waitForIdle()
@@ -387,23 +387,23 @@ class DetailScreensCleanupTest {
         }
         composeTestRule.waitForIdle()
 
-        // Primary Watch Now button + Secondary Watch Trailer button both visible
+        // Primary Watch Ep 1 button + compact horizontal action strip (My List, Trailer)
         composeTestRule.onNodeWithTag("details_play_button").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Watch Now").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Watch Ep 1").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("anime_watchlist_toggle_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("anime_watch_trailer_button").assertIsDisplayed()
 
-        // Tapping Watch Now launches Episode 1 in SUB mode
+        // Manual "+1 Episode Watched" card is completely gone
+        assertTagDoesNotExist("anime_increment_episode_button")
+        assertTextDoesNotExist("+1 Episode Watched")
+
+        // Tapping Watch Ep 1 launches Episode 1 in SUB mode
         composeTestRule.onNodeWithTag("details_play_button").performClick()
         composeTestRule.waitForIdle()
         assertEquals(1, launched.size)
         assertEquals(154587, launched.first().first)
         assertEquals(1, launched.first().second.number)
         assertEquals(AnimeAudioTrack.SUB, launched.first().third)
-
-        // Scroll to My List card and verify collection controls + "+1 Episode Watched" button
-        composeTestRule.onNodeWithTag("anime_detail_list").performScrollToKey("anime_collection_controls")
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("anime_increment_episode_button").assertIsDisplayed()
 
         // Scroll to Episodes section, toggle DUB, and click Episode 2 (metadata fallback 1..28)
         composeTestRule.onNodeWithTag("anime_detail_list").performScrollToKey("anime_episodes_section")

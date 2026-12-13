@@ -6,7 +6,9 @@ import com.example.core.FriendlyError
 import com.example.core.SecureSettingsStore
 import com.example.core.UrlSecurity
 import com.example.data.local.dao.CatalogCacheDao
+import com.example.data.local.dao.NetworkResponseCacheDao
 import com.example.data.local.entity.CachedCatalogEntity
+import com.squareup.moshi.Moshi
 import com.example.data.remote.MissingTmdbKeyException
 import com.example.data.remote.api.ArchiveApi
 import com.example.data.remote.api.IptvApi
@@ -66,11 +68,41 @@ class CatalogRepository(
     private val cinemetaRepository: CinemetaRepository? = null,
     private val imdbSuggestionRepository: ImdbSuggestionRepository? = null,
     private val deepMetadataHydrator: DeepMetadataHydrator? = null,
+    private val networkResponseCacheDao: NetworkResponseCacheDao? = null,
+    private val moshi: Moshi? = null,
     private val isTmdbConfigured: suspend () -> Boolean = { true },
 ) {
     fun observeHomeSection(section: HomeSection): Flow<List<MediaItem>> =
-        catalogCacheDao.observeSection(section.name).map { entities ->
+        observeCachedSectionKey(section.name)
+
+    fun observeCachedSectionKey(sectionKey: String): Flow<List<MediaItem>> =
+        catalogCacheDao.observeSection(sectionKey).map { entities ->
             entities.mapNotNull { it.toDomainOrNull() }
+        }
+
+    suspend fun cacheSectionByKey(sectionKey: String, items: List<MediaItem>) =
+        withContext(Dispatchers.IO) {
+            if (items.isEmpty()) return@withContext
+            val now = System.currentTimeMillis()
+            val entities = items.mapIndexed { index, item ->
+                CachedCatalogEntity(
+                    section = sectionKey,
+                    mediaKey = item.mediaKey,
+                    exactId = item.exactId,
+                    source = item.source.name,
+                    title = item.title,
+                    subtitle = item.subtitle,
+                    overview = item.overview,
+                    posterUrl = item.posterUrl,
+                    backdropUrl = item.backdropUrl,
+                    year = item.year,
+                    rating = item.rating,
+                    durationSeconds = item.durationSeconds,
+                    sortOrder = index,
+                    cachedAt = now,
+                )
+            }
+            catalogCacheDao.replaceSection(sectionKey, entities)
         }
 
     fun observeCachedItemCount(): Flow<Int> = catalogCacheDao.observeCount()
@@ -112,15 +144,22 @@ class CatalogRepository(
     suspend fun refreshLiveTvChannels(
         languageFilter: IptvLanguageFilter = IptvLanguageFilter.ALL,
     ): RepoResult<List<MediaItem>> = withContext(Dispatchers.IO) {
+        val cacheKey = "live_tv:${languageFilter.name}"
         try {
             val items = fetchIptvLiveChannels(languageFilter)
             if (languageFilter == IptvLanguageFilter.ALL) {
                 cacheSection(HomeSection.LIVE_TV, items)
             }
+            CatalogRoomCacheCodec.saveMediaList(networkResponseCacheDao, cacheKey, "LIVE_TV", items)
             RepoResult.Success(items)
         } catch (e: Exception) {
             AppLogger.w("CatalogRepository", "Error refreshing Live TV ($languageFilter)", e)
-            RepoResult.Error(FriendlyError.NETWORK)
+            val cached = CatalogRoomCacheCodec.readMediaList(networkResponseCacheDao, cacheKey)
+            if (!cached.isNullOrEmpty()) {
+                RepoResult.Success(cached)
+            } else {
+                RepoResult.Error(FriendlyError.NETWORK)
+            }
         }
     }
 
@@ -129,6 +168,7 @@ class CatalogRepository(
         language: LanguageFilterOption = LanguageFilterOption.ALL,
         genre: GenreFilterOption = GenreFilterOption.ALL,
     ): RepoResult<List<MediaItem>> = withContext(Dispatchers.IO) {
+        val cacheKey = "discover:${category.name}:${language.name}:${genre.name}"
         try {
             val tmdbReady = isTmdbConfigured()
             val items = when (category) {
@@ -136,7 +176,13 @@ class CatalogRepository(
                 SearchCategory.TV -> discoverTvKeylessFirst(language, genre, tmdbReady)
                 SearchCategory.FREE -> fetchArchiveFreeMovies()
             }
-            RepoResult.Success(items)
+            if (items.isNotEmpty()) {
+                CatalogRoomCacheCodec.saveMediaList(networkResponseCacheDao, cacheKey, "DISCOVER", items)
+                RepoResult.Success(items)
+            } else {
+                val cached = CatalogRoomCacheCodec.readMediaList(networkResponseCacheDao, cacheKey)
+                RepoResult.Success(cached ?: emptyList())
+            }
         } catch (_: MissingTmdbKeyException) {
             val fallback = when (category) {
                 SearchCategory.MOVIES -> cinemetaRepository?.getTopMovies(24).orEmpty()
@@ -145,10 +191,21 @@ class CatalogRepository(
                 }
                 SearchCategory.FREE -> emptyList()
             }
-            if (fallback.isNotEmpty()) RepoResult.Success(fallback) else RepoResult.MissingTmdbKey
+            if (fallback.isNotEmpty()) {
+                CatalogRoomCacheCodec.saveMediaList(networkResponseCacheDao, cacheKey, "DISCOVER", fallback)
+                RepoResult.Success(fallback)
+            } else {
+                val cached = CatalogRoomCacheCodec.readMediaList(networkResponseCacheDao, cacheKey)
+                if (!cached.isNullOrEmpty()) RepoResult.Success(cached) else RepoResult.MissingTmdbKey
+            }
         } catch (e: Exception) {
             AppLogger.w("CatalogRepository", "Error discovering $category ($language, $genre)", e)
-            RepoResult.Error(FriendlyError.NETWORK)
+            val cached = CatalogRoomCacheCodec.readMediaList(networkResponseCacheDao, cacheKey)
+            if (!cached.isNullOrEmpty()) {
+                RepoResult.Success(cached)
+            } else {
+                RepoResult.Error(FriendlyError.NETWORK)
+            }
         }
     }
 
@@ -167,26 +224,44 @@ class CatalogRepository(
             }
         }
 
+        val cacheKey = "search:${category.name}:${language.name}:${genre.name}:${query.lowercase(Locale.US)}"
         try {
             val items = when (category) {
                 SearchCategory.MOVIES -> searchMoviesKeylessFirst(query, language, genre)
                 SearchCategory.TV -> searchTvKeylessFirst(query, language, genre)
                 SearchCategory.FREE -> searchArchiveMovies(query)
             }
-            RepoResult.Success(items)
+            if (items.isNotEmpty()) {
+                CatalogRoomCacheCodec.saveMediaList(networkResponseCacheDao, cacheKey, "SEARCH", items)
+                RepoResult.Success(items)
+            } else {
+                val cached = CatalogRoomCacheCodec.readMediaList(networkResponseCacheDao, cacheKey)
+                RepoResult.Success(cached ?: emptyList())
+            }
         } catch (_: MissingTmdbKeyException) {
-            RepoResult.MissingTmdbKey
+            val cached = CatalogRoomCacheCodec.readMediaList(networkResponseCacheDao, cacheKey)
+            if (!cached.isNullOrEmpty()) RepoResult.Success(cached) else RepoResult.MissingTmdbKey
         } catch (e: HttpException) {
             AppLogger.w("CatalogRepository", "HTTP ${e.code()} searching $category")
-            val friendly = if (e.code() == 401 || e.code() == 403) {
-                FriendlyError.TMDB_KEY_INVALID
+            val cached = CatalogRoomCacheCodec.readMediaList(networkResponseCacheDao, cacheKey)
+            if (!cached.isNullOrEmpty()) {
+                RepoResult.Success(cached)
             } else {
-                FriendlyError.NETWORK
+                val friendly = if (e.code() == 401 || e.code() == 403) {
+                    FriendlyError.TMDB_KEY_INVALID
+                } else {
+                    FriendlyError.NETWORK
+                }
+                RepoResult.Error(friendly)
             }
-            RepoResult.Error(friendly)
         } catch (e: Exception) {
             AppLogger.w("CatalogRepository", "Error searching $category", e)
-            RepoResult.Error(FriendlyError.NETWORK)
+            val cached = CatalogRoomCacheCodec.readMediaList(networkResponseCacheDao, cacheKey)
+            if (!cached.isNullOrEmpty()) {
+                RepoResult.Success(cached)
+            } else {
+                RepoResult.Error(FriendlyError.NETWORK)
+            }
         }
     }
 
@@ -196,8 +271,9 @@ class CatalogRepository(
         seasonNumber: Int,
     ): RepoResult<List<TvEpisode>> = withContext(Dispatchers.IO) {
         val safeSeason = seasonNumber.coerceAtLeast(1)
+        val cacheKey = "season:${source.name}:$exactId:$safeSeason"
         try {
-            when (source) {
+            val result = when (source) {
                 MediaSource.CINEMETA_SERIES -> {
                     val repo = cinemetaRepository
                     val fromCinemeta = repo?.getSeasonEpisodes(exactId, safeSeason).orEmpty()
@@ -251,9 +327,18 @@ class CatalogRepository(
 
                 else -> RepoResult.Success(emptyList())
             }
+            if (result is RepoResult.Success && result.data.isNotEmpty()) {
+                CatalogRoomCacheCodec.saveEpisodes(networkResponseCacheDao, cacheKey, result.data)
+            }
+            result
         } catch (e: Exception) {
             AppLogger.w("CatalogRepository", "Failed loading season $safeSeason for $source:$exactId", e)
-            RepoResult.Error(FriendlyError.NETWORK)
+            val cached = CatalogRoomCacheCodec.readEpisodes(networkResponseCacheDao, cacheKey)
+            if (!cached.isNullOrEmpty()) {
+                RepoResult.Success(cached)
+            } else {
+                RepoResult.Error(FriendlyError.NETWORK)
+            }
         }
     }
 
@@ -262,8 +347,9 @@ class CatalogRepository(
         exactId: String,
     ): RepoResult<MediaDetails> = withContext(Dispatchers.IO) {
         val preferredRegion = watchRegionProvider()
+        val detailCacheKey = "details:${source.name}:$exactId"
         try {
-            when (source) {
+            val result: RepoResult<MediaDetails> = when (source) {
                 MediaSource.CINEMETA_MOVIE,
                 MediaSource.CINEMETA_SERIES,
                 -> {
@@ -622,23 +708,38 @@ class CatalogRepository(
 
                 MediaSource.ANIME -> RepoResult.Error(FriendlyError.NETWORK)
             }
+            if (result is RepoResult.Success) {
+                CatalogRoomCacheCodec.saveDetails(networkResponseCacheDao, detailCacheKey, result.data)
+            }
+            result
         } catch (_: MissingTmdbKeyException) {
-            RepoResult.MissingTmdbKey
+            val cachedDetail = CatalogRoomCacheCodec.readDetails(networkResponseCacheDao, detailCacheKey)
+            if (cachedDetail != null) RepoResult.Success(cachedDetail) else RepoResult.MissingTmdbKey
         } catch (e: HttpException) {
             AppLogger.w("CatalogRepository", "HTTP ${e.code()} loading details $source:$exactId")
-            val friendly = if (e.code() == 401 || e.code() == 403) {
-                FriendlyError.TMDB_KEY_INVALID
+            val cachedDetail = CatalogRoomCacheCodec.readDetails(networkResponseCacheDao, detailCacheKey)
+            if (cachedDetail != null) {
+                RepoResult.Success(cachedDetail)
             } else {
-                FriendlyError.NETWORK
+                val friendly = if (e.code() == 401 || e.code() == 403) {
+                    FriendlyError.TMDB_KEY_INVALID
+                } else {
+                    FriendlyError.NETWORK
+                }
+                RepoResult.Error(friendly)
             }
-            RepoResult.Error(friendly)
         } catch (e: Exception) {
             AppLogger.w("CatalogRepository", "Error loading details $source:$exactId", e)
-            val cached = getCachedItem(source, exactId)
-            if (cached != null) {
-                RepoResult.Success(MediaDetails(item = cached))
+            val cachedDetail = CatalogRoomCacheCodec.readDetails(networkResponseCacheDao, detailCacheKey)
+            if (cachedDetail != null) {
+                RepoResult.Success(cachedDetail)
             } else {
-                RepoResult.Error(FriendlyError.NETWORK)
+                val cached = getCachedItem(source, exactId)
+                if (cached != null) {
+                    RepoResult.Success(MediaDetails(item = cached))
+                } else {
+                    RepoResult.Error(FriendlyError.NETWORK)
+                }
             }
         }
     }
@@ -710,6 +811,7 @@ class CatalogRepository(
 
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         catalogCacheDao.clearAll()
+        networkResponseCacheDao?.clearAll()
         playbackResolver.clearIptvMemoryCache()
     }
 

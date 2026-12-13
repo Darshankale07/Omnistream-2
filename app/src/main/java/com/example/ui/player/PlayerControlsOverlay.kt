@@ -3,9 +3,11 @@ package com.example.ui.player
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,10 +35,8 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -56,9 +58,62 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.anime.domain.model.AnimeEpisode
 import com.example.core.DurationUtils
+import com.example.data.remote.subtitles.SkipSegmentType
 import com.example.domain.model.MediaItem
 import com.example.domain.model.TvEpisode
 import com.example.ui.theme.OmniIcons
+
+/**
+ * Formats a clean JioHotstar-style top bar title & episode indicator (`Show Name • S1 E12`).
+ */
+internal fun formatPlayerHeaderTitle(state: PlayerUiState): String {
+    val cleanBase = state.baseTitle.ifBlank { state.title }.trim()
+    val season = state.seasonNumber
+    val episode = state.episodeNumber
+    return when {
+        state.isSeries && season != null && episode != null -> "$cleanBase • S$season E$episode"
+        state.isAnime && episode != null -> {
+            val s = season ?: 1
+            "$cleanBase • S$s E$episode"
+        }
+        cleanBase.isNotBlank() -> cleanBase
+        else -> state.title
+    }
+}
+
+/**
+ * Smart visibility rule for the floating `Skip Intro` pill:
+ * Shown ONLY while playback is inside an active INTRO/RECAP segment, or (for episodic titles
+ * without external skip timestamps) during the standard intro window (5s..120s).
+ */
+internal fun shouldShowSkipIntroPill(state: PlayerUiState): Boolean {
+    if (state.isLive || state.durationMs <= 0L) return false
+    val introOrRecap = state.skipSegments.filter {
+        it.type == SkipSegmentType.INTRO || it.type == SkipSegmentType.RECAP
+    }
+    if (introOrRecap.isNotEmpty()) {
+        return introOrRecap.any { seg ->
+            state.currentPositionMs in seg.startMs..seg.endMs
+        }
+    }
+    val isEpisodic = state.isSeries || state.isAnime || state.episodeNumber != null
+    return isEpisodic && state.currentPositionMs in 5_000L..120_000L
+}
+
+/**
+ * Smart visibility rule for the floating `Next Episode` pill:
+ * Shown ONLY when a next episode exists and playback has entered an OUTRO segment
+ * or reached the final 90 seconds of the current episode.
+ */
+internal fun shouldShowNextEpisodePill(state: PlayerUiState): Boolean {
+    if (state.isLive || !state.hasNextEpisode || state.durationMs <= 0L) return false
+    val outro = state.skipSegments.firstOrNull { it.type == SkipSegmentType.OUTRO }
+    if (outro != null && state.currentPositionMs >= outro.startMs) {
+        return true
+    }
+    val remainingMs = (state.durationMs - state.currentPositionMs).coerceAtLeast(0L)
+    return remainingMs in 0L..90_000L
+}
 
 @Composable
 internal fun PlayerControlsOverlay(
@@ -80,24 +135,33 @@ internal fun PlayerControlsOverlay(
     onLockScreen: () -> Unit,
     onEnterPip: () -> Unit,
     onToggleFullscreen: () -> Unit,
+    onOpenCast: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
 ) {
+    val headerTitle = remember(state.baseTitle, state.title, state.isSeries, state.isAnime, state.seasonNumber, state.episodeNumber) {
+        formatPlayerHeaderTitle(state)
+    }
+    val showSkipIntro = shouldShowSkipIntroPill(state)
+    val showNextEpisode = shouldShowNextEpisodePill(state)
+    val remainingMs = if (state.durationMs > 0L) (state.durationMs - state.currentPositionMs).coerceAtLeast(0L) else 0L
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xCC000000),
-                        Color(0x22000000),
-                        Color(0x22000000),
-                        Color(0xDD000000),
+                        Color(0xD607070F),
+                        Color(0x2807070F),
+                        Color(0x2807070F),
+                        Color(0xE607070F),
                     ),
                 ),
             )
             .safeDrawingPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {
-        // Top bar
+        // Top Bar: Back (left), clean Title & Episode indicator, Cast + Settings (top right)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -118,71 +182,30 @@ internal fun PlayerControlsOverlay(
             }
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = state.title,
+                text = headerTitle,
                 style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = Color.White,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("player_header_title"),
             )
-            if (state.supportsServerSwitch) {
-                Surface(
-                    onClick = onOpenSwitchServer,
-                    color = Color(0x99141A26),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp)
-                        .testTag("player_switch_server_button"),
-                ) {
-                    Text(
-                        text = state.activeServerDisplayName ?: stringResource(R.string.player_switch_server),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
-                }
-            }
-            if (state.hasEpisodesDrawer) {
-                TextButton(
-                    onClick = onOpenEpisodesDrawer,
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("player_episodes_drawer_button"),
-                ) {
-                    Text(
-                        text = stringResource(R.string.player_episodes_drawer_title),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White,
-                    )
-                }
-            }
             if (state.isLive) {
                 Surface(
-                    color = MaterialTheme.colorScheme.tertiary,
+                    color = Color(0xFFE11D48),
                     shape = RoundedCornerShape(6.dp),
                     modifier = Modifier.padding(horizontal = 6.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.player_live_badge),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onTertiary,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
-            }
-            IconButton(
-                onClick = onLockScreen,
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("player_lock_screen_button"),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Lock,
-                    contentDescription = stringResource(R.string.player_lock_screen_cd),
-                    tint = Color.White,
-                )
             }
             if (canUsePip) {
                 IconButton(
@@ -198,34 +221,61 @@ internal fun PlayerControlsOverlay(
                     )
                 }
             }
+            IconButton(
+                onClick = onOpenCast,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("player_cast_button"),
+            ) {
+                Icon(
+                    imageVector = OmniIcons.Cast,
+                    contentDescription = stringResource(R.string.player_cast_title),
+                    tint = if (state.lanCastUrl != null) Color(0xFF8B5CF6) else Color.White,
+                )
+            }
+            IconButton(
+                onClick = onOpenSettings,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("fullscreen_more_options_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = stringResource(R.string.player_more_options_title),
+                    tint = Color.White,
+                )
+            }
         }
 
-        // Center playback buttons
+        // Center Controls: -10s Rewind | Crisp Play/Pause | +10s Forward
         Row(
             modifier = Modifier.align(Alignment.Center),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(28.dp),
+            horizontalArrangement = Arrangement.spacedBy(32.dp),
         ) {
             if (!state.isLive) {
                 IconButton(
                     onClick = onRewind,
                     modifier = Modifier
                         .size(56.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x4D000000))
                         .testTag("player_rewind_button"),
                 ) {
                     Icon(
                         imageVector = OmniIcons.Replay10,
                         contentDescription = stringResource(R.string.player_rewind_cd),
                         tint = Color.White,
-                        modifier = Modifier.size(34.dp),
+                        modifier = Modifier.size(32.dp),
                     )
                 }
             }
 
             Surface(
-                color = MaterialTheme.colorScheme.primary,
+                color = Color(0xCC0E0E1A),
                 shape = CircleShape,
-                modifier = Modifier.size(64.dp),
+                border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.25f)),
+                modifier = Modifier.size(68.dp),
             ) {
                 IconButton(
                     onClick = onTogglePlayPause,
@@ -238,8 +288,8 @@ internal fun PlayerControlsOverlay(
                         contentDescription = stringResource(
                             if (state.isPlaying) R.string.player_pause_cd else R.string.player_play_cd,
                         ),
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(36.dp),
+                        tint = Color.White,
+                        modifier = Modifier.size(38.dp),
                     )
                 }
             }
@@ -249,56 +299,79 @@ internal fun PlayerControlsOverlay(
                     onClick = onForward,
                     modifier = Modifier
                         .size(56.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x4D000000))
                         .testTag("player_forward_button"),
                 ) {
                     Icon(
                         imageVector = OmniIcons.Forward10,
                         contentDescription = stringResource(R.string.player_forward_cd),
                         tint = Color.White,
-                        modifier = Modifier.size(34.dp),
+                        modifier = Modifier.size(32.dp),
                     )
                 }
             }
         }
 
-        // Bottom Controls
+        // Bottom Bar: Smart Action Pills + Seekbar + Time + Single Clean Row of Quick-Access Buttons
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (!state.isLive) {
+            if (showSkipIntro || showNextEpisode) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp),
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedButton(
-                        onClick = onSkipIntro,
-                        modifier = Modifier
-                            .height(40.dp)
-                            .testTag("player_skip_intro_button"),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.player_skip_intro),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                        )
+                    if (showSkipIntro) {
+                        Surface(
+                            onClick = onSkipIntro,
+                            color = Color(0xCC0E0E1A),
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .height(40.dp)
+                                .testTag("player_skip_intro_button"),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.player_skip_intro),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
                     }
-                    if (state.hasNextEpisode) {
+                    if (showNextEpisode) {
                         Spacer(modifier = Modifier.width(8.dp))
-                        OutlinedButton(
+                        Surface(
                             onClick = onNextEpisode,
+                            color = Color(0xFF6C5CE7),
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier
                                 .height(40.dp)
                                 .testTag("player_next_episode_button"),
                         ) {
-                            Text(
-                                text = stringResource(R.string.player_next_episode),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.player_next_episode),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                )
+                            }
                         }
                     }
                 }
@@ -312,87 +385,105 @@ internal fun PlayerControlsOverlay(
                     onSeekTo = onSeekTo,
                     skipSegments = state.skipSegments,
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = DurationUtils.formatDurationMs(state.currentPositionMs),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White,
+                        modifier = Modifier.testTag("player_time_current"),
+                    )
+                    Text(
+                        text = "-${DurationUtils.formatDurationMs(remainingMs)} / ${DurationUtils.formatDurationMs(state.durationMs)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White.copy(alpha = 0.8f),
+                        modifier = Modifier.testTag("player_time_remaining"),
+                    )
+                }
+            } else if (state.isLive) {
+                Text(
+                    text = "Live Stream",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color(0xFF8B5CF6),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
             }
 
+            // Single clean row of quick-access buttons:
+            // Quality | Audio & Subtitles | Episodes | Speed | Lock Screen | Fit / Fullscreen
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(top = 2.dp)
+                    .testTag("player_bottom_quick_actions_row"),
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (!state.isLive) {
-                    Text(
-                        text = "${DurationUtils.formatDurationMs(state.currentPositionMs)} / ${
-                            DurationUtils.formatDurationMs(state.durationMs)
-                        }",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (!state.isLive) {
+                        QuickPlayerActionChip(
+                            icon = OmniIcons.HighQuality,
+                            label = state.selectedQualityLabel,
+                            onClick = onOpenQuality,
+                            tag = "player_quality_button",
+                        )
+                    }
+                    QuickPlayerActionChip(
+                        icon = OmniIcons.Subtitles,
+                        label = "Audio & Subtitles",
+                        highlighted = state.selectedSubtitleLabel != null || state.activeAudioVariantId != null,
+                        onClick = onOpenAudioSubtitles,
+                        tag = "player_subtitles_button",
                     )
-                } else {
-                    Text(
-                        text = "Live Stream",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.secondary,
+                    if (state.hasEpisodesDrawer) {
+                        QuickPlayerActionChip(
+                            icon = Icons.Filled.PlayArrow,
+                            label = stringResource(R.string.player_episodes_drawer_title),
+                            onClick = onOpenEpisodesDrawer,
+                            tag = "player_episodes_drawer_button",
+                        )
+                    }
+                    if (!state.isLive) {
+                        QuickPlayerActionChip(
+                            icon = OmniIcons.Speed,
+                            label = PlayerSettingsCatalog.formatSpeedLabel(state.playbackSpeed),
+                            highlighted = state.playbackSpeed != 1.0f,
+                            onClick = onOpenSpeed,
+                            tag = "player_speed_button",
+                        )
+                    }
+                    QuickPlayerActionChip(
+                        icon = Icons.Filled.Lock,
+                        label = "Lock",
+                        onClick = onLockScreen,
+                        tag = "player_lock_screen_button",
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (!state.isLive) {
-                        TextButton(
-                            onClick = onOpenQuality,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("player_quality_button"),
-                        ) {
-                            Text(
-                                text = state.selectedQualityLabel,
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
-                        TextButton(
-                            onClick = onOpenSpeed,
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("player_speed_button"),
-                        ) {
-                            Text(
-                                text = "${state.playbackSpeed}x",
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
-                    }
-
-                    TextButton(
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    QuickPlayerActionChip(
+                        icon = OmniIcons.Fullscreen,
+                        label = when (state.aspectRatioMode) {
+                            OttAspectRatioMode.FIT -> "Fit"
+                            OttAspectRatioMode.FILL -> "Zoom"
+                            else -> "Fill"
+                        },
                         onClick = onCycleAspectRatio,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("player_aspect_ratio_button"),
-                    ) {
-                        Text(
-                            text = state.aspectRatioMode.label,
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onOpenAudioSubtitles,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("player_subtitles_button"),
-                    ) {
-                        Icon(
-                            imageVector = OmniIcons.Subtitles,
-                            contentDescription = stringResource(R.string.player_audio_subtitles_title),
-                            tint = if (state.selectedSubtitleLabel != null || state.activeAudioVariantId != null) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                Color.White
-                            },
-                        )
-                    }
-
+                        tag = "player_fit_button",
+                    )
                     IconButton(
                         onClick = onToggleFullscreen,
                         modifier = Modifier
@@ -412,6 +503,44 @@ internal fun PlayerControlsOverlay(
 }
 
 @Composable
+private fun QuickPlayerActionChip(
+    icon: ImageVector,
+    label: String,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+    tag: String,
+) {
+    Surface(
+        onClick = onClick,
+        color = if (highlighted) Color(0x3D6C5CE7) else Color.Transparent,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .height(44.dp)
+            .testTag(tag),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (highlighted) Color(0xFFA78BFA) else Color.White,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
 internal fun CompactPortraitPlayerHud(
     state: PlayerUiState,
     onMinimize: () -> Unit,
@@ -421,24 +550,29 @@ internal fun CompactPortraitPlayerHud(
     onSeekTo: (Long) -> Unit,
     onOpenQuality: () -> Unit,
     onOpenSpeed: () -> Unit,
+    onOpenCast: () -> Unit = {},
     onOpenMoreOptions: () -> Unit,
     onEnterFullscreen: () -> Unit,
 ) {
+    val headerTitle = remember(state.baseTitle, state.title, state.isSeries, state.isAnime, state.seasonNumber, state.episodeNumber) {
+        formatPlayerHeaderTitle(state)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color(0xAA000000), Color.Transparent, Color(0xCC000000)),
+                    colors = listOf(Color(0xCC07070F), Color.Transparent, Color(0xDD07070F)),
                 ),
             ),
     ) {
+        // Top bar: Minimize, clean title/ep, Cast + Settings
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
                 .padding(horizontal = 4.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(
@@ -453,40 +587,42 @@ internal fun CompactPortraitPlayerHud(
                     tint = Color.White,
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (!state.isLive) {
-                    TextButton(
-                        onClick = onOpenQuality,
-                        modifier = Modifier
-                            .height(44.dp)
-                            .testTag("portrait_player_quality_button"),
-                    ) {
-                        Text(
-                            text = state.selectedQualityLabel,
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenSpeed,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .testTag("portrait_player_speed_button"),
-                    ) {
-                        Icon(OmniIcons.Speed, contentDescription = stringResource(R.string.player_speed_title), tint = Color.White)
-                    }
-                }
-                IconButton(
-                    onClick = onOpenMoreOptions,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .testTag("portrait_player_settings_button"),
-                ) {
-                    Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.player_more_options_title), tint = Color.White)
-                }
+            Text(
+                text = headerTitle,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(
+                onClick = onOpenCast,
+                modifier = Modifier
+                    .size(44.dp)
+                    .testTag("portrait_player_cast_button"),
+            ) {
+                Icon(
+                    imageVector = OmniIcons.Cast,
+                    contentDescription = stringResource(R.string.player_cast_title),
+                    tint = if (state.lanCastUrl != null) Color(0xFF8B5CF6) else Color.White,
+                )
+            }
+            IconButton(
+                onClick = onOpenMoreOptions,
+                modifier = Modifier
+                    .size(44.dp)
+                    .testTag("portrait_player_settings_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = stringResource(R.string.player_more_options_title),
+                    tint = Color.White,
+                )
             }
         }
 
+        // Center Controls: -10s | Play/Pause | +10s
         Row(
             modifier = Modifier.align(Alignment.Center),
             horizontalArrangement = Arrangement.spacedBy(24.dp),
@@ -507,7 +643,7 @@ internal fun CompactPortraitPlayerHud(
                 modifier = Modifier
                     .size(56.dp)
                     .clip(CircleShape)
-                    .background(Color(0x99000000))
+                    .background(Color(0xA60E0E1A))
                     .testTag("portrait_player_play_pause_button"),
             ) {
                 Icon(
@@ -529,6 +665,7 @@ internal fun CompactPortraitPlayerHud(
             }
         }
 
+        // Bottom Bar: Seekbar + Time + Fullscreen toggle
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -538,6 +675,11 @@ internal fun CompactPortraitPlayerHud(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (!state.isLive && state.durationMs > 0L) {
+                Text(
+                    text = DurationUtils.formatDurationMs(state.currentPositionMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                )
                 OttScrubBar(
                     positionMs = state.currentPositionMs,
                     bufferedPositionMs = state.bufferedPositionMs,
@@ -545,6 +687,11 @@ internal fun CompactPortraitPlayerHud(
                     onSeekTo = onSeekTo,
                     skipSegments = state.skipSegments,
                     modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = DurationUtils.formatDurationMs(state.durationMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.8f),
                 )
             } else {
                 Spacer(modifier = Modifier.weight(1f))
@@ -630,7 +777,7 @@ internal fun FullscreenRightSideDrawer(
     var activeTab by remember { mutableStateOf(0) }
 
     Surface(
-        color = Color(0xEB0C1018),
+        color = Color(0xEB0E0E1A),
         shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp),
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
         modifier = Modifier
@@ -652,7 +799,7 @@ internal fun FullscreenRightSideDrawer(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(selected = activeTab == 0, onClick = { activeTab = 0 }, label = { Text("Episodes") })
                     FilterChip(selected = activeTab == 1, onClick = { activeTab = 1 }, label = { Text("Up Next") })
-                    FilterChip(selected = activeTab == 2, onClick = { activeTab = 2 }, label = { Text("Source") })
+                    FilterChip(selected = activeTab == 2, onClick = { activeTab = 2 }, label = { Text("Server") })
                 }
                 IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
@@ -660,8 +807,11 @@ internal fun FullscreenRightSideDrawer(
             }
 
             if (activeTab == 0 && state.isSeries && state.availableSeasons.size > 1) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    state.availableSeasons.take(5).forEach { seasonNum ->
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    state.availableSeasons.forEach { seasonNum ->
                         FilterChip(
                             selected = seasonNum == state.seasonNumber,
                             onClick = { onSelectSeason(seasonNum) },
@@ -674,6 +824,7 @@ internal fun FullscreenRightSideDrawer(
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(bottom = 12.dp),
             ) {
                 when (activeTab) {
                     0 -> {
@@ -684,13 +835,13 @@ internal fun FullscreenRightSideDrawer(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(if (current) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
+                                        .background(if (current) Color(0x406C5CE7) else Color.White.copy(alpha = 0.06f))
                                         .clickable { onSelectSeriesEpisode(ep) }
                                         .padding(10.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text("E${ep.episodeNumber}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                    Text("E${ep.episodeNumber}", color = Color(0xFF8B5CF6), fontWeight = FontWeight.Bold)
                                     Text(ep.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
@@ -701,12 +852,12 @@ internal fun FullscreenRightSideDrawer(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(if (current) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
+                                        .background(if (current) Color(0x406C5CE7) else Color.White.copy(alpha = 0.06f))
                                         .clickable { onSelectAnimeEpisode(ep) }
                                         .padding(10.dp),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text("Ep ${ep.number}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                    Text("Ep ${ep.number}", color = Color(0xFF8B5CF6), fontWeight = FontWeight.Bold)
                                     Text(ep.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
@@ -726,7 +877,7 @@ internal fun FullscreenRightSideDrawer(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(item.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Color(0xFF8B5CF6))
                             }
                         }
                     }
@@ -738,7 +889,7 @@ internal fun FullscreenRightSideDrawer(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
+                                    .background(if (isActive) Color(0x406C5CE7) else Color.White.copy(alpha = 0.06f))
                                     .clickable { onSwitchServer(srv.id, srv.displayName) }
                                     .padding(10.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -746,7 +897,7 @@ internal fun FullscreenRightSideDrawer(
                             ) {
                                 Text(srv.displayName, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (isActive) {
-                                    Icon(Icons.Filled.Check, contentDescription = "Active", tint = MaterialTheme.colorScheme.primary)
+                                    Icon(Icons.Filled.Check, contentDescription = "Active", tint = Color(0xFF8B5CF6))
                                 }
                             }
                         }
