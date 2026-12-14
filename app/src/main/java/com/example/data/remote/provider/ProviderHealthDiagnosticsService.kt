@@ -6,6 +6,8 @@ import com.example.anime.data.remote.config.RemoteProviderConfigRepository
 import com.example.anime.data.remote.config.ResolvedFilterRules
 import com.example.anime.data.remote.config.ResolvedProviderDefaults
 import com.example.core.UrlSecurity
+import com.example.domain.model.AudioLanguagePreference
+import com.example.domain.model.MediaSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -99,6 +101,33 @@ data class ProviderHealthReport(
             it.category == ProviderHealthCategory.STREMIO_ADDON ||
                 it.category == ProviderHealthCategory.ON_DEVICE_EXTRACTOR
         }
+}
+
+data class ProviderStreamResolutionRow(
+    val providerId: String,
+    val providerName: String,
+    val category: ProviderHealthCategory,
+    val queriedTargets: List<String>,
+    val rawCandidatesCount: Int,
+    val verifiedPlayableCount: Int,
+    val latencyMs: Long,
+    val sampleStreamSummary: String? = null,
+    val failureReason: String? = null,
+)
+
+data class StreamResolutionDiagnosticReport(
+    val testQuerySummary: String,
+    val testedAtMs: Long,
+    val rows: List<ProviderStreamResolutionRow>,
+) {
+    val totalRawCandidates: Int
+        get() = rows.sumOf { it.rawCandidatesCount }
+
+    val totalVerifiedPlayable: Int
+        get() = rows.sumOf { it.verifiedPlayableCount }
+
+    val passingProviderCount: Int
+        get() = rows.count { it.verifiedPlayableCount > 0 }
 }
 
 /**
@@ -788,7 +817,304 @@ class ProviderHealthDiagnosticsService(
         )
     }
 
+    /**
+     * Runs a live end-to-end stream resolution test across active Stremio addons and
+     * on-device extractors against known Movie, Series, and Anime IDs, probing raw candidates
+     * with [streamVerifier] and reporting raw candidate counts vs. verified playable counts
+     * along with the exact failure reason whenever zero candidates pass.
+     */
+    suspend fun runStreamResolutionDiagnostic(
+        stremioAddons: List<StremioAddonProvider>,
+        onDeviceExtractors: List<StreamProvider>,
+        streamVerifier: StreamCandidateVerifier,
+        testQueries: List<StreamQuery> = DEFAULT_STREAM_TEST_QUERIES,
+    ): StreamResolutionDiagnosticReport = withContext(Dispatchers.IO) {
+        val config = runCatching { remoteProviderConfigRepository.getResolvedConfig() }.getOrNull()
+        val perProviderTimeoutMs = (config?.defaults?.probeTimeoutMs ?: 6_000L).coerceIn(4_500L, 10_000L)
+        val movieQuery = testQueries.firstOrNull { !it.source.isSeries && it.source != MediaSource.ANIME }
+            ?: testQueries.first()
+        val seriesQuery = testQueries.firstOrNull { it.source.isSeries && it.source != MediaSource.ANIME }
+            ?: movieQuery
+        val animeQuery = testQueries.firstOrNull { it.source == MediaSource.ANIME }
+            ?: seriesQuery
+
+        val rows = coroutineScope {
+            val addonJobs = stremioAddons.map { addon ->
+                async {
+                    diagnoseStremioStreamResolution(
+                        addon = addon,
+                        movieQuery = movieQuery,
+                        seriesQuery = seriesQuery,
+                        animeQuery = animeQuery,
+                        streamVerifier = streamVerifier,
+                        timeoutMs = perProviderTimeoutMs,
+                    )
+                }
+            }
+            val extractorJobs = onDeviceExtractors.map { extractor ->
+                async {
+                    val chosenQuery = when (extractor) {
+                        is HindiAnimeSiteExtractor,
+                        is OnDeviceAnimeMirrorProvider,
+                        -> animeQuery
+                        else -> movieQuery
+                    }
+                    diagnoseExtractorStreamResolution(
+                        extractor = extractor,
+                        query = chosenQuery,
+                        streamVerifier = streamVerifier,
+                        timeoutMs = perProviderTimeoutMs,
+                    )
+                }
+            }
+            (addonJobs + extractorJobs).awaitAll()
+        }
+
+        val summary = testQueries.joinToString(" • ") { q ->
+            when {
+                q.source == MediaSource.ANIME -> "${q.searchTitle} Ep ${q.episodeNumber ?: 1}"
+                q.source.isSeries -> "${q.searchTitle} S${q.seasonNumber ?: 1}E${q.episodeNumber ?: 1}"
+                else -> "${q.searchTitle} (${q.exactId})"
+            }
+        }
+        StreamResolutionDiagnosticReport(
+            testQuerySummary = summary,
+            testedAtMs = clock(),
+            rows = rows,
+        )
+    }
+
+    private suspend fun diagnoseStremioStreamResolution(
+        addon: StremioAddonProvider,
+        movieQuery: StreamQuery,
+        seriesQuery: StreamQuery,
+        animeQuery: StreamQuery,
+        streamVerifier: StreamCandidateVerifier,
+        timeoutMs: Long,
+    ): ProviderStreamResolutionRow {
+        val started = clock()
+        val outcome = withTimeoutOrNull(timeoutMs) {
+            try {
+                val manifest = addon.fetchManifest(forceRefresh = false)
+                val displayName = manifest?.name?.takeIf { it.isNotBlank() } ?: addon.providerId
+                val query = when {
+                    manifest == null -> movieQuery
+                    manifest.supportsType("movie") -> movieQuery
+                    manifest.supportsType("series") -> seriesQuery
+                    manifest.supportsType("anime") -> animeQuery
+                    else -> movieQuery
+                }
+                val rawDiag = addon.fetchRawCandidatesForDiagnostic(query)
+                val targetLabels = rawDiag.queriedTargets.map { "${it.stremioType}/${it.contentId}" }
+                val elapsedAfterFetch = (clock() - started).coerceAtLeast(1L)
+                if (rawDiag.rawCandidates.isEmpty()) {
+                    return@withTimeoutOrNull ProviderStreamResolutionRow(
+                        providerId = addon.providerId,
+                        providerName = displayName,
+                        category = ProviderHealthCategory.STREMIO_ADDON,
+                        queriedTargets = targetLabels,
+                        rawCandidatesCount = 0,
+                        verifiedPlayableCount = 0,
+                        latencyMs = elapsedAfterFetch,
+                        failureReason = rawDiag.failureReason ?: "0 playable stream URLs returned",
+                    )
+                }
+                verifyDiagnosticCandidates(
+                    providerId = addon.providerId,
+                    providerName = displayName,
+                    category = ProviderHealthCategory.STREMIO_ADDON,
+                    queriedTargets = targetLabels,
+                    rawCandidates = rawDiag.rawCandidates,
+                    streamVerifier = streamVerifier,
+                    startedMs = started,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                ProviderStreamResolutionRow(
+                    providerId = addon.providerId,
+                    providerName = addon.providerId,
+                    category = ProviderHealthCategory.STREMIO_ADDON,
+                    queriedTargets = emptyList(),
+                    rawCandidatesCount = 0,
+                    verifiedPlayableCount = 0,
+                    latencyMs = (clock() - started).coerceAtLeast(1L),
+                    failureReason = e.message?.take(100) ?: "Resolution threw an exception",
+                )
+            }
+        }
+        return outcome ?: ProviderStreamResolutionRow(
+            providerId = addon.providerId,
+            providerName = addon.providerId,
+            category = ProviderHealthCategory.STREMIO_ADDON,
+            queriedTargets = emptyList(),
+            rawCandidatesCount = 0,
+            verifiedPlayableCount = 0,
+            latencyMs = (clock() - started).coerceAtLeast(1L),
+            failureReason = "Timed out after ${timeoutMs}ms",
+        )
+    }
+
+    private suspend fun diagnoseExtractorStreamResolution(
+        extractor: StreamProvider,
+        query: StreamQuery,
+        streamVerifier: StreamCandidateVerifier,
+        timeoutMs: Long,
+    ): ProviderStreamResolutionRow {
+        val started = clock()
+        val targetLabel = if (query.source == MediaSource.ANIME) {
+            "anime/${query.searchTitle} Ep ${query.episodeNumber ?: 1}"
+        } else {
+            "${if (query.source.isSeries) "series" else "movie"}/${query.searchTitle}"
+        }
+        val outcome = withTimeoutOrNull(timeoutMs) {
+            try {
+                if (!extractor.isEnabled()) {
+                    return@withTimeoutOrNull ProviderStreamResolutionRow(
+                        providerId = extractor.providerId,
+                        providerName = extractor.displayName,
+                        category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
+                        queriedTargets = listOf(targetLabel),
+                        rawCandidatesCount = 0,
+                        verifiedPlayableCount = 0,
+                        latencyMs = (clock() - started).coerceAtLeast(1L),
+                        failureReason = "Extractor disabled or blocked",
+                    )
+                }
+                val rawCandidates = extractor.resolveStreams(query)
+                if (rawCandidates.isEmpty()) {
+                    return@withTimeoutOrNull ProviderStreamResolutionRow(
+                        providerId = extractor.providerId,
+                        providerName = extractor.displayName,
+                        category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
+                        queriedTargets = listOf(targetLabel),
+                        rawCandidatesCount = 0,
+                        verifiedPlayableCount = 0,
+                        latencyMs = (clock() - started).coerceAtLeast(1L),
+                        failureReason = "0 direct stream URLs extracted from $targetLabel",
+                    )
+                }
+                verifyDiagnosticCandidates(
+                    providerId = extractor.providerId,
+                    providerName = extractor.displayName,
+                    category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
+                    queriedTargets = listOf(targetLabel),
+                    rawCandidates = rawCandidates,
+                    streamVerifier = streamVerifier,
+                    startedMs = started,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                ProviderStreamResolutionRow(
+                    providerId = extractor.providerId,
+                    providerName = extractor.displayName,
+                    category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
+                    queriedTargets = listOf(targetLabel),
+                    rawCandidatesCount = 0,
+                    verifiedPlayableCount = 0,
+                    latencyMs = (clock() - started).coerceAtLeast(1L),
+                    failureReason = e.message?.take(100) ?: "Extractor threw an exception",
+                )
+            }
+        }
+        return outcome ?: ProviderStreamResolutionRow(
+            providerId = extractor.providerId,
+            providerName = extractor.displayName,
+            category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
+            queriedTargets = listOf(targetLabel),
+            rawCandidatesCount = 0,
+            verifiedPlayableCount = 0,
+            latencyMs = (clock() - started).coerceAtLeast(1L),
+            failureReason = "Timed out after ${timeoutMs}ms",
+        )
+    }
+
+    private suspend fun verifyDiagnosticCandidates(
+        providerId: String,
+        providerName: String,
+        category: ProviderHealthCategory,
+        queriedTargets: List<String>,
+        rawCandidates: List<StreamCandidate>,
+        streamVerifier: StreamCandidateVerifier,
+        startedMs: Long,
+    ): ProviderStreamResolutionRow {
+        val sampleToProbe = rawCandidates.take(MAX_DIAGNOSTIC_CANDIDATES_TO_PROBE)
+        val probeResults = coroutineScope {
+            sampleToProbe.map { cand ->
+                async {
+                    cand to streamVerifier.verify(
+                        streamUrl = cand.url,
+                        headers = cand.headers,
+                        expectedDurationSeconds = null,
+                        isLive = false,
+                    )
+                }
+            }.awaitAll()
+        }
+        val verified = probeResults.filter { it.second is StreamProbeResult.Verified }
+        val rejected = probeResults.mapNotNull { it.second as? StreamProbeResult.Rejected }
+        val elapsed = (clock() - startedMs).coerceAtLeast(1L)
+        val sampleSummary = verified.firstOrNull()?.let { (cand, res) ->
+            val ok = res as StreamProbeResult.Verified
+            val mime = ok.detectedMimeType ?: cand.mimeType
+            "${cand.quality} • $mime (${ok.latencyMs}ms)"
+        }
+        val failureReason = if (verified.isEmpty()) {
+            val firstRej = rejected.firstOrNull()
+            val statusPart = firstRej?.httpStatus?.let { "HTTP $it — " }.orEmpty()
+            "0/${sampleToProbe.size} probed passed: $statusPart${firstRej?.reason ?: "Verification rejected"}"
+        } else {
+            null
+        }
+        return ProviderStreamResolutionRow(
+            providerId = providerId,
+            providerName = providerName,
+            category = category,
+            queriedTargets = queriedTargets,
+            rawCandidatesCount = rawCandidates.size,
+            verifiedPlayableCount = verified.size,
+            latencyMs = elapsed,
+            sampleStreamSummary = sampleSummary,
+            failureReason = failureReason,
+        )
+    }
+
     companion object {
         private const val DEGRADED_LATENCY_MS: Long = 2_500L
+        private const val MAX_DIAGNOSTIC_CANDIDATES_TO_PROBE: Int = 3
+
+        val DEFAULT_STREAM_TEST_QUERIES: List<StreamQuery> = listOf(
+            StreamQuery(
+                exactId = "tt0133093",
+                source = MediaSource.CINEMETA_MOVIE,
+                title = "The Matrix",
+                imdbId = "tt0133093",
+                tmdbId = "603",
+                preferredAudioLanguage = AudioLanguagePreference.AUTO,
+            ),
+            StreamQuery(
+                exactId = "tt0944947",
+                source = MediaSource.CINEMETA_SERIES,
+                title = "Game of Thrones",
+                imdbId = "tt0944947",
+                tmdbId = "1399",
+                seasonNumber = 1,
+                episodeNumber = 1,
+                preferredAudioLanguage = AudioLanguagePreference.AUTO,
+            ),
+            StreamQuery(
+                exactId = "16498",
+                source = MediaSource.ANIME,
+                title = "Attack on Titan",
+                imdbId = "tt2560140",
+                anilistId = 16498,
+                malId = 16498,
+                kitsuId = 7442,
+                seasonNumber = 1,
+                episodeNumber = 1,
+                preferredAudioLanguage = AudioLanguagePreference.AUTO,
+            ),
+        )
     }
 }

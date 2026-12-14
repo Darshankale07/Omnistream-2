@@ -33,6 +33,7 @@ import com.example.data.remote.provider.ProviderManager
 import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.remote.provider.StremioAddonEngine
 import com.example.data.remote.provider.StremioAddonProvider
+import com.example.data.remote.provider.StremioAnimeStreamProviderAdapter
 import com.example.data.remote.subtitles.OnlineSubtitleSearchRepository
 import com.example.data.remote.subtitles.OpenSubtitlesV3Client
 import com.example.data.remote.subtitles.SkipSegmentsRepository
@@ -149,6 +150,7 @@ class AppContainer(context: Context) {
                 manifestUrlProvider = { ep.baseUrl },
                 providerId = ep.id,
                 debridUnrestrictor = debridUnrestrictor,
+                animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
             )
         }
 
@@ -252,6 +254,7 @@ class AppContainer(context: Context) {
                             manifestUrlProvider = { ep.baseUrl },
                             providerId = ep.id,
                             debridUnrestrictor = debridUnrestrictor,
+                            animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
                         )
                     }
                     else -> {
@@ -372,7 +375,7 @@ class AppContainer(context: Context) {
     val animeStreamCoordinator: FallbackAnimeStreamCoordinator = FallbackAnimeStreamCoordinator(
         providersSupplier = {
             buildList {
-                // 1. On-device Hindi-Dubbed anime extractors (AnimeWorldIndia, AnimeDekho, AnimeSalt, DesiDubAnime)
+                // 1. On-device Hindi-Dubbed anime extractors (WatchAnimeWorld, AnimeSalt, etc.)
                 remoteProviderConfigRepository.getHindiAnimeDomainEndpoints().forEach { ep ->
                     add(
                         HindiAnimeSiteExtractor(
@@ -382,13 +385,23 @@ class AppContainer(context: Context) {
                         ),
                     )
                 }
-                // 2. On-device Sub / Eng Dub multi-mirror anime extractors (HiAnime Direct, AniWatch Mirror, Consumet Mirror)
+                // 2. On-device Sub / Eng Dub anime extractors (AllAnime GraphQL, HiAnime/Consumet mirrors)
                 remoteProviderConfigRepository.getAnimeMirrorDomainEndpoints().forEach { ep ->
                     add(
                         OnDeviceAnimeMirrorProvider(
                             endpoint = ep,
                             httpClient = networkModule.mediaHttpClient,
                             moshi = networkModule.moshi,
+                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
+                        ),
+                    )
+                }
+                // 3. Active Stremio stream addons (Nuvio Streams, WebStreamr, DesiFlix, India Streams, user addons)
+                //    querying tt{imdb}:{s}:{e}, kitsu:{kitsuId}:{e}, and mal:{malId}:{e} per manifest idPrefixes
+                getStremioAddonProviders().forEach { addon ->
+                    add(
+                        StremioAnimeStreamProviderAdapter(
+                            stremioProvider = addon,
                             titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
                         ),
                     )

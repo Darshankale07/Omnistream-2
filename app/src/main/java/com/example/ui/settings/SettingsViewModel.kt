@@ -19,8 +19,12 @@ import com.example.core.TraktDeviceCodeSession
 import com.example.core.TraktTokenPollResult
 import com.example.core.UrlSecurity
 import com.example.data.remote.DohProviderOption
+import com.example.data.remote.provider.HindiAnimeSiteExtractor
+import com.example.data.remote.provider.HindiMovieSiteExtractor
+import com.example.data.remote.provider.OnDeviceAnimeMirrorProvider
 import com.example.data.remote.provider.ProviderHealthReport
 import com.example.data.remote.provider.StreamContentFilter
+import com.example.data.remote.provider.StreamResolutionDiagnosticReport
 import com.example.data.remote.provider.StremioAddonProvider
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.SubtitleLanguagePreference
@@ -60,7 +64,9 @@ data class AdvancedProviderOverridesState(
 
 data class ProviderHealthUiState(
     val report: ProviderHealthReport? = null,
+    val streamResolutionReport: StreamResolutionDiagnosticReport? = null,
     val isRunningCheck: Boolean = false,
+    val isRunningStreamTest: Boolean = false,
     val isRefreshingConfig: Boolean = false,
     val providersConfigUrlOverride: String = "",
     val activeProvidersConfigUrl: String = "",
@@ -693,6 +699,46 @@ class SettingsViewModel(
                     it.copy(isRunningCheck = false, isRefreshingConfig = false)
                 }
                 onComplete?.invoke("Health check failed. Check your network connection.")
+            }
+        }
+    }
+
+    fun runStreamResolutionTest(onComplete: ((String) -> Unit)? = null) {
+        viewModelScope.launch {
+            providerHealthFlow.update { it.copy(isRunningStreamTest = true) }
+            val report = runCatching {
+                val addons = container.getStremioAddonProviders()
+                val extractors = buildList {
+                    container.remoteProviderConfigRepository.getHindiMovieDomainEndpoints().forEach { ep ->
+                        add(HindiMovieSiteExtractor(ep, container.networkModule.mediaHttpClient))
+                    }
+                    container.remoteProviderConfigRepository.getHindiAnimeDomainEndpoints().forEach { ep ->
+                        add(HindiAnimeSiteExtractor(ep, container.networkModule.mediaHttpClient))
+                    }
+                    container.remoteProviderConfigRepository.getAnimeMirrorDomainEndpoints().forEach { ep ->
+                        add(OnDeviceAnimeMirrorProvider(ep, container.networkModule.mediaHttpClient, container.networkModule.moshi))
+                    }
+                }
+                container.providerHealthDiagnosticsService.runStreamResolutionDiagnostic(
+                    stremioAddons = addons,
+                    onDeviceExtractors = extractors,
+                    streamVerifier = container.streamProbeVerifier,
+                )
+            }.getOrNull()
+
+            if (report != null) {
+                providerHealthFlow.update {
+                    it.copy(
+                        streamResolutionReport = report,
+                        isRunningStreamTest = false,
+                    )
+                }
+                onComplete?.invoke(
+                    "Stream test: ${report.totalVerifiedPlayable} verified / ${report.totalRawCandidates} raw across ${report.rows.size} sources.",
+                )
+            } else {
+                providerHealthFlow.update { it.copy(isRunningStreamTest = false) }
+                onComplete?.invoke("Stream resolution test failed. Check your network connection.")
             }
         }
     }

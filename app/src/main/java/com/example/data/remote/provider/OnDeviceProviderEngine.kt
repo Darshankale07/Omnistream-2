@@ -70,8 +70,10 @@ data class StreamQuery(
     val title: String = "",
     val year: String? = null,
     val imdbId: String? = null,
+    val tmdbId: String? = null,
     val anilistId: Int? = null,
     val malId: Int? = null,
+    val kitsuId: Int? = null,
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.HINDI,
@@ -79,6 +81,19 @@ data class StreamQuery(
     val effectiveImdbId: String?
         get() = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
             ?: exactId.trim().takeIf { it.startsWith("tt", ignoreCase = true) }
+
+    val effectiveTmdbId: String?
+        get() {
+            val explicit = tmdbId?.trim()?.removePrefix("tmdb:")?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+            if (explicit != null) return explicit
+            val trimmed = exactId.trim()
+            return when {
+                trimmed.startsWith("tmdb:", ignoreCase = true) ->
+                    trimmed.substringAfter(':').trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+                source != MediaSource.ANIME && trimmed.isNotEmpty() && trimmed.all(Char::isDigit) -> trimmed
+                else -> null
+            }
+        }
 
     val searchTitle: String
         get() = title.trim().ifBlank { exactId.trim() }
@@ -306,23 +321,9 @@ class StremioAddonEngine(
         val addons = addonsSupplier().filter { it.isConfigured() }
         if (addons.isEmpty()) return@coroutineScope emptyList()
 
-        val idToQuery = query.effectiveImdbId ?: query.exactId
         val candidates = addons.map { addon ->
             async(Dispatchers.IO) {
-                val res = if (query.source.isEpisodic) {
-                    addon.resolveEpisodeByExactId(
-                        exactId = idToQuery,
-                        source = query.source,
-                        seasonNumber = (query.seasonNumber ?: 1).coerceAtLeast(1),
-                        episodeNumber = (query.episodeNumber ?: 1).coerceAtLeast(1),
-                    )
-                } else {
-                    addon.resolveMovieByExactId(
-                        exactId = idToQuery,
-                        source = query.source,
-                    )
-                }
-                when (res) {
+                when (val res = addon.resolveByQuery(query)) {
                     is PlaybackResolutionResult.Success -> playbackToCandidates(res.playback, addon.providerId)
                     is PlaybackResolutionResult.Failure -> emptyList()
                 }

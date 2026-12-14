@@ -1125,7 +1125,7 @@ class RemoteProviderConfigRepository(
                 val targetType = when (adapter) {
                     "hindi_anime_embed" -> "hindi_anime"
                     "hindi_multi_host" -> "hindi_movie"
-                    "hianime_hls" -> "anime_mirror"
+                    "hianime_hls", "allanime_graphql", "consumet_anime", "gogo_anime" -> "anime_mirror"
                     else -> when {
                         "anime" in cleanTypes && "hi" in cleanLangs -> "hindi_anime"
                         "anime" in cleanTypes -> "anime_mirror"
@@ -1603,14 +1603,24 @@ class RemoteProviderConfigRepository(
 
         val DEFAULT_STREMIO_ADDON_ENDPOINTS: List<ResolvedProviderEndpoint> = listOf(
             ResolvedProviderEndpoint(
-                id = "india_streams",
+                id = "nuvio_streams",
                 type = "stremio",
-                baseUrl = "https://indiastreams.rdata.in/manifest.json",
-                name = "IndiaStreams",
-                languages = listOf("hi", "en", "ta", "te"),
-                roles = listOf("catalog"),
-                types = listOf("movie", "series"),
+                baseUrl = "https://nuviostreams.hayd.uk/manifest.json",
+                name = "Nuvio Streams",
+                languages = listOf("en", "hi", "ja"),
+                roles = listOf("stream"),
+                types = listOf("movie", "series", "anime"),
                 priority = 1,
+            ),
+            ResolvedProviderEndpoint(
+                id = "webstreamr",
+                type = "stremio",
+                baseUrl = "https://webstreamr.hayd.uk/manifest.json",
+                name = "WebStreamr",
+                languages = listOf("en", "hi", "ja"),
+                roles = listOf("stream"),
+                types = listOf("movie", "series", "anime"),
+                priority = 2,
             ),
             ResolvedProviderEndpoint(
                 id = "desiflix",
@@ -1620,7 +1630,17 @@ class RemoteProviderConfigRepository(
                 languages = listOf("hi", "en"),
                 roles = listOf("catalog", "meta", "stream"),
                 types = listOf("movie", "series"),
-                priority = 2,
+                priority = 3,
+            ),
+            ResolvedProviderEndpoint(
+                id = "india_streams",
+                type = "stremio",
+                baseUrl = "https://indiastreams.rdata.in/manifest.json",
+                name = "IndiaStreams",
+                languages = listOf("hi", "en", "ta", "te"),
+                roles = listOf("catalog", "stream"),
+                types = listOf("movie", "series"),
+                priority = 4,
             ),
             ResolvedProviderEndpoint(
                 id = "opensubtitles_v3",

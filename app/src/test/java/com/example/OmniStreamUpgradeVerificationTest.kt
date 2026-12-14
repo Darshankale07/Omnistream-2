@@ -89,7 +89,7 @@ class OmniStreamUpgradeVerificationTest {
         val resolved = repo.getResolvedConfig()
         assertEquals("", resolved.primaryBaseUrl)
         assertTrue(resolved.stremioAddons.isNotEmpty())
-        assertEquals(3, resolved.allConfiguredExtractors.size)
+        assertEquals(6, resolved.allConfiguredExtractors.size)
         assertTrue(resolved.filters.blockedAddonIds.contains("penguplay"))
         assertTrue(RemoteProviderConfigRepository.isLegacyRenderHost("https://anivexa-api-wd1r.onrender.com"))
     }

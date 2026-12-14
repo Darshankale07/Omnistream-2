@@ -108,10 +108,10 @@
     <string name="action_save">Save</string>
     <string name="error_network_friendly">Could not reach the service right now. Check your connection and try again.</string>
     <string name="error_tmdb_key_invalid">Your TMDB API key was rejected. Please verify it in Settings.</string>
-    <string name="error_stream_unverified">This video could not be verified as a playable stream for the requested item.</string>
+    <string name="error_stream_unverified">No playable streams found from active sources.</string>
     <string name="error_stream_duration_mismatch">The available video file does not match the expected runtime for this title.</string>
     <string name="error_stream_not_https">This stream does not use a secure HTTPS connection and was blocked.</string>
-    <string name="error_stream_playback">Playback could not start for this stream. Try again in a moment.</string>
+    <string name="error_stream_playback">No playable streams found from active sources. Tap Retry to try again.</string>
     <string name="error_open_link_failed">Could not open that provider link on this device.</string>
 
     <!-- Anime Collection -->
@@ -232,8 +232,8 @@
     <string name="player_episodes_drawer_title">Episodes</string>
     <string name="player_next_episode_in">Next Episode in %1$ds</string>
     <string name="player_play_now">Play Now</string>
-    <string name="player_stream_unavailable_title">Stream unavailable</string>
-    <string name="player_stream_unavailable_body">This exact stream could not be played right now. Tap Retry to try again.</string>
+    <string name="player_stream_unavailable_title">No playable streams found</string>
+    <string name="player_stream_unavailable_body">No playable streams found from active sources. Tap Retry or run Test Stream Resolution in Settings.</string>
     <string name="player_speed_2x_boost">2x Speed</string>
     <string name="player_reconnecting_pill">Reconnecting…</string>
     <string name="player_switching_backup_toast">Switching to backup stream…</string>
@@ -497,6 +497,9 @@
     <string name="settings_custom_providers_url_label">Custom Providers URL (HTTPS)</string>
     <string name="settings_reset_to_default">Reset to Default</string>
     <string name="settings_refresh_providers">Refresh Providers</string>
+    <string name="provider_health_test_stream_resolution">Test Stream Resolution</string>
+    <string name="provider_health_testing_streams">Testing Streams…</string>
+    <string name="provider_health_stream_results_title">Stream Resolution Test Results</string>
 
     <!-- In-App GitHub Releases Updater -->
     <string name="update_banner_title">Update available • %1$s</string>

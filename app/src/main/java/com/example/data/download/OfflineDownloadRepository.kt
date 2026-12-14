@@ -262,6 +262,7 @@ class OfflineDownloadRepository(
 
     companion object {
         const val BLOCKED_STREAM_MESSAGE = "This stream cannot be saved offline. Try another quality."
+        const val NO_PLAYABLE_STREAMS_MESSAGE = "No playable streams found from active sources."
 
         /**
          * Builds clean [DownloadPickerOptions] for Movies and TV Series from a [ResolvedPlayback],

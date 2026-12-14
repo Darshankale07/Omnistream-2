@@ -246,6 +246,11 @@ fun SettingsScreen(
                             showToast(msg)
                         }
                     },
+                    onRunStreamResolutionTest = {
+                        viewModel.runStreamResolutionTest { msg ->
+                            showToast(msg)
+                        }
+                    },
                     onRefreshRemoteConfig = {
                         viewModel.refreshRemoteProviderConfig { msg ->
                             showToast(msg)

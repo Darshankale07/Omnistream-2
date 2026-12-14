@@ -72,22 +72,69 @@ object AnimeIdMappingRepository {
         .filter { !it.imdbId.isNullOrBlank() }
         .associateBy { it.imdbId!!.lowercase() }
 
-    private val remoteAnilistToMalMap = ConcurrentHashMap<Int, Int>()
+    private val remoteByAnilistId = ConcurrentHashMap<Int, AnimeCrossIdMapping>()
+    private val remoteByImdbId = ConcurrentHashMap<String, AnimeCrossIdMapping>()
     private val remoteLoadMutex = Mutex()
+
     @Volatile
     private var remoteLoadedUrl: String? = null
 
-    fun findByAnilistId(anilistId: Int): AnimeCrossIdMapping? = byAnilistId[anilistId]
+    fun findByAnilistId(anilistId: Int): AnimeCrossIdMapping? =
+        byAnilistId[anilistId] ?: remoteByAnilistId[anilistId]
 
-    fun findByMalId(malId: Int): AnimeCrossIdMapping? = byMalId[malId]
+    fun findByMalId(malId: Int): AnimeCrossIdMapping? =
+        byMalId[malId] ?: remoteByAnilistId.values.firstOrNull { it.malId == malId }
 
-    fun findByImdbId(imdbId: String?): AnimeCrossIdMapping? =
-        imdbId?.trim()?.lowercase()?.let { byImdbId[it] }
+    fun findByImdbId(imdbId: String?): AnimeCrossIdMapping? {
+        val key = imdbId?.trim()?.lowercase() ?: return null
+        return byImdbId[key] ?: remoteByImdbId[key]
+    }
 
-    fun resolveImdbIdForAnilist(anilistId: Int): String? = byAnilistId[anilistId]?.imdbId
+    fun resolveImdbIdForAnilist(anilistId: Int): String? = findByAnilistId(anilistId)?.imdbId
+
+    fun resolveKitsuIdForAnilist(anilistId: Int): Int? = findByAnilistId(anilistId)?.kitsuId
 
     fun resolveBundledMalIdForAnilist(anilistId: Int): Int? =
-        byAnilistId[anilistId]?.malId ?: remoteAnilistToMalMap[anilistId]
+        findByAnilistId(anilistId)?.malId?.takeIf { it > 0 }
+
+    /**
+     * Resolves full AniList <-> MAL <-> Kitsu <-> IMDb cross-IDs using bundled mappings first,
+     * then hydrating once from the configured remote Fribb `anime-list-full.json`.
+     */
+    suspend fun resolveCrossIdsForAnilist(
+        anilistId: Int,
+        httpClient: OkHttpClient? = null,
+        remoteMapUrl: String? = null,
+    ): AnimeCrossIdMapping? {
+        if (anilistId <= 0) return null
+        byAnilistId[anilistId]?.let { return it }
+        remoteByAnilistId[anilistId]?.let { return it }
+
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(remoteMapUrl) ?: return null
+        val client = httpClient ?: return null
+        hydrateRemoteIndexIfNeeded(client, safeUrl)
+        return remoteByAnilistId[anilistId]
+    }
+
+    /**
+     * Resolves cross-IDs for an IMDb ID (`tt...`) so Stremio addons supporting `kitsu:` or `mal:`
+     * can also be queried when an anime is opened via IMDb/Cinemeta ID.
+     */
+    suspend fun resolveCrossIdsForImdb(
+        imdbId: String,
+        httpClient: OkHttpClient? = null,
+        remoteMapUrl: String? = null,
+    ): AnimeCrossIdMapping? {
+        val clean = imdbId.trim().lowercase()
+        if (!clean.startsWith("tt")) return null
+        byImdbId[clean]?.let { return it }
+        remoteByImdbId[clean]?.let { return it }
+
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(remoteMapUrl) ?: return null
+        val client = httpClient ?: return null
+        hydrateRemoteIndexIfNeeded(client, safeUrl)
+        return remoteByImdbId[clean]
+    }
 
     /**
      * Resolves a MyAnimeList ID for an AniList ID using the bundled mapping first, then
@@ -98,27 +145,40 @@ object AnimeIdMappingRepository {
         anilistId: Int,
         httpClient: OkHttpClient? = null,
         remoteMapUrl: String? = null,
-    ): Int? {
-        if (anilistId <= 0) return null
-        byAnilistId[anilistId]?.malId?.let { return it }
-        remoteAnilistToMalMap[anilistId]?.let { return it }
-
-        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(remoteMapUrl) ?: return null
-        val client = httpClient ?: return null
-        hydrateRemoteIndexIfNeeded(client, safeUrl)
-        return remoteAnilistToMalMap[anilistId]
-    }
+    ): Int? = resolveCrossIdsForAnilist(
+        anilistId = anilistId,
+        httpClient = httpClient,
+        remoteMapUrl = remoteMapUrl,
+    )?.malId?.takeIf { it > 0 }
 
     internal fun parseFribbAnimeListJson(rawJson: String): Map<Int, Int> {
         val parsed = HashMap<Int, Int>()
+        parseFribbCrossIdEntries(rawJson).forEach { entry ->
+            if (entry.anilistId > 0 && entry.malId > 0) {
+                parsed[entry.anilistId] = entry.malId
+            }
+        }
+        return parsed
+    }
+
+    internal fun parseFribbCrossIdEntries(rawJson: String): List<AnimeCrossIdMapping> {
+        val parsed = ArrayList<AnimeCrossIdMapping>()
         runCatching {
             val array = JSONArray(rawJson)
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
                 val anilist = obj.optInt("anilist_id", -1)
                 val mal = obj.optInt("mal_id", -1)
-                if (anilist > 0 && mal > 0) {
-                    parsed[anilist] = mal
+                val kitsu = obj.optInt("kitsu_id", -1).takeIf { it > 0 }
+                val imdb = obj.optString("imdb_id", "").trim().takeIf { it.startsWith("tt", ignoreCase = true) }
+                if (anilist > 0 && (mal > 0 || kitsu != null || imdb != null)) {
+                    parsed += AnimeCrossIdMapping(
+                        anilistId = anilist,
+                        malId = mal.coerceAtLeast(0),
+                        kitsuId = kitsu,
+                        imdbId = imdb,
+                        canonicalTitle = "",
+                    )
                 }
             }
         }
@@ -126,14 +186,15 @@ object AnimeIdMappingRepository {
     }
 
     internal fun clearRemoteCacheForTest() {
-        remoteAnilistToMalMap.clear()
+        remoteByAnilistId.clear()
+        remoteByImdbId.clear()
         remoteLoadedUrl = null
     }
 
     private suspend fun hydrateRemoteIndexIfNeeded(client: OkHttpClient, safeUrl: String) {
-        if (remoteLoadedUrl == safeUrl && remoteAnilistToMalMap.isNotEmpty()) return
+        if (remoteLoadedUrl == safeUrl && remoteByAnilistId.isNotEmpty()) return
         remoteLoadMutex.withLock {
-            if (remoteLoadedUrl == safeUrl && remoteAnilistToMalMap.isNotEmpty()) return
+            if (remoteLoadedUrl == safeUrl && remoteByAnilistId.isNotEmpty()) return
             withContext(Dispatchers.IO) {
                 runCatching {
                     val request = Request.Builder()
@@ -145,9 +206,14 @@ object AnimeIdMappingRepository {
                         if (!resp.isSuccessful) return@use
                         val body = resp.body?.string().orEmpty()
                         if (body.isBlank()) return@use
-                        val parsed = parseFribbAnimeListJson(body)
-                        if (parsed.isNotEmpty()) {
-                            remoteAnilistToMalMap.putAll(parsed)
+                        val entries = parseFribbCrossIdEntries(body)
+                        if (entries.isNotEmpty()) {
+                            entries.forEach { entry ->
+                                remoteByAnilistId[entry.anilistId] = entry
+                                entry.imdbId?.lowercase()?.let { imdbKey ->
+                                    remoteByImdbId.putIfAbsent(imdbKey, entry)
+                                }
+                            }
                             remoteLoadedUrl = safeUrl
                         }
                     }

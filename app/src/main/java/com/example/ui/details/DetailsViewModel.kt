@@ -246,7 +246,7 @@ class DetailsViewModel(
                 is PlaybackResolutionResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = item.title,
-                        message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
+                        message = OfflineDownloadRepository.NO_PLAYABLE_STREAMS_MESSAGE,
                     )
                 }
             }
@@ -301,7 +301,7 @@ class DetailsViewModel(
                 is PlaybackResolutionResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = label,
-                        message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
+                        message = OfflineDownloadRepository.NO_PLAYABLE_STREAMS_MESSAGE,
                     )
                 }
             }

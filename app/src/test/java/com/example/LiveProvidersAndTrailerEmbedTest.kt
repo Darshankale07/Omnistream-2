@@ -81,11 +81,11 @@ class LiveProvidersAndTrailerEmbedTest {
     @Test
     fun buildConfigUrls_pointToLiveProvidersJsonAndRenderAnivexa_withZeroDeadPlaceholders() {
         assertEquals(
-            "https://raw.githubusercontent.com/Darshankale07/omnistream-config/main/providers.json",
+            "https://raw.githubusercontent.com/Darshankale07/Omnistream-2/main/providers.json",
             BuildConfig.PROVIDERS_CONFIG_URL,
         )
         assertEquals(
-            "https://raw.githubusercontent.com/Darshankale07/omnistream-config/main/providers.json",
+            "https://raw.githubusercontent.com/Darshankale07/Omnistream-2/main/providers.json",
             BuildConfig.ANIME_CONFIG_URL,
         )
         assertEquals("", BuildConfig.ANIVEXA_DEFAULT_URL)
@@ -174,14 +174,14 @@ class LiveProvidersAndTrailerEmbedTest {
             assertTrue(first.movieTvProviders.map { it.baseUrl }.contains("https://mirror-a.example.org/manifest.json"))
             assertTrue(first.movieTvProviders.map { it.baseUrl }.contains("https://extra-mirror.example.org/manifest.json"))
 
-            // Cached within 6 hours -> no second network call
-            nowMs += 3L * 60L * 60L * 1000L
+            // Cached within 15-minute memory TTL -> no second network call
+            nowMs += 10L * 60L * 1000L
             val cached = liveRepo.refreshIfStale()
             assertEquals(1, liveFetches.get())
             assertEquals(2, cached.stremioAddons.size)
 
-            // Past 6 hours -> refetches cleanly
-            nowMs += 4L * 60L * 60L * 1000L
+            // Past 15-minute TTL -> refetches cleanly
+            nowMs += 10L * 60L * 1000L
             liveRepo.refreshIfStale()
             assertEquals(2, liveFetches.get())
         }
@@ -257,7 +257,7 @@ class LiveProvidersAndTrailerEmbedTest {
             val movieRes = provider.resolveMovieByExactId("tt0137523", MediaSource.CINEMETA_MOVIE)
             assertTrue(movieRes is PlaybackResolutionResult.Success)
             val playback = (movieRes as PlaybackResolutionResult.Success).playback
-            assertEquals("https://streams.example.org/stream/movie/tt0137523.json", capturedUrls[0])
+            assertTrue(capturedUrls.contains("https://streams.example.org/stream/movie/tt0137523.json"))
             assertEquals("https://cdn.example.org/movie/2160p/master.m3u8", playback.streamUrl)
             assertEquals("application/x-mpegURL", playback.mimeType)
 
@@ -275,7 +275,7 @@ class LiveProvidersAndTrailerEmbedTest {
             // 2. Series episode resolution via GET {base}/stream/series/{imdbId}:{season}:{episode}.json
             val epRes = provider.resolveEpisodeByExactId("tt0903747", MediaSource.CINEMETA_SERIES, 1, 2)
             assertTrue(epRes is PlaybackResolutionResult.Success)
-            assertEquals("https://streams.example.org/stream/series/tt0903747:1:2.json", capturedUrls[1])
+            assertTrue(capturedUrls.contains("https://streams.example.org/stream/series/tt0903747:1:2.json"))
         }
 
     @Test

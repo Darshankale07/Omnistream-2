@@ -249,7 +249,7 @@ class AnimeDetailViewModel(
                 is AnimeServiceResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = label,
-                        message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
+                        message = OfflineDownloadRepository.NO_PLAYABLE_STREAMS_MESSAGE,
                     )
                 }
             }

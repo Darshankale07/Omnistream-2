@@ -51,6 +51,8 @@ import com.example.data.remote.provider.ProviderHealthCategory
 import com.example.data.remote.provider.ProviderHealthCheckItem
 import com.example.data.remote.provider.ProviderHealthItemStatus
 import com.example.data.remote.provider.ProviderHealthReport
+import com.example.data.remote.provider.ProviderStreamResolutionRow
+import com.example.data.remote.provider.StreamResolutionDiagnosticReport
 import com.example.ui.components.MidnightGlassSurface
 import com.example.ui.theme.BrandElectricBlue
 import com.example.ui.theme.BrandVividViolet
@@ -75,6 +77,7 @@ private val StatusBlockedColor = Color(0xFFF43F5E)
 internal fun ProviderHealthSubScreen(
     state: SettingsUiState,
     onRunHealthCheck: (forceRefreshConfig: Boolean) -> Unit,
+    onRunStreamResolutionTest: () -> Unit = {},
     onRefreshRemoteConfig: () -> Unit,
     onSaveProvidersConfigUrl: (String) -> Unit,
     onResetProvidersConfigUrl: () -> Unit,
@@ -197,6 +200,36 @@ internal fun ProviderHealthSubScreen(
                         }
                     }
 
+                    OutlinedButton(
+                        onClick = onRunStreamResolutionTest,
+                        enabled = !health.isRunningStreamTest && !health.isRefreshingConfig,
+                        border = BorderStroke(1.dp, BrandVividViolet.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("provider_health_test_stream_resolution_button"),
+                    ) {
+                        if (health.isRunningStreamTest) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = BrandVividViolet,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.provider_health_testing_streams),
+                                color = TextPrimary,
+                            )
+                        } else {
+                            Text(
+                                text = stringResource(R.string.provider_health_test_stream_resolution),
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+
                     TextButton(
                         onClick = { showUrlEditor = !showUrlEditor },
                         modifier = Modifier
@@ -252,6 +285,13 @@ internal fun ProviderHealthSubScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // 1b. Live Stream Resolution Diagnostic Results
+        health.streamResolutionReport?.let { streamReport ->
+            item(key = "provider_health_stream_resolution_results") {
+                StreamResolutionResultsCard(report = streamReport)
             }
         }
 
@@ -623,6 +663,7 @@ internal fun AdvancedRemoteProvidersAndHealthCard(
     state: SettingsUiState,
     onRefreshProviders: () -> Unit,
     onRunHealthPing: () -> Unit,
+    onRunStreamResolutionTest: () -> Unit = {},
     onSaveCustomUrl: (String) -> Unit,
     onResetToDefaultUrl: () -> Unit,
 ) {
@@ -736,6 +777,36 @@ internal fun AdvancedRemoteProvidersAndHealthCard(
             }
         }
 
+        OutlinedButton(
+            onClick = onRunStreamResolutionTest,
+            enabled = !health.isRunningStreamTest && !health.isRefreshingConfig,
+            border = BorderStroke(1.dp, BrandVividViolet.copy(alpha = 0.7f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("advanced_test_stream_resolution_button"),
+        ) {
+            if (health.isRunningStreamTest) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BrandVividViolet)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.provider_health_testing_streams), color = TextPrimary)
+            } else {
+                Text(
+                    text = stringResource(R.string.provider_health_test_stream_resolution),
+                    color = TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        health.streamResolutionReport?.let { streamReport ->
+            HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+            StreamResolutionResultsList(
+                report = streamReport,
+                modifier = Modifier.testTag("advanced_stream_resolution_results"),
+            )
+        }
+
         val providerItems = health.report?.providerItems.orEmpty()
         if (providerItems.isNotEmpty()) {
             HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
@@ -755,6 +826,149 @@ internal fun AdvancedRemoteProvidersAndHealthCard(
                     CompactProviderHealthRow(item = item)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun StreamResolutionResultsCard(report: StreamResolutionDiagnosticReport) {
+    MidnightGlassSurface(
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("provider_health_stream_resolution_results"),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            StreamResolutionResultsList(report = report)
+        }
+    }
+}
+
+@Composable
+private fun StreamResolutionResultsList(
+    report: StreamResolutionDiagnosticReport,
+    modifier: Modifier = Modifier,
+) {
+    val summaryColor = when {
+        report.totalVerifiedPlayable > 0 -> StatusHealthyColor
+        report.totalRawCandidates > 0 -> StatusDegradedColor
+        else -> StatusOfflineColor
+    }
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.provider_health_stream_results_title),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = summaryColor.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, summaryColor.copy(alpha = 0.45f)),
+            ) {
+                Text(
+                    text = "${report.totalVerifiedPlayable} Verified / ${report.totalRawCandidates} Raw",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = summaryColor,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+        Text(
+            text = "Tested: ${report.testQuerySummary}",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextMuted,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        report.rows.forEachIndexed { index, row ->
+            StreamResolutionProviderRow(row = row)
+            if (index < report.rows.lastIndex) {
+                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamResolutionProviderRow(row: ProviderStreamResolutionRow) {
+    val badgeColor = when {
+        row.verifiedPlayableCount > 0 -> StatusHealthyColor
+        row.rawCandidatesCount > 0 -> StatusDegradedColor
+        else -> StatusOfflineColor
+    }
+    Column(
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("stream_resolution_row_${row.providerId}"),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = row.providerName,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = badgeColor.copy(alpha = 0.16f),
+                border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
+            ) {
+                Text(
+                    text = "Raw ${row.rawCandidatesCount} • Verified ${row.verifiedPlayableCount}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = badgeColor,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+        if (row.queriedTargets.isNotEmpty()) {
+            Text(
+                text = "Queried: ${row.queriedTargets.joinToString(", ")} (${row.latencyMs}ms)",
+                style = MaterialTheme.typography.labelSmall,
+                color = BrandElectricBlue.copy(alpha = 0.85f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        row.sampleStreamSummary?.let { summary ->
+            Text(
+                text = "Playable: $summary",
+                style = MaterialTheme.typography.labelSmall,
+                color = StatusHealthyColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        row.failureReason?.let { reason ->
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = StatusOfflineColor.copy(alpha = 0.92f),
+            )
         }
     }
 }

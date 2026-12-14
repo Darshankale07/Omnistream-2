@@ -55,7 +55,7 @@ object OnDeviceHtmlStreamExtractor {
         RegexOption.IGNORE_CASE,
     )
     private val IFRAME_SRC_REGEX = Regex(
-        """<iframe[^>]+src=["'](https://[^"']+)["']""",
+        """<iframe[^>]+(?:src|data-src)=["'](https?://[^"']+)["']""",
         RegexOption.IGNORE_CASE,
     )
     private val ANCHOR_HREF_REGEX = Regex(
@@ -70,24 +70,39 @@ object OnDeviceHtmlStreamExtractor {
         providerId: String,
         defaultLanguages: List<String> = listOf("Hindi"),
         extraContextText: String = "",
+        configuredHeaders: Map<String, String> = emptyMap(),
     ): List<StreamCandidate> {
         if (html.isBlank()) return emptyList()
         val origin = extractOrigin(pageUrl)
+        val userAgent = configuredHeaders.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?: MOBILE_USER_AGENT
         val headers = buildMap {
-            put("User-Agent", MOBILE_USER_AGENT)
+            put("User-Agent", userAgent)
             UrlSecurity.sanitizeHttpsUrlOrNull(pageUrl)?.let { put("Referer", it) }
             origin?.let { put("Origin", it) }
+            configuredHeaders.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank() && !containsKey(k)) put(k, v)
+            }
+        }
+
+        val surfaces = buildList {
+            add(html)
+            addAll(JsPackerUnpacker.unpackAll(html))
         }
 
         val urls = linkedSetOf<String>()
-        DIRECT_STREAM_REGEX.findAll(html).forEach { match ->
-            UrlSecurity.sanitizeHttpsUrlOrNull(cleanEscapedUrl(match.value))?.let { urls += it }
-        }
-        JSON_FILE_URL_REGEX.findAll(html).forEach { match ->
-            val raw = cleanEscapedUrl(match.groupValues[1])
-            val lower = raw.lowercase()
-            if (lower.contains(".m3u8") || lower.contains(".mpd") || lower.contains(".mp4") || lower.contains(".mkv")) {
-                UrlSecurity.sanitizeHttpsUrlOrNull(raw)?.let { urls += it }
+        surfaces.forEach { surface ->
+            DIRECT_STREAM_REGEX.findAll(surface).forEach { match ->
+                UrlSecurity.sanitizeHttpsUrlOrNull(cleanEscapedUrl(match.value))?.let { urls += it }
+            }
+            JSON_FILE_URL_REGEX.findAll(surface).forEach { match ->
+                val raw = cleanEscapedUrl(match.groupValues[1])
+                val lower = raw.lowercase()
+                if (lower.contains(".m3u8") || lower.contains(".mpd") || lower.contains(".mp4") || lower.contains(".mkv")) {
+                    UrlSecurity.sanitizeHttpsUrlOrNull(raw)?.let { urls += it }
+                }
             }
         }
 
@@ -144,9 +159,86 @@ object OnDeviceHtmlStreamExtractor {
         IFRAME_SRC_REGEX.findAll(html)
             .mapNotNull { UrlSecurity.sanitizeHttpsUrlOrNull(cleanEscapedUrl(it.groupValues[1])) }
             .filterNot { StreamContentFilter.isBlockedAddonHost(it) }
+            .filterNot { url ->
+                val lower = url.lowercase()
+                lower.contains("youtube.com") || lower.contains("youtu.be") ||
+                    lower.contains("googletagmanager") || lower.contains("doubleclick") ||
+                    lower.contains("facebook.com") || lower.contains("disqus.com")
+            }
             .distinct()
-            .take(3)
+            .take(4)
             .toList()
+
+    fun extractFromIframes(
+        httpClient: OkHttpClient,
+        html: String,
+        parentUrl: String,
+        sourceName: String,
+        providerId: String,
+        fallbackLanguages: List<String>,
+        configuredHeaders: Map<String, String> = emptyMap(),
+        extraContextText: String = "",
+    ): List<StreamCandidate> {
+        val out = mutableListOf<StreamCandidate>()
+        for (iframeUrl in extractIframeUrls(html).take(3)) {
+            val embedExtracted = EmbedStreamExtractorRegistry.extractFromEmbed(
+                httpClient = httpClient,
+                embedUrl = iframeUrl,
+                parentReferer = parentUrl,
+                sourceName = sourceName,
+                providerId = providerId,
+                fallbackLanguages = fallbackLanguages,
+                extraHeaders = configuredHeaders,
+            )
+            if (embedExtracted.isNotEmpty()) {
+                out += embedExtracted
+                continue
+            }
+            val iframeHtml = fetchHtml(httpClient, iframeUrl, referer = parentUrl, extraHeaders = configuredHeaders)
+                ?: continue
+            out += extractCandidatesFromHtml(
+                html = iframeHtml,
+                pageUrl = iframeUrl,
+                sourceName = sourceName,
+                providerId = providerId,
+                defaultLanguages = fallbackLanguages,
+                extraContextText = extraContextText,
+                configuredHeaders = configuredHeaders,
+            )
+        }
+        return out.distinctBy { it.url }
+    }
+
+    fun findBestMatchingWpJsonPostUrl(
+        httpClient: OkHttpClient,
+        baseUrl: String,
+        queryTitle: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): String? {
+        val encoded = URLEncoder.encode(queryTitle.trim(), "UTF-8")
+        val wpUrl = "${baseUrl.trimEnd('/')}/wp-json/wp/v2/posts?search=$encoded&per_page=5&_fields=link,title"
+        val json = fetchHtml(httpClient, wpUrl, referer = "${baseUrl.trimEnd('/')}/", extraHeaders = extraHeaders)
+            ?: return null
+        val arr = runCatching { org.json.JSONArray(json) }.getOrNull() ?: return null
+        val tokens = queryTitle.lowercase()
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.length >= 2 }
+        var bestLink: String? = null
+        var bestScore = -1
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val link = UrlSecurity.sanitizeHttpsUrlOrNull(item.optString("link")) ?: continue
+            val renderedTitle = item.optJSONObject("title")?.optString("rendered").orEmpty()
+            val combined = "$link $renderedTitle".lowercase()
+            val score = tokens.count { combined.contains(it) }
+            if (score > bestScore && score >= tokens.size.coerceAtMost(2).coerceAtLeast(1)) {
+                bestScore = score
+                bestLink = link
+            }
+        }
+        return bestLink
+    }
 
     fun findBestMatchingPageLink(
         searchHtml: String,
@@ -169,11 +261,43 @@ object OnDeviceHtmlStreamExtractor {
                 return@forEach
             }
             val score = tokens.count { token -> combined.contains(token) } +
-                if (href.contains(baseHost, ignoreCase = true)) 1 else 0 +
-                if (combined.contains("hindi")) 1 else 0
+                (if (href.contains(baseHost, ignoreCase = true)) 1 else 0) +
+                (if (combined.contains("hindi")) 1 else 0)
             if (score > bestScore && score >= tokens.size.coerceAtMost(2)) {
                 bestScore = score
                 bestUrl = href
+            }
+        }
+        return bestUrl
+    }
+
+    fun findEpisodeLinkOnSeriesPage(
+        seriesHtml: String,
+        episodeNumber: Int,
+        seasonNumber: Int? = null,
+        baseHost: String = "",
+    ): String? {
+        if (episodeNumber <= 0) return null
+        val epPatterns = buildList {
+            if (seasonNumber != null && seasonNumber > 0) {
+                add("s${seasonNumber}e$episodeNumber")
+                add("${seasonNumber}x$episodeNumber")
+                add("season-$seasonNumber-episode-$episodeNumber")
+            }
+            add("episode-$episodeNumber")
+            add("episode/$episodeNumber")
+            add("ep-$episodeNumber")
+            add("episode $episodeNumber")
+        }
+        var bestUrl: String? = null
+        ANCHOR_HREF_REGEX.findAll(seriesHtml).forEach { match ->
+            val href = UrlSecurity.sanitizeHttpsUrlOrNull(match.groupValues[1]) ?: return@forEach
+            if (baseHost.isNotBlank() && !href.contains(baseHost, ignoreCase = true)) return@forEach
+            val text = match.groupValues[2].replace(Regex("<[^>]+>"), " ")
+            val combined = "$href $text".lowercase()
+            if (epPatterns.any { combined.contains(it) }) {
+                bestUrl = href
+                return@forEach
             }
         }
         return bestUrl
@@ -183,16 +307,33 @@ object OnDeviceHtmlStreamExtractor {
         httpClient: OkHttpClient,
         url: String,
         referer: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): String? {
         val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(url) ?: return null
+        val userAgent = extraHeaders.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?: MOBILE_USER_AGENT
+        val effectiveReferer = referer ?: extraHeaders.entries
+            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+            ?.value
         val builder = Request.Builder()
             .url(safeUrl)
-            .header("User-Agent", MOBILE_USER_AGENT)
+            .header("User-Agent", userAgent)
             .header("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
             .get()
-        UrlSecurity.sanitizeHttpsUrlOrNull(referer)?.let { ref ->
+        UrlSecurity.sanitizeHttpsUrlOrNull(effectiveReferer)?.let { ref ->
             builder.header("Referer", ref)
             extractOrigin(ref)?.let { builder.header("Origin", it) }
+        }
+        extraHeaders.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank() &&
+                !k.equals("User-Agent", true) &&
+                !k.equals("Referer", true) &&
+                !k.equals("Origin", true)
+            ) {
+                builder.header(k, v)
+            }
         }
         return runCatching {
             httpClient.newCall(builder.build()).execute().use { resp ->
@@ -250,44 +391,85 @@ class HindiMovieSiteExtractor(
         val searchPath = (endpoint.searchPath ?: "/?s={query}").replace("{query}", encoded)
         val searchUrl = if (searchPath.startsWith("https://")) searchPath else "$baseUrl$searchPath"
 
-        val searchHtml = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, searchUrl, referer = "$baseUrl/")
-            ?: return@withContext emptyList()
-
         val baseHost = runCatching { java.net.URI(baseUrl).host.orEmpty() }.getOrDefault("")
-        val detailUrl = OnDeviceHtmlStreamExtractor.findBestMatchingPageLink(searchHtml, query.searchTitle, baseHost)
-            ?: return@withContext emptyList()
+        val searchHtml = OnDeviceHtmlStreamExtractor.fetchHtml(
+            httpClient = httpClient,
+            url = searchUrl,
+            referer = "$baseUrl/",
+            extraHeaders = endpoint.headers,
+        )
+        val detailUrl = searchHtml?.let {
+            OnDeviceHtmlStreamExtractor.findBestMatchingPageLink(it, query.searchTitle, baseHost)
+        } ?: OnDeviceHtmlStreamExtractor.findBestMatchingWpJsonPostUrl(
+            httpClient = httpClient,
+            baseUrl = baseUrl,
+            queryTitle = query.searchTitle,
+            extraHeaders = endpoint.headers,
+        ) ?: return@withContext emptyList()
 
-        val detailHtml = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, detailUrl, referer = searchUrl)
-            ?: return@withContext emptyList()
+        val initialDetailHtml = OnDeviceHtmlStreamExtractor.fetchHtml(
+            httpClient = httpClient,
+            url = detailUrl,
+            referer = searchUrl,
+            extraHeaders = endpoint.headers,
+        ) ?: return@withContext emptyList()
+
+        val targetPageUrl: String
+        val targetHtml: String
+        val epLink = if (query.source.isSeries && query.episodeNumber != null) {
+            OnDeviceHtmlStreamExtractor.findEpisodeLinkOnSeriesPage(
+                seriesHtml = initialDetailHtml,
+                episodeNumber = query.episodeNumber,
+                seasonNumber = query.seasonNumber,
+                baseHost = baseHost,
+            )
+        } else {
+            null
+        }
+        if (epLink != null) {
+            val fetchedEp = OnDeviceHtmlStreamExtractor.fetchHtml(
+                httpClient = httpClient,
+                url = epLink,
+                referer = detailUrl,
+                extraHeaders = endpoint.headers,
+            )
+            if (fetchedEp != null) {
+                targetPageUrl = epLink
+                targetHtml = fetchedEp
+            } else {
+                targetPageUrl = detailUrl
+                targetHtml = initialDetailHtml
+            }
+        } else {
+            targetPageUrl = detailUrl
+            targetHtml = initialDetailHtml
+        }
 
         val fallbackLangs = endpoint.languages.mapNotNull { StreamLanguageDetector.canonicalLabel(it) }
             .ifEmpty { listOf("Hindi") }
         val direct = OnDeviceHtmlStreamExtractor.extractCandidatesFromHtml(
-            html = detailHtml,
-            pageUrl = detailUrl,
+            html = targetHtml,
+            pageUrl = targetPageUrl,
             sourceName = displayName,
             providerId = providerId,
             defaultLanguages = fallbackLangs,
             extraContextText = "$displayName Hindi Dual Audio ${query.searchTitle}",
+            configuredHeaders = endpoint.headers,
         )
         if (direct.isNotEmpty()) {
             return@withContext ProviderManager.filterAndRankCandidates(direct, query.preferredAudioLanguage)
         }
 
-        // Follow up to 2 embedded player iframes for direct .m3u8/.mp4 links
-        val iframeCandidates = mutableListOf<StreamCandidate>()
-        for (iframeUrl in OnDeviceHtmlStreamExtractor.extractIframeUrls(detailHtml).take(2)) {
-            val iframeHtml = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, iframeUrl, referer = detailUrl)
-                ?: continue
-            iframeCandidates += OnDeviceHtmlStreamExtractor.extractCandidatesFromHtml(
-                html = iframeHtml,
-                pageUrl = iframeUrl,
-                sourceName = displayName,
-                providerId = providerId,
-                defaultLanguages = fallbackLangs,
-                extraContextText = "$displayName Hindi ${query.searchTitle}",
-            )
-        }
+        val iframeCandidates = OnDeviceHtmlStreamExtractor.extractFromIframes(
+            httpClient = httpClient,
+            html = targetHtml,
+            parentUrl = targetPageUrl,
+            sourceName = displayName,
+            providerId = providerId,
+            fallbackLanguages = fallbackLangs,
+            configuredHeaders = endpoint.headers,
+            extraContextText = "$displayName Hindi ${query.searchTitle}",
+        )
         ProviderManager.filterAndRankCandidates(iframeCandidates, query.preferredAudioLanguage)
     }
 
@@ -473,48 +655,77 @@ class HindiAnimeSiteExtractor(
         val title = query.searchTitle
         if (title.isBlank() || title.all { it.isDigit() }) return@withContext emptyList()
 
-        val epSuffix = query.episodeNumber?.takeIf { it > 0 }?.let { " episode $it" }.orEmpty()
-        val encoded = URLEncoder.encode("$title$epSuffix", "UTF-8")
+        val encoded = URLEncoder.encode(title, "UTF-8")
         val searchPath = (endpoint.searchPath ?: "/?s={query}").replace("{query}", encoded)
         val searchUrl = if (searchPath.startsWith("https://")) searchPath else "$baseUrl$searchPath"
 
-        val searchHtml = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, searchUrl, referer = "$baseUrl/")
-            ?: return@withContext emptyList()
-
         val baseHost = runCatching { java.net.URI(baseUrl).host.orEmpty() }.getOrDefault("")
-        val episodeUrl = OnDeviceHtmlStreamExtractor.findBestMatchingPageLink(searchHtml, title, baseHost)
-            ?: return@withContext emptyList()
+        val searchHtml = OnDeviceHtmlStreamExtractor.fetchHtml(
+            httpClient = httpClient,
+            url = searchUrl,
+            referer = "$baseUrl/",
+            extraHeaders = endpoint.headers,
+        )
+        val showUrl = searchHtml?.let {
+            OnDeviceHtmlStreamExtractor.findBestMatchingPageLink(it, title, baseHost)
+        } ?: OnDeviceHtmlStreamExtractor.findBestMatchingWpJsonPostUrl(
+            httpClient = httpClient,
+            baseUrl = baseUrl,
+            queryTitle = title,
+            extraHeaders = endpoint.headers,
+        ) ?: return@withContext emptyList()
 
-        val epHtml = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, episodeUrl, referer = searchUrl)
-            ?: return@withContext emptyList()
+        val showHtml = OnDeviceHtmlStreamExtractor.fetchHtml(
+            httpClient = httpClient,
+            url = showUrl,
+            referer = searchUrl,
+            extraHeaders = endpoint.headers,
+        ) ?: return@withContext emptyList()
+
+        val epNumber = query.episodeNumber ?: 1
+        val episodeLink = OnDeviceHtmlStreamExtractor.findEpisodeLinkOnSeriesPage(
+            seriesHtml = showHtml,
+            episodeNumber = epNumber,
+            seasonNumber = query.seasonNumber,
+            baseHost = baseHost,
+        )
+        val targetUrl = episodeLink ?: showUrl
+        val targetHtml = if (episodeLink != null) {
+            OnDeviceHtmlStreamExtractor.fetchHtml(
+                httpClient = httpClient,
+                url = episodeLink,
+                referer = showUrl,
+                extraHeaders = endpoint.headers,
+            ) ?: showHtml
+        } else {
+            showHtml
+        }
 
         val fallbackLangs = endpoint.languages.mapNotNull { StreamLanguageDetector.canonicalLabel(it) }
             .ifEmpty { listOf("Hindi", "Dual Audio") }
         val direct = OnDeviceHtmlStreamExtractor.extractCandidatesFromHtml(
-            html = epHtml,
-            pageUrl = episodeUrl,
+            html = targetHtml,
+            pageUrl = targetUrl,
             sourceName = displayName,
             providerId = providerId,
             defaultLanguages = fallbackLangs,
             extraContextText = "$displayName Hindi Dub $title",
+            configuredHeaders = endpoint.headers,
         )
         if (direct.isNotEmpty()) {
             return@withContext ProviderManager.filterAndRankCandidates(direct, query.preferredAudioLanguage)
         }
 
-        val iframeResults = mutableListOf<StreamCandidate>()
-        for (iframeUrl in OnDeviceHtmlStreamExtractor.extractIframeUrls(epHtml).take(2)) {
-            val iframeHtml = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, iframeUrl, referer = episodeUrl)
-                ?: continue
-            iframeResults += OnDeviceHtmlStreamExtractor.extractCandidatesFromHtml(
-                html = iframeHtml,
-                pageUrl = iframeUrl,
-                sourceName = displayName,
-                providerId = providerId,
-                defaultLanguages = fallbackLangs,
-                extraContextText = "$displayName Hindi Dub $title",
-            )
-        }
+        val iframeResults = OnDeviceHtmlStreamExtractor.extractFromIframes(
+            httpClient = httpClient,
+            html = targetHtml,
+            parentUrl = targetUrl,
+            sourceName = displayName,
+            providerId = providerId,
+            fallbackLanguages = fallbackLangs,
+            configuredHeaders = endpoint.headers,
+            extraContextText = "$displayName Hindi Dub $title",
+        )
         ProviderManager.filterAndRankCandidates(iframeResults, query.preferredAudioLanguage)
     }
 
@@ -522,7 +733,7 @@ class HindiAnimeSiteExtractor(
         val target = UrlSecurity.sanitizeHttpsUrlOrNull(overrideBaseUrl ?: endpoint.baseUrl)
             ?: return@withContext ProviderHealthResult(providerId, false, statusReason = ProviderHealthStatus.NOT_CONFIGURED)
         val start = System.currentTimeMillis()
-        val ok = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, target) != null
+        val ok = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, target, extraHeaders = endpoint.headers) != null
         ProviderHealthResult(
             providerId = providerId,
             isHealthy = ok,
@@ -533,9 +744,11 @@ class HindiAnimeSiteExtractor(
 }
 
 /**
- * On-device Sub / Eng Dub multi-mirror anime extractor (HiAnime / AniWatch / Consumet-compatible)
- * operating directly from the Android device over the shared DoH-enabled [OkHttpClient] with
- * zero Render server dependency.
+ * On-device Sub / Eng Dub multi-mirror anime extractor supporting:
+ * - AllAnime GraphQL/JSON (`allanime_graphql` -> [AllAnimeExtractor])
+ * - Consumet-compatible anime APIs (`consumet_anime`)
+ * - Direct HTML + iframe embed mirrors (`hianime_hls`, `gogo_anime`) using [EmbedStreamExtractorRegistry]
+ *   (Vidhide, Streamwish, Filemoon, Mp4upload, Kwix/Pahe).
  */
 class OnDeviceAnimeMirrorProvider(
     private val endpoint: ResolvedProviderEndpoint,
@@ -551,6 +764,15 @@ class OnDeviceAnimeMirrorProvider(
 
     private val consumetSourcesAdapter = moshi.adapter(ConsumetWatchResponseDto::class.java)
 
+    private val isAllAnimeAdapter: Boolean
+        get() = endpoint.adapter.equals("allanime_graphql", ignoreCase = true) ||
+            endpoint.type.equals("allanime_graphql", ignoreCase = true) ||
+            endpoint.baseUrl.contains("allanime", ignoreCase = true)
+
+    private val isConsumetAdapter: Boolean
+        get() = endpoint.type.equals("consumet_anime", ignoreCase = true) ||
+            endpoint.adapter.equals("consumet_anime", ignoreCase = true)
+
     override suspend fun isEnabled(): Boolean =
         UrlSecurity.sanitizeHttpsUrlOrNull(endpoint.baseUrl) != null &&
             !StreamContentFilter.isBlockedAddonEndpoint(endpoint.id, endpoint.baseUrl)
@@ -564,9 +786,9 @@ class OnDeviceAnimeMirrorProvider(
         val baseUrl = UrlSecurity.sanitizeHttpsUrlOrNull(endpoint.baseUrl)?.trimEnd('/')
             ?: return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.PROVIDER_NOT_CONFIGURED)
 
-        if (endpoint.type.equals("consumet_anime", ignoreCase = true)) {
+        if (isConsumetAdapter) {
             val infoUrl = "$baseUrl/meta/anilist/info/$anilistId?provider=gogoanime"
-            val json = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, infoUrl)
+            val json = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, infoUrl, extraHeaders = endpoint.headers)
                 ?: return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NETWORK_ERROR)
             val parsed = parseConsumetEpisodes(json, anilistId)
             return@withContext if (parsed.isNotEmpty()) {
@@ -574,6 +796,23 @@ class OnDeviceAnimeMirrorProvider(
             } else {
                 ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
             }
+        }
+        if (isAllAnimeAdapter) {
+            val mapping = AnimeIdMappingRepository.findByAnilistId(anilistId)
+            val title = titleByAnilistIdProvider(anilistId) ?: mapping?.canonicalTitle
+                ?: return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
+            val count = mapping?.knownEpisodeCount ?: 12
+            val eps = (1..count).map { num ->
+                AnimeEpisode(
+                    episodeId = "${providerId}:$anilistId:ep$num",
+                    number = num,
+                    title = "$title - Episode $num",
+                    hasSub = true,
+                    hasDub = true,
+                    hasHindiDub = AnimeIdMappingRepository.hasKnownHindiDub(anilistId),
+                )
+            }
+            return@withContext ProviderResult.Success(eps)
         }
         ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
     }
@@ -587,12 +826,23 @@ class OnDeviceAnimeMirrorProvider(
         val baseUrl = UrlSecurity.sanitizeHttpsUrlOrNull(endpoint.baseUrl)?.trimEnd('/')
             ?: return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.PROVIDER_NOT_CONFIGURED)
 
-        if (endpoint.type.equals("consumet_anime", ignoreCase = true)) {
-            val cleanEpId = episodeId.takeIf { it.isNotBlank() && !it.startsWith("hianime-") && !it.contains(":") }
-                ?: return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
+        if (isConsumetAdapter) {
+            var cleanEpId = episodeId.takeIf { it.isNotBlank() && !it.startsWith("hianime-") && !it.contains(":") }
+            if (cleanEpId == null) {
+                val infoUrl = "$baseUrl/meta/anilist/info/$anilistId?provider=gogoanime"
+                val infoJson = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, infoUrl, extraHeaders = endpoint.headers)
+                if (infoJson != null) {
+                    cleanEpId = parseConsumetEpisodes(infoJson, anilistId)
+                        .firstOrNull { it.number == episodeNumber }
+                        ?.episodeId
+                }
+            }
+            if (cleanEpId == null) {
+                return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
+            }
             val encodedEpId = URLEncoder.encode(cleanEpId, "UTF-8")
             val watchUrl = "$baseUrl/meta/anilist/watch/$encodedEpId"
-            val json = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, watchUrl)
+            val json = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, watchUrl, extraHeaders = endpoint.headers)
                 ?: return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NETWORK_ERROR)
             val dto = runCatching { consumetSourcesAdapter.fromJson(json) }.getOrNull()
                 ?: return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
@@ -637,7 +887,6 @@ class OnDeviceAnimeMirrorProvider(
             )
         }
 
-        // Direct HTML/iframe mirror fallback (HiAnime / AniWatch mirror domains)
         val title = titleByAnilistIdProvider(anilistId)
             ?: AnimeIdMappingRepository.findByAnilistId(anilistId)?.canonicalTitle
             ?: return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
@@ -682,32 +931,102 @@ class OnDeviceAnimeMirrorProvider(
         val title = query.searchTitle
         if (title.isBlank() || title.all { it.isDigit() }) return@withContext emptyList()
 
+        if (isAllAnimeAdapter) {
+            val epNum = query.episodeNumber?.takeIf { it > 0 } ?: 1
+            val preferDub = query.preferredAudioLanguage == AudioLanguagePreference.ENGLISH
+            val primary = AllAnimeExtractor.resolveEpisodeStreams(
+                httpClient = httpClient,
+                apiBaseUrl = baseUrl,
+                title = title,
+                episodeNumber = epNum,
+                isDub = preferDub,
+                providerId = providerId,
+                displayName = displayName,
+                configuredHeaders = endpoint.headers,
+            )
+            val candidates = primary.ifEmpty {
+                AllAnimeExtractor.resolveEpisodeStreams(
+                    httpClient = httpClient,
+                    apiBaseUrl = baseUrl,
+                    title = title,
+                    episodeNumber = epNum,
+                    isDub = !preferDub,
+                    providerId = providerId,
+                    displayName = displayName,
+                    configuredHeaders = endpoint.headers,
+                )
+            }
+            return@withContext ProviderManager.filterAndRankCandidates(candidates, query.preferredAudioLanguage)
+        }
+
         val encoded = URLEncoder.encode(title, "UTF-8")
-        val searchUrl = "$baseUrl/search?keyword=$encoded"
-        val searchHtml = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, searchUrl, referer = "$baseUrl/")
-            ?: return@withContext emptyList()
+        val searchPath = (endpoint.searchPath ?: "/search?keyword={query}").replace("{query}", encoded)
+        val searchUrl = if (searchPath.startsWith("https://")) searchPath else "$baseUrl$searchPath"
+        val searchHtml = OnDeviceHtmlStreamExtractor.fetchHtml(
+            httpClient = httpClient,
+            url = searchUrl,
+            referer = "$baseUrl/",
+            extraHeaders = endpoint.headers,
+        ) ?: return@withContext emptyList()
         val baseHost = runCatching { java.net.URI(baseUrl).host.orEmpty() }.getOrDefault("")
         val detailUrl = OnDeviceHtmlStreamExtractor.findBestMatchingPageLink(searchHtml, title, baseHost)
             ?: return@withContext emptyList()
-        val detailHtml = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, detailUrl, referer = searchUrl)
-            ?: return@withContext emptyList()
+        val detailHtml = OnDeviceHtmlStreamExtractor.fetchHtml(
+            httpClient = httpClient,
+            url = detailUrl,
+            referer = searchUrl,
+            extraHeaders = endpoint.headers,
+        ) ?: return@withContext emptyList()
+
+        val epNumber = query.episodeNumber ?: 1
+        val epLink = OnDeviceHtmlStreamExtractor.findEpisodeLinkOnSeriesPage(
+            seriesHtml = detailHtml,
+            episodeNumber = epNumber,
+            seasonNumber = query.seasonNumber,
+            baseHost = baseHost,
+        )
+        val targetUrl = epLink ?: detailUrl
+        val targetHtml = if (epLink != null) {
+            OnDeviceHtmlStreamExtractor.fetchHtml(
+                httpClient = httpClient,
+                url = epLink,
+                referer = detailUrl,
+                extraHeaders = endpoint.headers,
+            ) ?: detailHtml
+        } else {
+            detailHtml
+        }
 
         val direct = OnDeviceHtmlStreamExtractor.extractCandidatesFromHtml(
-            html = detailHtml,
-            pageUrl = detailUrl,
+            html = targetHtml,
+            pageUrl = targetUrl,
             sourceName = displayName,
             providerId = providerId,
             defaultLanguages = listOf("Japanese", "English"),
             extraContextText = title,
+            configuredHeaders = endpoint.headers,
         )
-        ProviderManager.filterAndRankCandidates(direct, query.preferredAudioLanguage)
+        if (direct.isNotEmpty()) {
+            return@withContext ProviderManager.filterAndRankCandidates(direct, query.preferredAudioLanguage)
+        }
+        val iframeCandidates = OnDeviceHtmlStreamExtractor.extractFromIframes(
+            httpClient = httpClient,
+            html = targetHtml,
+            parentUrl = targetUrl,
+            sourceName = displayName,
+            providerId = providerId,
+            fallbackLanguages = listOf("Japanese", "English"),
+            configuredHeaders = endpoint.headers,
+            extraContextText = title,
+        )
+        ProviderManager.filterAndRankCandidates(iframeCandidates, query.preferredAudioLanguage)
     }
 
     override suspend fun testConnection(overrideBaseUrl: String?): ProviderHealthResult = withContext(Dispatchers.IO) {
         val target = UrlSecurity.sanitizeHttpsUrlOrNull(overrideBaseUrl ?: endpoint.baseUrl)
             ?: return@withContext ProviderHealthResult(providerId, false, statusReason = ProviderHealthStatus.NOT_CONFIGURED)
         val start = System.currentTimeMillis()
-        val ok = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, target) != null
+        val ok = OnDeviceHtmlStreamExtractor.fetchHtml(httpClient, target, extraHeaders = endpoint.headers) != null
         ProviderHealthResult(
             providerId = providerId,
             isHealthy = ok,

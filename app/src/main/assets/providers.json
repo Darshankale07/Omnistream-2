@@ -31,82 +31,145 @@
   },
   "stremioAddons": [
     {
-      "id": "india_streams",
-      "name": "IndiaStreams",
-      "manifestUrl": "https://indiastreams.rdata.in/manifest.json",
-      "roles": ["catalog"],
-      "types": ["movie", "series"],
+      "id": "nuvio_streams",
+      "name": "Nuvio Streams",
+      "manifestUrl": "https://nuviostreams.hayd.uk/manifest.json",
       "enabled": true,
+      "roles": ["stream"],
+      "types": ["movie", "series", "anime"],
+      "languages": ["en", "hi", "ja"],
       "priority": 1
+    },
+    {
+      "id": "webstreamr",
+      "name": "WebStreamr",
+      "manifestUrl": "https://webstreamr.hayd.uk/manifest.json",
+      "enabled": true,
+      "roles": ["stream"],
+      "types": ["movie", "series", "anime"],
+      "languages": ["en", "hi", "ja"],
+      "priority": 2
     },
     {
       "id": "desiflix",
       "name": "DesiFlix",
       "manifestUrl": "https://manifest.desitvhub.eu.org/manifest.json",
+      "enabled": true,
       "roles": ["catalog", "meta", "stream"],
       "types": ["movie", "series"],
       "languages": ["hi", "en"],
+      "priority": 3
+    },
+    {
+      "id": "india_streams",
+      "name": "IndiaStreams",
+      "manifestUrl": "https://indiastreams.rdata.in/manifest.json",
       "enabled": true,
-      "priority": 2
+      "roles": ["catalog", "stream"],
+      "types": ["movie", "series"],
+      "languages": ["hi", "en", "ta", "te"],
+      "priority": 4
     },
     {
       "id": "opensubtitles_v3",
       "name": "OpenSubtitles v3",
       "manifestUrl": "https://opensubtitles-v3.strem.io/manifest.json",
+      "enabled": true,
       "roles": ["subtitles"],
       "types": ["movie", "series", "anime"],
-      "enabled": true,
+      "languages": ["en", "hi"],
       "priority": 1
-    },
-    {
-      "id": "custom_http_stream_addon",
-      "name": "HTTP Stream Addon",
-      "manifestUrl": "https://YOUR-ACTIVE-HTTP-ADDON-DOMAIN/manifest.json",
-      "roles": ["stream"],
-      "types": ["movie", "series", "anime"],
-      "enabled": false,
-      "priority": 3
     }
   ],
   "onDeviceExtractors": [
     {
-      "id": "hindi_anime_primary",
-      "name": "Hindi Dub Anime (Primary)",
-      "adapter": "hindi_anime_embed",
+      "id": "allanime_sub_dub",
+      "name": "AllAnime Sub/Dub",
+      "enabled": true,
+      "adapter": "allanime_graphql",
+      "baseUrl": "https://api.allanime.day/api",
       "types": ["anime"],
-      "languages": ["hi", "en", "ja"],
-      "baseUrl": "https://UPDATE-WITH-CURRENT-HINDI-ANIME-DOMAIN",
+      "languages": ["ja", "en"],
+      "priority": 1,
       "headers": {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-      },
-      "enabled": false,
-      "priority": 1
+        "Referer": "https://allmanga.to",
+        "Origin": "https://allmanga.to",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      }
+    },
+    {
+      "id": "hindi_anime_primary",
+      "name": "Hindi Anime (Primary)",
+      "enabled": true,
+      "adapter": "hindi_anime_embed",
+      "baseUrl": "https://watchanimeworld.in",
+      "searchPath": "/?s={query}",
+      "types": ["anime"],
+      "languages": ["hi", "ta", "te", "en", "ja"],
+      "priority": 1,
+      "headers": {
+        "Referer": "https://watchanimeworld.in/",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+      }
+    },
+    {
+      "id": "hindi_anime_secondary",
+      "name": "Hindi Anime (Mirror)",
+      "enabled": true,
+      "adapter": "hindi_anime_embed",
+      "baseUrl": "https://animesalt.cc",
+      "searchPath": "/?s={query}",
+      "types": ["anime"],
+      "languages": ["hi", "ta", "te", "en", "ja"],
+      "priority": 2,
+      "headers": {
+        "Referer": "https://animesalt.cc/",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+      }
+    },
+    {
+      "id": "anime_sub_dub_fallback",
+      "name": "Anime Sub/Dub (HiAnime)",
+      "enabled": true,
+      "adapter": "hianime_hls",
+      "baseUrl": "https://hianime.to",
+      "types": ["anime"],
+      "languages": ["ja", "en"],
+      "priority": 2,
+      "headers": {
+        "Referer": "https://hianime.to/",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+      }
     },
     {
       "id": "hindi_movies_primary",
       "name": "Hindi Movies & Series (Primary)",
+      "enabled": true,
       "adapter": "hindi_multi_host",
+      "baseUrl": "https://multimovies.cloud",
+      "searchPath": "/?s={query}",
       "types": ["movie", "series"],
-      "languages": ["hi", "en"],
-      "baseUrl": "https://UPDATE-WITH-CURRENT-HINDI-MOVIE-DOMAIN",
+      "languages": ["hi", "ta", "te", "en"],
+      "priority": 1,
       "headers": {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-      },
-      "enabled": false,
-      "priority": 2
+        "Referer": "https://multimovies.cloud/",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+      }
     },
     {
-      "id": "anime_sub_dub_fallback",
-      "name": "Anime Sub & Eng Dub Fallback",
-      "adapter": "hianime_hls",
-      "types": ["anime"],
-      "languages": ["ja", "en"],
-      "baseUrl": "https://UPDATE-WITH-CURRENT-ANIME-SUB-DOMAIN",
+      "id": "hindi_movies_secondary",
+      "name": "Hindi Movies & Series (Mirror)",
+      "enabled": true,
+      "adapter": "hindi_multi_host",
+      "baseUrl": "https://moviesdrive.cv",
+      "searchPath": "/?s={query}",
+      "types": ["movie", "series"],
+      "languages": ["hi", "en"],
+      "priority": 2,
       "headers": {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-      },
-      "enabled": false,
-      "priority": 3
+        "Referer": "https://moviesdrive.cv/",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+      }
     }
   ],
   "filters": {

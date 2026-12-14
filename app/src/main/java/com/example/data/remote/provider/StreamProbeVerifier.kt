@@ -319,10 +319,7 @@ object StreamContentFilter {
 
     fun isValidHlsManifest(body: String): Boolean {
         val trimmed = body.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-        if (!trimmed.startsWith("#EXTM3U")) return false
-        return trimmed.contains("#EXTINF", ignoreCase = true) ||
-            trimmed.contains("#EXT-X-STREAM-INF", ignoreCase = true) ||
-            trimmed.contains("#EXT-X-TARGETDURATION", ignoreCase = true)
+        return trimmed.startsWith("#EXTM3U", ignoreCase = true)
     }
 
     fun isValidDashManifest(body: String): Boolean =
@@ -438,7 +435,7 @@ class HttpStreamProbeVerifier(
             .get()
         applySanitizedHeaders(reqBuilder, headers)
 
-        probeClient.newCall(reqBuilder.build()).execute().use { response ->
+        executeFollowingRedirects(reqBuilder.build()).use { response ->
             val finalUrl = response.request.url.toString()
             if (!UrlSecurity.isSafeHttpsUrl(finalUrl) || StreamContentFilter.isBlockedAddonHost(finalUrl)) {
                 return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
@@ -450,7 +447,11 @@ class HttpStreamProbeVerifier(
             if (StreamContentFilter.isRejectedContentType(contentType)) {
                 return StreamProbeResult.Rejected("Non-media content-type: $contentType", response.code)
             }
-            val snippet = readBoundedText(response, MAX_MANIFEST_PROBE_BYTES)
+            val rawBytes = readBoundedBytes(response, MAX_MANIFEST_PROBE_BYTES)
+            if (rawBytes.isEmpty()) {
+                return StreamProbeResult.Rejected("Empty manifest response", response.code)
+            }
+            val snippet = rawBytes.decodeToString()
             if (StreamContentFilter.isLikelyHtmlBody(snippet)) {
                 return StreamProbeResult.Rejected("HTML error page returned instead of manifest", response.code)
             }
@@ -458,27 +459,40 @@ class HttpStreamProbeVerifier(
             val isHls = StreamContentFilter.isValidHlsManifest(snippet)
             val isDash = !isHls && StreamContentFilter.isValidDashManifest(snippet)
             if (!isHls && !isDash) {
-                // If an extensionless URL actually returned binary video bytes, allow only if video/* header
-                if (StreamContentFilter.isPlayableContentType(contentType) &&
-                    contentType?.lowercase()?.startsWith("video/") == true
+                // Allow redirected progressive binary video payloads even under text/plain or octet-stream
+                if (looksLikeVideoMagicBytes(rawBytes) ||
+                    (StreamContentFilter.isPlayableContentType(contentType) &&
+                        contentType?.lowercase()?.startsWith("video/") == true)
                 ) {
                     val latency = (clock() - startedAt).coerceAtLeast(1L)
                     return StreamProbeResult.Verified(
                         latencyMs = latency,
                         resolvedUrl = finalUrl,
-                        detectedMimeType = contentType.substringBefore(';').trim(),
+                        detectedMimeType = contentType
+                            ?.substringBefore(';')
+                            ?.trim()
+                            ?.takeIf { it.startsWith("video/", ignoreCase = true) }
+                            ?: "video/mp4",
                     )
                 }
                 return StreamProbeResult.Rejected("Invalid HLS/DASH manifest payload", response.code)
             }
 
-            val parsedDuration = if (isHls) {
-                StreamContentFilter.parseHlsVodDurationSeconds(snippet)
+            // Only enforce VOD duration checks when we received a complete playlist (HTTP 200, not truncated 206)
+            val isCompleteManifest = response.code == 200 && rawBytes.size < MAX_MANIFEST_PROBE_BYTES
+            val parsedDuration = if (isCompleteManifest) {
+                if (isHls) {
+                    StreamContentFilter.parseHlsVodDurationSeconds(snippet)
+                } else {
+                    StreamContentFilter.parseDashDurationSeconds(snippet)
+                }
             } else {
-                StreamContentFilter.parseDashDurationSeconds(snippet)
+                null
             }
 
-            if (StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)) {
+            if (isCompleteManifest &&
+                StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)
+            ) {
                 return StreamProbeResult.Rejected(
                     "Short promo/placeholder clip detected (${parsedDuration}s)",
                     response.code,
@@ -507,7 +521,7 @@ class HttpStreamProbeVerifier(
         applySanitizedHeaders(headBuilder, headers)
 
         var shouldFallbackToRangeGet = false
-        probeClient.newCall(headBuilder.build()).execute().use { response ->
+        executeFollowingRedirects(headBuilder.build()).use { response ->
             val finalUrl = response.request.url.toString()
             if (!UrlSecurity.isSafeHttpsUrl(finalUrl) || StreamContentFilter.isBlockedAddonHost(finalUrl)) {
                 return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
@@ -539,7 +553,8 @@ class HttpStreamProbeVerifier(
                     }
                 }
 
-                405, 501 -> {
+                400, 403, 405, 501 -> {
+                    // Many streaming CDNs/proxies reject HEAD with 403 or 405 while allowing byte-range GET
                     shouldFallbackToRangeGet = true
                 }
 
@@ -553,14 +568,14 @@ class HttpStreamProbeVerifier(
             return StreamProbeResult.Rejected("Unverified progressive stream")
         }
 
-        // 2. Small byte-range GET (first 64 KB) to confirm media/manifest vs HTML error page
+        // 2. Lightweight byte-range GET (`Range: bytes=0-1023`) to confirm HLS/DASH manifest or video magic bytes
         val getBuilder = Request.Builder()
             .url(url)
-            .header("Range", "bytes=0-65535")
+            .header("Range", "bytes=0-1023")
             .get()
         applySanitizedHeaders(getBuilder, headers)
 
-        probeClient.newCall(getBuilder.build()).execute().use { response ->
+        executeFollowingRedirects(getBuilder.build()).use { response ->
             val finalUrl = response.request.url.toString()
             if (!UrlSecurity.isSafeHttpsUrl(finalUrl) || StreamContentFilter.isBlockedAddonHost(finalUrl)) {
                 return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
@@ -583,10 +598,17 @@ class HttpStreamProbeVerifier(
                 return StreamProbeResult.Rejected("HTML error page returned", response.code)
             }
 
-            // Check if this extensionless URL actually serves an HLS or DASH manifest
+            // Accept HLS manifests even under text/plain or application/octet-stream or short EXT-X-TARGETDURATION
             if (StreamContentFilter.isValidHlsManifest(textPreview)) {
-                val parsedDuration = StreamContentFilter.parseHlsVodDurationSeconds(textPreview)
-                if (StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)) {
+                val isCompleteManifest = response.code == 200 && bytes.size < MAX_RANGE_PROBE_BYTES
+                val parsedDuration = if (isCompleteManifest) {
+                    StreamContentFilter.parseHlsVodDurationSeconds(textPreview)
+                } else {
+                    null
+                }
+                if (isCompleteManifest &&
+                    StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)
+                ) {
                     return StreamProbeResult.Rejected("Short HLS promo clip (${parsedDuration}s)", response.code)
                 }
                 val latency = (clock() - startedAt).coerceAtLeast(1L)
@@ -598,8 +620,15 @@ class HttpStreamProbeVerifier(
                 )
             }
             if (StreamContentFilter.isValidDashManifest(textPreview)) {
-                val parsedDuration = StreamContentFilter.parseDashDurationSeconds(textPreview)
-                if (StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)) {
+                val isCompleteManifest = response.code == 200 && bytes.size < MAX_RANGE_PROBE_BYTES
+                val parsedDuration = if (isCompleteManifest) {
+                    StreamContentFilter.parseDashDurationSeconds(textPreview)
+                } else {
+                    null
+                }
+                if (isCompleteManifest &&
+                    StreamContentFilter.isPlaceholderDuration(parsedDuration, expectedDurationSeconds, isLive)
+                ) {
                     return StreamProbeResult.Rejected("Short DASH promo clip (${parsedDuration}s)", response.code)
                 }
                 val latency = (clock() - startedAt).coerceAtLeast(1L)
@@ -614,7 +643,12 @@ class HttpStreamProbeVerifier(
             val normalizedType = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
             val isBinaryVideoContainer = looksLikeVideoMagicBytes(bytes)
             if (StreamContentFilter.isPlayableContentType(contentType) ||
-                ((normalizedType == "application/octet-stream" || normalizedType == "binary/octet-stream" || normalizedType.isEmpty()) && isBinaryVideoContainer)
+                (isBinaryVideoContainer && (
+                    normalizedType == "application/octet-stream" ||
+                        normalizedType == "binary/octet-stream" ||
+                        normalizedType == "text/plain" ||
+                        normalizedType.isEmpty()
+                    ))
             ) {
                 val totalBytes = parseTotalBytesFromRangeOrLength(response)
                 if (!isLive && totalBytes != null && totalBytes in 1L until StreamContentFilter.MIN_PROGRESSIVE_VIDEO_BYTES) {
@@ -633,10 +667,15 @@ class HttpStreamProbeVerifier(
     }
 
     private fun applySanitizedHeaders(builder: Request.Builder, headers: Map<String, String>) {
+        var hasUserAgent = false
         headers.forEach { (k, v) ->
             if (!k.equals("Range", ignoreCase = true) && !k.equals("Host", ignoreCase = true)) {
+                if (k.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
                 runCatching { builder.header(k, v) }
             }
+        }
+        if (!hasUserAgent) {
+            builder.header("User-Agent", DEFAULT_PROBE_USER_AGENT)
         }
     }
 
@@ -654,13 +693,50 @@ class HttpStreamProbeVerifier(
         return baos.toByteArray()
     }
 
+    /**
+     * Executes [initialRequest] while following up to 5 HTTP 301/302/303/307/308 redirects.
+     * OkHttp handles redirects at the transport layer, and this explicit loop ensures redirected
+     * `.m3u8` / `.mp4` final URLs are captured consistently even when custom interceptors or
+     * proxy gateways return raw 3xx responses.
+     */
+    private fun executeFollowingRedirects(initialRequest: Request, maxRedirects: Int = 5): okhttp3.Response {
+        var currentRequest = initialRequest
+        var redirects = 0
+        while (true) {
+            val response = probeClient.newCall(currentRequest).execute()
+            val code = response.code
+            val location = response.header("Location")?.trim()
+            if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) &&
+                !location.isNullOrEmpty() &&
+                redirects < maxRedirects
+            ) {
+                val resolvedHttpUrl = currentRequest.url.resolve(location)
+                if (resolvedHttpUrl == null || !UrlSecurity.isSafeHttpsUrl(resolvedHttpUrl.toString())) {
+                    return response
+                }
+                response.close()
+                currentRequest = currentRequest.newBuilder()
+                    .url(resolvedHttpUrl)
+                    .build()
+                redirects++
+                continue
+            }
+            return response
+        }
+    }
+
     private fun parseTotalBytesFromRangeOrLength(response: okhttp3.Response): Long? {
         val contentRange = response.header("Content-Range")
         if (!contentRange.isNullOrBlank() && contentRange.contains('/')) {
             val totalPart = contentRange.substringAfterLast('/').trim()
             totalPart.toLongOrNull()?.let { return it }
         }
-        return response.header("Content-Length")?.trim()?.toLongOrNull()
+        // On HTTP 206 Partial Content, Content-Length is only the requested range chunk (e.g. 1024 bytes), not total file size.
+        return if (response.code == 200) {
+            response.header("Content-Length")?.trim()?.toLongOrNull()
+        } else {
+            null
+        }
     }
 
     private fun looksLikeVideoMagicBytes(bytes: ByteArray): Boolean {
@@ -681,6 +757,8 @@ class HttpStreamProbeVerifier(
         if (bytes[0] == 0x47.toByte()) return true
         // OggS / FLV / RIFF AVI
         if (bytes[0] == 'F'.code.toByte() && bytes[1] == 'L'.code.toByte() && bytes[2] == 'V'.code.toByte()) return true
+        if (bytes[0] == 'O'.code.toByte() && bytes[1] == 'g'.code.toByte() && bytes[2] == 'g'.code.toByte() && bytes[3] == 'S'.code.toByte()) return true
+        if (bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte()) return true
         return false
     }
 
@@ -688,5 +766,7 @@ class HttpStreamProbeVerifier(
         const val DEFAULT_PROBE_TIMEOUT_MS: Long = 5_000L
         private const val MAX_MANIFEST_PROBE_BYTES: Int = 64 * 1024
         private const val MAX_RANGE_PROBE_BYTES: Int = 64 * 1024
+        private const val DEFAULT_PROBE_USER_AGENT: String =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
 }

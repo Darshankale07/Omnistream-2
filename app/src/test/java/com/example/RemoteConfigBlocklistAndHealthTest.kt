@@ -120,24 +120,26 @@ class RemoteConfigBlocklistAndHealthTest {
         assertEquals("https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json", config.metadata.animeIdMapUrl)
         assertEquals("https://graphql.anilist.co", config.metadata.aniListGraphQl)
 
-        // Enabled Stremio addons (3 enabled; 1 disabled placeholder excluded from active playback)
-        assertEquals(3, config.stremioAddons.size)
-        assertEquals("https://indiastreams.rdata.in/manifest.json", config.stremioAddons.first { it.id == "india_streams" }.baseUrl)
+        // Enabled Stremio addons (5 enabled; 1 disabled placeholder excluded from active playback)
+        assertEquals(5, config.stremioAddons.size)
+        assertEquals("https://nuviostreams.hayd.uk/manifest.json", config.stremioAddons.first { it.id == "nuvio_streams" }.baseUrl)
+        assertEquals("https://webstreamr.hayd.uk/manifest.json", config.stremioAddons.first { it.id == "webstreamr" }.baseUrl)
         assertEquals("https://manifest.desitvhub.eu.org/manifest.json", config.stremioAddons.first { it.id == "desiflix" }.baseUrl)
+        assertEquals("https://indiastreams.rdata.in/manifest.json", config.stremioAddons.first { it.id == "india_streams" }.baseUrl)
         assertEquals("https://opensubtitles-v3.strem.io/manifest.json", config.stremioAddons.first { it.id == "opensubtitles_v3" }.baseUrl)
         assertTrue(config.stremioAddons.none { it.id == "custom_http_stream_addon" })
 
-        // Stream-capable Stremio helper filters out catalog-only / subtitle-only addons
+        // Stream-capable Stremio helper filters out subtitle-only addons (opensubtitles_v3)
         val streamCapable = repo.getStreamCapableStremioAddonEndpoints()
-        assertEquals(listOf("desiflix"), streamCapable.map { it.id })
+        assertEquals(listOf("nuvio_streams", "webstreamr", "desiflix", "india_streams"), streamCapable.map { it.id })
 
-        // Disabled placeholder extractors stay out of active lists but present in diagnostics
-        assertTrue(config.hindiMovieDomains.isEmpty())
-        assertTrue(config.hindiAnimeDomains.isEmpty())
-        assertTrue(config.animeMirrorDomains.isEmpty())
-        assertEquals(4, config.allConfiguredStremioAddons.size)
-        assertEquals(3, config.allConfiguredExtractors.size)
-        assertTrue(config.allConfiguredExtractors.all { it.isPlaceholder && !it.enabled })
+        // Active on-device extractors configured in providers.json (Hindi movies, Hindi anime, AllAnime/HiAnime)
+        assertEquals(2, config.hindiMovieDomains.size)
+        assertEquals(2, config.hindiAnimeDomains.size)
+        assertEquals(2, config.animeMirrorDomains.size)
+        assertEquals(5, config.allConfiguredStremioAddons.size)
+        assertEquals(6, config.allConfiguredExtractors.size)
+        assertTrue(config.allConfiguredExtractors.all { it.enabled && !it.isPlaceholder })
 
         assertTrue(UrlSecurity.isPlaceholderProviderUrl("https://YOUR-ACTIVE-HTTP-ADDON-DOMAIN/manifest.json"))
         assertTrue(UrlSecurity.isPlaceholderProviderUrl("https://UPDATE-WITH-CURRENT-HINDI-ANIME-DOMAIN"))

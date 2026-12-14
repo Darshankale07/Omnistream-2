@@ -968,6 +968,9 @@ internal fun AdvancedDeveloperSubScreen(
                 onRunHealthPing = {
                     viewModel.runProviderHealthCheck(forceRefreshConfig = false) { msg -> onToast(msg) }
                 },
+                onRunStreamResolutionTest = {
+                    viewModel.runStreamResolutionTest { msg -> onToast(msg) }
+                },
                 onSaveCustomUrl = { rawUrl ->
                     viewModel.saveProvidersConfigUrl(rawUrl) { _, msg -> onToast(msg) }
                 },

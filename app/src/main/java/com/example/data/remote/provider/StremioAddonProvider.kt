@@ -1,6 +1,17 @@
 package com.example.data.remote.provider
 
+import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
+import com.example.anime.data.remote.provider.AnimeStreamProvider
+import com.example.anime.data.remote.provider.ProviderResult
+import com.example.anime.domain.model.AnimeAudioTrack
+import com.example.anime.domain.model.AnimeEpisode
+import com.example.anime.domain.model.AnimeErrorReason
+import com.example.anime.domain.model.AnimeResolvedStream
 import com.example.anime.domain.model.AnimeStreamHeaders
+import com.example.anime.domain.model.AnimeStreamQualitySource
+import com.example.anime.domain.model.AnimeSubtitleTrack
+import com.example.anime.domain.model.ProviderHealthResult
+import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
 import com.example.data.remote.subtitles.OpenSubtitlesResponseDto
@@ -16,6 +27,9 @@ import com.example.domain.model.StreamAudioVariant
 import com.example.domain.model.StreamQualityOption
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -44,6 +58,34 @@ data class StremioManifestDto(
             else -> null
         }
     }.toSet()
+
+    /**
+     * Collects supported ID prefixes (e.g. `tt`, `tmdb`, `kitsu`, `mal`) from both top-level
+     * `manifest.idPrefixes` and any `stream` resource descriptor object inside `manifest.resources`.
+     */
+    fun streamIdPrefixes(): Set<String> {
+        val out = linkedSetOf<String>()
+        idPrefixes.orEmpty().forEach { raw ->
+            normalizePrefix(raw)?.let { out += it }
+        }
+        resources.orEmpty().forEach { entry ->
+            if (entry is Map<*, *>) {
+                val resName = (entry["name"] as? String)?.trim()?.lowercase()
+                if (resName == "stream") {
+                    val resPrefixes = entry["idPrefixes"] as? List<*>
+                    resPrefixes.orEmpty().forEach { raw ->
+                        normalizePrefix(raw as? String)?.let { out += it }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun normalizePrefix(raw: String?): String? {
+        val cleaned = raw?.trim()?.lowercase()?.trimEnd(':') ?: return null
+        return cleaned.takeIf { it.isNotEmpty() }
+    }
 }
 
 data class StremioProxyHeadersDto(
@@ -104,6 +146,35 @@ data class StremioManifestSummary(
     val baseUrl: String,
     val resources: Set<String>,
     val types: Set<String>,
+    val idPrefixes: Set<String> = emptySet(),
+) {
+    fun supportsIdPrefix(prefix: String): Boolean {
+        if (idPrefixes.isEmpty()) return true
+        val normalized = prefix.trim().lowercase().trimEnd(':')
+        return idPrefixes.any { it.equals(normalized, ignoreCase = true) }
+    }
+
+    fun supportsType(type: String): Boolean {
+        if (types.isEmpty()) return true
+        return types.any { it.equals(type.trim(), ignoreCase = true) }
+    }
+}
+
+/**
+ * Target `(type, contentId)` pair queried against a Stremio addon's `/stream/{type}/{id}.json` endpoint.
+ */
+data class StremioStreamTarget(
+    val stremioType: String,
+    val contentId: String,
+)
+
+/**
+ * Diagnostic summary returned when inspecting raw Stremio stream responses before verification.
+ */
+data class StremioRawFetchDiagnostic(
+    val queriedTargets: List<StremioStreamTarget>,
+    val rawCandidates: List<StreamCandidate>,
+    val failureReason: String? = null,
 )
 
 /**
@@ -112,10 +183,14 @@ data class StremioManifestSummary(
  *
  * Supports:
  * - Standard Stremio HTTPS `manifest.json` URLs (configured via Settings or `providers.json`)
+ * - Multi-ID resolution honoring manifest `idPrefixes`:
+ *   * Movies: `tt{imdbId}` and `tmdb:{tmdbId}`
+ *   * Series: `tt{imdbId}:{season}:{episode}` and `tmdb:{tmdbId}:{season}:{episode}`
+ *   * Anime: `tt{imdbId}:{season}:{episode}`, `kitsu:{kitsuId}:{episode}`, and `mal:{malId}:{episode}`
  * - Direct HTTPS streams (`stream.url` for HLS `.m3u8`, DASH `.mpd`, or progressive MP4)
- * - Per-stream HTTP headers via `behaviorHints.proxyHeaders.request` (Referer, Origin, User-Agent, Cookie, custom)
+ * - Full per-stream HTTP header preservation from `behaviorHints.proxyHeaders.request`
  * - Automatic extraction of multi-quality variants (`4K`/`1080p`/`720p`/`480p`/`360p`) and dub variants
- * - Strictly ignores non-HTTPS URLs and torrent/infoHash-only entries.
+ * - Strictly ignores non-HTTPS URLs and torrent/infoHash-only entries (unless Debrid is configured).
  */
 class StremioAddonProvider(
     private val httpClient: OkHttpClient,
@@ -123,6 +198,7 @@ class StremioAddonProvider(
     private val manifestUrlProvider: suspend () -> String?,
     override val providerId: String = PROVIDER_ID,
     private val debridUnrestrictor: DebridUnrestrictor? = null,
+    private val animeIdMapUrlProvider: suspend () -> String? = { null },
 ) : MediaStreamProvider {
 
     private val manifestAdapter = moshi.adapter(StremioManifestDto::class.java)
@@ -160,6 +236,7 @@ class StremioAddonProvider(
             baseUrl = baseUrl,
             resources = dto.resourceNames(),
             types = dto.types.orEmpty().map { it.trim().lowercase() }.toSet(),
+            idPrefixes = dto.streamIdPrefixes(),
         )
         cachedManifest = summary
         summary
@@ -251,61 +328,239 @@ class StremioAddonProvider(
     override suspend fun resolveMovieByExactId(
         exactId: String,
         source: MediaSource,
-    ): PlaybackResolutionResult = withContext(Dispatchers.IO) {
-        val cleanId = exactId.trim()
-        if (cleanId.isEmpty()) {
-            return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
-        }
-        val baseUrl = resolveBaseUrl()
-            ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.PROVIDER_UNCONFIGURED)
-
-        val stremioId = toStremioContentId(cleanId)
-        val encodedId = URLEncoder.encode(stremioId, "UTF-8").replace("%3A", ":")
-        fetchAndParseStreams(
-            requestUrl = "$baseUrl/stream/movie/$encodedId.json",
-            exactId = cleanId,
+    ): PlaybackResolutionResult = resolveByQuery(
+        StreamQuery(
+            exactId = exactId,
             source = source,
-            seasonNumber = null,
-            episodeNumber = null,
-        )
-    }
+            imdbId = exactId.trim().takeIf { it.startsWith("tt", ignoreCase = true) },
+            tmdbId = extractTmdbNumericId(exactId),
+        ),
+    )
 
     override suspend fun resolveEpisodeByExactId(
         exactId: String,
         source: MediaSource,
         seasonNumber: Int,
         episodeNumber: Int,
-    ): PlaybackResolutionResult = withContext(Dispatchers.IO) {
-        val cleanId = exactId.trim()
-        if (cleanId.isEmpty() || seasonNumber <= 0 || episodeNumber <= 0) {
+    ): PlaybackResolutionResult {
+        if (seasonNumber <= 0 || episodeNumber <= 0) {
+            return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+        }
+        return resolveByQuery(
+            StreamQuery(
+                exactId = exactId,
+                source = source,
+                imdbId = exactId.trim().takeIf { it.startsWith("tt", ignoreCase = true) },
+                tmdbId = extractTmdbNumericId(exactId),
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+            ),
+        )
+    }
+
+    /**
+     * Queries ALL valid Stremio ID formats for [query] matching this addon's manifest `idPrefixes`
+     * (e.g. `tt...`, `tmdb:...`, `kitsu:...`, `mal:...`) and merges every direct playable stream found.
+     */
+    suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult = withContext(Dispatchers.IO) {
+        val cleanId = query.exactId.trim()
+        if (cleanId.isEmpty()) {
             return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
         }
         val baseUrl = resolveBaseUrl()
             ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.PROVIDER_UNCONFIGURED)
 
-        val stremioId = "${toStremioContentId(cleanId)}:$seasonNumber:$episodeNumber"
-        val encodedId = URLEncoder.encode(stremioId, "UTF-8").replace("%3A", ":")
-        fetchAndParseStreams(
-            requestUrl = "$baseUrl/stream/series/$encodedId.json",
+        val manifest = runCatching { fetchManifest(forceRefresh = false) }.getOrNull()
+        if (manifest != null && manifest.resources.isNotEmpty() && "stream" !in manifest.resources) {
+            return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
+        }
+
+        val enrichedQuery = enrichAnimeCrossIds(query)
+        val targets = buildCandidateTargets(enrichedQuery, manifest)
+        if (targets.isEmpty()) {
+            return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
+        }
+
+        val collectedParsed = mutableListOf<ParsedStremioStream>()
+        var lastFailure: PlaybackErrorReason = PlaybackErrorReason.NO_PLAYABLE_STREAM
+
+        val targetOutcomes = coroutineScope {
+            targets.map { target ->
+                async(Dispatchers.IO) {
+                    val encodedId = URLEncoder.encode(target.contentId, "UTF-8").replace("%3A", ":")
+                    val requestUrl = "$baseUrl/stream/${target.stremioType}/$encodedId.json"
+                    fetchParsedStreamsFromUrl(
+                        requestUrl = requestUrl,
+                        source = enrichedQuery.source,
+                    )
+                }
+            }.awaitAll()
+        }
+
+        targetOutcomes.forEach { outcome ->
+            when (outcome) {
+                is TargetFetchOutcome.Streams -> collectedParsed += outcome.streams
+                is TargetFetchOutcome.Failed -> {
+                    if (outcome.reason == PlaybackErrorReason.ANTI_BOT_OR_BLOCKED ||
+                        lastFailure == PlaybackErrorReason.NO_PLAYABLE_STREAM
+                    ) {
+                        lastFailure = outcome.reason
+                    }
+                }
+            }
+        }
+
+        val distinctParsed = collectedParsed.distinctBy { it.url }
+        if (distinctParsed.isEmpty()) {
+            return@withContext PlaybackResolutionResult.Failure(lastFailure)
+        }
+
+        buildSuccessPlayback(
+            parsed = distinctParsed,
             exactId = cleanId,
-            source = source,
-            seasonNumber = seasonNumber,
-            episodeNumber = episodeNumber,
+            source = enrichedQuery.source,
+            seasonNumber = if (enrichedQuery.source.isEpisodic) enrichedQuery.seasonNumber else null,
+            episodeNumber = if (enrichedQuery.source.isEpisodic) enrichedQuery.episodeNumber else null,
         )
     }
 
-    private suspend fun fetchAndParseStreams(
+    /**
+     * Fetches raw parsed [StreamCandidate] entries for [query] along with the exact Stremio targets
+     * queried and any failure reason, used by Settings → Advanced → Provider Health stream diagnostics.
+     */
+    suspend fun fetchRawCandidatesForDiagnostic(query: StreamQuery): StremioRawFetchDiagnostic =
+        withContext(Dispatchers.IO) {
+            val baseUrl = resolveBaseUrl()
+                ?: return@withContext StremioRawFetchDiagnostic(
+                    queriedTargets = emptyList(),
+                    rawCandidates = emptyList(),
+                    failureReason = "Manifest URL not configured",
+                )
+            val manifest = runCatching { fetchManifest(forceRefresh = false) }.getOrNull()
+            if (manifest != null && manifest.resources.isNotEmpty() && "stream" !in manifest.resources) {
+                return@withContext StremioRawFetchDiagnostic(
+                    queriedTargets = emptyList(),
+                    rawCandidates = emptyList(),
+                    failureReason = "Addon manifest does not declare 'stream' resource",
+                )
+            }
+
+            val enriched = enrichAnimeCrossIds(query)
+            val targets = buildCandidateTargets(enriched, manifest)
+            if (targets.isEmpty()) {
+                return@withContext StremioRawFetchDiagnostic(
+                    queriedTargets = emptyList(),
+                    rawCandidates = emptyList(),
+                    failureReason = "No matching ID format for manifest prefixes ${manifest?.idPrefixes.orEmpty()}",
+                )
+            }
+
+            val rawCandidates = mutableListOf<StreamCandidate>()
+            val errorMessages = mutableListOf<String>()
+
+            val outcomes = coroutineScope {
+                targets.map { target ->
+                    async(Dispatchers.IO) {
+                        val encodedId = URLEncoder.encode(target.contentId, "UTF-8").replace("%3A", ":")
+                        val requestUrl = "$baseUrl/stream/${target.stremioType}/$encodedId.json"
+                        target to fetchParsedStreamsFromUrl(requestUrl = requestUrl, source = enriched.source)
+                    }
+                }.awaitAll()
+            }
+
+            outcomes.forEach { (target, outcome) ->
+                when (outcome) {
+                    is TargetFetchOutcome.Streams -> {
+                        outcome.streams.forEach { s ->
+                            val rawHeaders = mergeHeadersPreservingRequest(s.rawRequestHeaders, s.headers)
+                            rawCandidates += StreamCandidate(
+                                url = s.url,
+                                quality = s.qualityLabel,
+                                resolutionHeight = s.resolutionHeight,
+                                audioLanguages = StreamLanguageDetector.detectLanguages(
+                                    listOfNotNull(s.displayName, s.languageLabel, s.languageCode).joinToString(" "),
+                                ),
+                                subtitles = s.subtitles,
+                                headers = rawHeaders,
+                                sourceName = manifest?.name ?: providerId,
+                                isDirectPlayable = true,
+                                mimeType = s.mimeType,
+                                sizeBytes = s.sizeBytes,
+                                providerId = providerId,
+                            )
+                        }
+                    }
+
+                    is TargetFetchOutcome.Failed -> {
+                        errorMessages += "${target.stremioType}/${target.contentId}: ${outcome.detail}"
+                    }
+                }
+            }
+
+            val deduped = rawCandidates.distinctBy { it.url }
+            val failureReason = if (deduped.isEmpty()) {
+                errorMessages.firstOrNull() ?: "0 streams returned for ${targets.joinToString { it.contentId }}"
+            } else {
+                null
+            }
+            StremioRawFetchDiagnostic(
+                queriedTargets = targets,
+                rawCandidates = deduped,
+                failureReason = failureReason,
+            )
+        }
+
+    private suspend fun enrichAnimeCrossIds(query: StreamQuery): StreamQuery {
+        val needsAnimeMapping = query.source == MediaSource.ANIME ||
+            query.anilistId != null ||
+            (query.kitsuId == null && query.malId == null && query.effectiveImdbId != null && query.source.isSeries)
+        if (!needsAnimeMapping) return query
+
+        val mapUrl = runCatching { animeIdMapUrlProvider() }.getOrNull()
+        val mapping = when {
+            query.anilistId != null && query.anilistId > 0 ->
+                AnimeIdMappingRepository.resolveCrossIdsForAnilist(
+                    anilistId = query.anilistId,
+                    httpClient = httpClient,
+                    remoteMapUrl = mapUrl,
+                )
+
+            query.source == MediaSource.ANIME && query.exactId.toIntOrNull() != null ->
+                AnimeIdMappingRepository.resolveCrossIdsForAnilist(
+                    anilistId = query.exactId.toInt(),
+                    httpClient = httpClient,
+                    remoteMapUrl = mapUrl,
+                )
+
+            !query.effectiveImdbId.isNullOrBlank() ->
+                AnimeIdMappingRepository.findByImdbId(query.effectiveImdbId)
+
+            else -> null
+        } ?: return query
+
+        return query.copy(
+            imdbId = query.imdbId ?: mapping.imdbId,
+            malId = query.malId ?: mapping.malId.takeIf { it > 0 },
+            kitsuId = query.kitsuId ?: mapping.kitsuId,
+            title = query.title.ifBlank { mapping.canonicalTitle },
+        )
+    }
+
+    private sealed interface TargetFetchOutcome {
+        data class Streams(val streams: List<ParsedStremioStream>) : TargetFetchOutcome
+        data class Failed(val reason: PlaybackErrorReason, val detail: String) : TargetFetchOutcome
+    }
+
+    private suspend fun fetchParsedStreamsFromUrl(
         requestUrl: String,
-        exactId: String,
         source: MediaSource,
-        seasonNumber: Int?,
-        episodeNumber: Int?,
-    ): PlaybackResolutionResult {
+    ): TargetFetchOutcome {
         val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(requestUrl)
-            ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.NON_HTTPS_STREAM)
+            ?: return TargetFetchOutcome.Failed(PlaybackErrorReason.NON_HTTPS_STREAM, "Non-HTTPS URL")
         val request = Request.Builder()
             .url(safeUrl)
             .header("Accept", "application/json")
+            .header("User-Agent", DEFAULT_STREMIO_USER_AGENT)
             .get()
             .build()
 
@@ -313,27 +568,25 @@ class StremioAddonProvider(
             val responseBody = httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     AppLogger.w("StremioAddonProvider", "HTTP ${response.code} for $safeUrl")
-                    return when (response.code) {
-                        403, 429 -> PlaybackResolutionResult.Failure(PlaybackErrorReason.ANTI_BOT_OR_BLOCKED)
-                        404, 410 -> PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
-                        else -> PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR)
+                    val reason = when (response.code) {
+                        403, 429 -> PlaybackErrorReason.ANTI_BOT_OR_BLOCKED
+                        404, 410 -> PlaybackErrorReason.NO_PLAYABLE_STREAM
+                        else -> PlaybackErrorReason.NETWORK_ERROR
                     }
+                    return TargetFetchOutcome.Failed(reason, "HTTP ${response.code}")
                 }
                 response.body?.string().orEmpty()
             }
             if (responseBody.isBlank()) {
-                return PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
+                return TargetFetchOutcome.Failed(PlaybackErrorReason.NO_PLAYABLE_STREAM, "Empty response body")
             }
-            parseStreamsResponseSuspend(
-                body = responseBody,
-                exactId = exactId,
-                source = source,
-                seasonNumber = seasonNumber,
-                episodeNumber = episodeNumber,
-            )
+            parseStreamEntriesSuspend(responseBody, source)
         } catch (e: Exception) {
             AppLogger.w("StremioAddonProvider", "Stream request failed for $safeUrl", e)
-            PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR)
+            TargetFetchOutcome.Failed(
+                PlaybackErrorReason.NETWORK_ERROR,
+                e.message?.take(80) ?: e.javaClass.simpleName,
+            )
         }
     }
 
@@ -360,12 +613,29 @@ class StremioAddonProvider(
         seasonNumber: Int?,
         episodeNumber: Int?,
     ): PlaybackResolutionResult {
+        return when (val parsed = parseStreamEntriesSuspend(body, source)) {
+            is TargetFetchOutcome.Streams -> buildSuccessPlayback(
+                parsed = parsed.streams,
+                exactId = exactId,
+                source = source,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+            )
+
+            is TargetFetchOutcome.Failed -> PlaybackResolutionResult.Failure(parsed.reason)
+        }
+    }
+
+    private suspend fun parseStreamEntriesSuspend(
+        body: String,
+        source: MediaSource,
+    ): TargetFetchOutcome {
         val dto = runCatching { streamsAdapter.fromJson(body) }.getOrNull()
-            ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
+            ?: return TargetFetchOutcome.Failed(PlaybackErrorReason.NO_PLAYABLE_STREAM, "Invalid JSON payload")
 
         val rawStreams = dto.streams.orEmpty()
         if (rawStreams.isEmpty()) {
-            return PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
+            return TargetFetchOutcome.Failed(PlaybackErrorReason.NO_PLAYABLE_STREAM, "Addon returned 0 streams")
         }
 
         val parsed = mutableListOf<ParsedStremioStream>()
@@ -381,12 +651,13 @@ class StremioAddonProvider(
                 AppLogger.d("StremioAddonProvider", "Blocked sign-in/error/dummy stream entry: ${entry.name ?: entry.title}")
                 return@forEachIndexed
             }
-            val combinedText = listOfNotNull(entry.name, entry.title, entry.description).joinToString(" ")
+            val combinedText = listOfNotNull(entry.name, entry.title, entry.description, entry.behaviorHints?.filename).joinToString(" ")
             val metadataDurationSec = StreamContentFilter.parseDurationSecondsFromMetadata(combinedText)
             if (StreamContentFilter.isPlaceholderDuration(
                     actualDurationSeconds = metadataDurationSec,
                     expectedDurationSeconds = if (source.isMovie) 3_600L else 1_200L,
                     isLive = source.isLive,
+                    isMovie = source.isMovie,
                 )
             ) {
                 AppLogger.d("StremioAddonProvider", "Blocked short placeholder/promo clip (${metadataDurationSec}s)")
@@ -401,7 +672,8 @@ class StremioAddonProvider(
             ) {
                 return@forEachIndexed
             }
-            val headers = AnimeStreamHeaders.fromRawMap(entry.behaviorHints?.proxyHeaders?.request)
+            val rawProxyHeaders = sanitizeRawProxyRequestHeaders(entry.behaviorHints?.proxyHeaders?.request)
+            val headers = AnimeStreamHeaders.fromRawMap(rawProxyHeaders)
             val height = parseResolutionHeight(combinedText)
             val qualityLabel = height?.let { if (it >= 2160) "4K" else "${it}p" }
                 ?: entry.name?.trim()?.takeIf { it.isNotEmpty() }
@@ -413,6 +685,7 @@ class StremioAddonProvider(
                 url = safeStreamUrl,
                 mimeType = mimeType,
                 headers = headers,
+                rawRequestHeaders = rawProxyHeaders,
                 qualityLabel = qualityLabel,
                 resolutionHeight = height,
                 sizeBytes = videoSizeBytes,
@@ -437,7 +710,7 @@ class StremioAddonProvider(
                 val combinedText = listOfNotNull(entry.name, entry.title, entry.description).joinToString(" ")
                 val height = parseResolutionHeight(combinedText) ?: 0
                 Triple(index, entry, Triple(hash, magnet, height))
-            }.sortedByDescending { it.third.third } // Rank 4K (2160) -> 1440 -> 1080 -> 720 first
+            }.sortedByDescending { it.third.third }
                 .take(3)
 
             for ((index, entry, meta) in hashCandidates) {
@@ -457,6 +730,7 @@ class StremioAddonProvider(
                     url = unrestricted.url,
                     mimeType = unrestricted.mimeType,
                     headers = AnimeStreamHeaders(),
+                    rawRequestHeaders = emptyMap(),
                     qualityLabel = "$qualityLabel • ${unrestricted.service.displayName}",
                     resolutionHeight = resolvedHeight,
                     sizeBytes = unrestricted.fileSizeBytes ?: entry.behaviorHints?.videoSize?.takeIf { it > 0L },
@@ -476,12 +750,28 @@ class StremioAddonProvider(
                 val u = it.url?.trim().orEmpty()
                 u.isNotEmpty() && !u.startsWith("magnet:", ignoreCase = true)
             }
-            return PlaybackResolutionResult.Failure(
-                if (hadAnyHttpUrl) PlaybackErrorReason.NON_HTTPS_STREAM else PlaybackErrorReason.NO_PLAYABLE_STREAM,
+            val hadOnlyTorrentHashes = rawStreams.all { it.url.isNullOrBlank() && !it.infoHash.isNullOrBlank() }
+            val detail = when {
+                hadOnlyTorrentHashes -> "Returned ${rawStreams.size} torrent-only entries (no direct HTTPS stream.url)"
+                hadAnyHttpUrl -> "Returned ${rawStreams.size} entries but all were blocked or non-HTTPS"
+                else -> "Returned ${rawStreams.size} entries with no playable stream.url"
+            }
+            return TargetFetchOutcome.Failed(
+                reason = if (hadAnyHttpUrl) PlaybackErrorReason.NON_HTTPS_STREAM else PlaybackErrorReason.NO_PLAYABLE_STREAM,
+                detail = detail,
             )
         }
 
-        // Rank 4K (2160p) Debrid & direct streams first, then adaptive HLS/DASH, then highest resolution
+        return TargetFetchOutcome.Streams(parsed)
+    }
+
+    private fun buildSuccessPlayback(
+        parsed: List<ParsedStremioStream>,
+        exactId: String,
+        source: MediaSource,
+        seasonNumber: Int?,
+        episodeNumber: Int?,
+    ): PlaybackResolutionResult.Success {
         val primary = parsed.sortedWith(
             compareByDescending<ParsedStremioStream> { it.isDebridUnrestricted }
                 .thenByDescending { it.resolutionHeight ?: 0 }
@@ -496,6 +786,7 @@ class StremioAddonProvider(
             )
             .distinctBy { it.url }
             .map { s ->
+                val mergedHeaders = mergeHeadersPreservingRequest(s.rawRequestHeaders, s.headers)
                 StreamQualityOption(
                     label = s.qualityLabel,
                     resolutionHeight = s.resolutionHeight,
@@ -503,7 +794,7 @@ class StremioAddonProvider(
                     mimeType = s.mimeType,
                     sizeBytes = s.sizeBytes,
                     headers = s.headers,
-                    requestHeaders = s.headers.toRequestProperties(),
+                    requestHeaders = mergedHeaders,
                 )
             }
 
@@ -511,6 +802,7 @@ class StremioAddonProvider(
             .filter { it.languageCode != null && it.languageLabel != null }
             .distinctBy { it.languageCode }
             .map { s ->
+                val mergedHeaders = mergeHeadersPreservingRequest(s.rawRequestHeaders, s.headers)
                 StreamAudioVariant(
                     id = "stremio_${s.languageCode}_${s.index}",
                     label = s.languageLabel!!,
@@ -519,7 +811,7 @@ class StremioAddonProvider(
                     mimeType = s.mimeType,
                     headers = s.headers,
                     subtitles = s.subtitles,
-                    requestHeaders = s.headers.toRequestProperties(),
+                    requestHeaders = mergedHeaders,
                 )
             }
 
@@ -527,6 +819,7 @@ class StremioAddonProvider(
         val primaryAudioLanguages = StreamLanguageDetector.detectLanguages(
             listOfNotNull(primary.displayName, primary.languageLabel, primary.languageCode).joinToString(" "),
         )
+        val primaryHeadersMap = mergeHeadersPreservingRequest(primary.rawRequestHeaders, primary.headers)
 
         return PlaybackResolutionResult.Success(
             ResolvedPlayback(
@@ -539,7 +832,7 @@ class StremioAddonProvider(
                 isLive = false,
                 externalSubtitles = mergedSubtitles,
                 headers = primary.headers,
-                requestHeaders = primary.headers.toRequestProperties(),
+                requestHeaders = primaryHeadersMap,
                 providerId = providerId,
                 seasonNumber = seasonNumber,
                 episodeNumber = episodeNumber,
@@ -557,6 +850,7 @@ class StremioAddonProvider(
         val request = Request.Builder()
             .url(safeUrl)
             .header("Accept", "application/json")
+            .header("User-Agent", DEFAULT_STREMIO_USER_AGENT)
             .get()
             .build()
         return runCatching {
@@ -589,6 +883,7 @@ class StremioAddonProvider(
         val url: String,
         val mimeType: String,
         val headers: AnimeStreamHeaders,
+        val rawRequestHeaders: Map<String, String>,
         val qualityLabel: String,
         val resolutionHeight: Int?,
         val sizeBytes: Long?,
@@ -601,6 +896,8 @@ class StremioAddonProvider(
 
     companion object {
         const val PROVIDER_ID = "stremio_addon"
+        private const val DEFAULT_STREMIO_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         private val PEERTUBE_HOST_HINTS = listOf(
             "peertube",
@@ -610,6 +907,9 @@ class StremioAddonProvider(
             "makertube",
             "spectra.video",
         )
+
+        private val SAFE_HEADER_NAME_REGEX = Regex("^[A-Za-z0-9-]+$")
+        private val FORBIDDEN_HEADER_NAMES = setOf("host", "content-length", "transfer-encoding", "connection")
 
         internal fun isPeerTubeHost(url: String): Boolean {
             val lower = url.lowercase()
@@ -630,12 +930,131 @@ class StremioAddonProvider(
             return if (safe.endsWith("/manifest.json", ignoreCase = true)) safe else "$safe/manifest.json"
         }
 
+        internal fun sanitizeRawProxyRequestHeaders(raw: Map<String, String>?): Map<String, String> {
+            if (raw.isNullOrEmpty()) return emptyMap()
+            return buildMap {
+                raw.forEach { (k, v) ->
+                    val cleanKey = k.trim()
+                    val cleanVal = v.trim()
+                    if (cleanKey.isNotEmpty() &&
+                        cleanVal.isNotEmpty() &&
+                        SAFE_HEADER_NAME_REGEX.matches(cleanKey) &&
+                        cleanKey.lowercase() !in FORBIDDEN_HEADER_NAMES &&
+                        !cleanVal.contains('\r') &&
+                        !cleanVal.contains('\n')
+                    ) {
+                        put(cleanKey, cleanVal)
+                    }
+                }
+            }
+        }
+
+        private fun mergeHeadersPreservingRequest(
+            rawRequestHeaders: Map<String, String>,
+            parsed: AnimeStreamHeaders,
+        ): Map<String, String> = buildMap {
+            putAll(rawRequestHeaders)
+            putAll(parsed.toRequestProperties())
+        }
+
+        /**
+         * Builds all valid Stremio `(type, id)` query targets for [query] respecting the addon's
+         * `manifest.idPrefixes` and `manifest.types`.
+         *
+         * - Movies: `tt{imdbId}` and `tmdb:{tmdbId}`
+         * - Series: `tt{imdbId}:{season}:{episode}` and `tmdb:{tmdbId}:{season}:{episode}`
+         * - Anime: `tt{imdbId}:{season}:{episode}`, `kitsu:{kitsuId}:{episode}`, and `mal:{malId}:{episode}`
+         */
+        fun buildCandidateTargets(
+            query: StreamQuery,
+            manifest: StremioManifestSummary? = null,
+        ): List<StremioStreamTarget> {
+            val targets = linkedSetOf<StremioStreamTarget>()
+            val imdbId = query.effectiveImdbId
+            val tmdbId = query.effectiveTmdbId
+            val kitsuId = query.kitsuId?.takeIf { it > 0 }
+            val malId = query.malId?.takeIf { it > 0 }
+            val season = (query.seasonNumber ?: 1).coerceAtLeast(1)
+            val episode = (query.episodeNumber ?: 1).coerceAtLeast(1)
+
+            fun prefixAllowed(prefix: String): Boolean = manifest?.supportsIdPrefix(prefix) ?: true
+
+            if (query.source == MediaSource.ANIME) {
+                val animeTypes = buildList {
+                    if (manifest == null || manifest.supportsType("series")) add("series")
+                    if (manifest != null && manifest.types.any { it.equals("anime", ignoreCase = true) }) {
+                        add("anime")
+                    }
+                }.ifEmpty { listOf("series") }
+
+                if (imdbId != null && prefixAllowed("tt")) {
+                    animeTypes.forEach { t -> targets += StremioStreamTarget(t, "$imdbId:$season:$episode") }
+                }
+                if (kitsuId != null && prefixAllowed("kitsu")) {
+                    animeTypes.forEach { t -> targets += StremioStreamTarget(t, "kitsu:$kitsuId:$episode") }
+                }
+                if (malId != null && prefixAllowed("mal")) {
+                    animeTypes.forEach { t -> targets += StremioStreamTarget(t, "mal:$malId:$episode") }
+                }
+            } else if (query.source.isSeries) {
+                if (manifest == null || manifest.supportsType("series")) {
+                    if (imdbId != null && prefixAllowed("tt")) {
+                        targets += StremioStreamTarget("series", "$imdbId:$season:$episode")
+                    }
+                    if (tmdbId != null && prefixAllowed("tmdb")) {
+                        targets += StremioStreamTarget("series", "tmdb:$tmdbId:$season:$episode")
+                    }
+                    if (kitsuId != null && prefixAllowed("kitsu")) {
+                        targets += StremioStreamTarget("series", "kitsu:$kitsuId:$episode")
+                    }
+                    if (malId != null && prefixAllowed("mal")) {
+                        targets += StremioStreamTarget("series", "mal:$malId:$episode")
+                    }
+                    if (targets.isEmpty()) {
+                        val fallbackId = toStremioContentId(query.exactId)
+                        if (fallbackId.isNotBlank()) {
+                            targets += StremioStreamTarget("series", "$fallbackId:$season:$episode")
+                        }
+                    }
+                }
+            } else {
+                if (manifest == null || manifest.supportsType("movie")) {
+                    if (imdbId != null && prefixAllowed("tt")) {
+                        targets += StremioStreamTarget("movie", imdbId)
+                    }
+                    if (tmdbId != null && prefixAllowed("tmdb")) {
+                        targets += StremioStreamTarget("movie", "tmdb:$tmdbId")
+                    }
+                    if (targets.isEmpty()) {
+                        val fallbackId = toStremioContentId(query.exactId)
+                        if (fallbackId.isNotBlank()) {
+                            targets += StremioStreamTarget("movie", fallbackId)
+                        }
+                    }
+                }
+            }
+
+            return targets.toList()
+        }
+
+        private fun extractTmdbNumericId(exactId: String): String? {
+            val trimmed = exactId.trim()
+            return when {
+                trimmed.startsWith("tmdb:", ignoreCase = true) ->
+                    trimmed.substringAfter(':').trim().takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
+                trimmed.all(Char::isDigit) && trimmed.isNotEmpty() -> trimmed
+                else -> null
+            }
+        }
+
         private fun toStremioContentId(exactId: String): String {
             val trimmed = exactId.trim()
             return when {
                 trimmed.startsWith("tt", ignoreCase = true) -> trimmed
                 trimmed.startsWith("tmdb:", ignoreCase = true) -> trimmed
-                trimmed.all { it.isDigit() } -> "tmdb:$trimmed"
+                trimmed.startsWith("kitsu:", ignoreCase = true) -> trimmed
+                trimmed.startsWith("mal:", ignoreCase = true) -> trimmed
+                trimmed.all { it.isDigit() } && trimmed.isNotEmpty() -> "tmdb:$trimmed"
                 else -> trimmed
             }
         }
@@ -679,6 +1098,138 @@ class StremioAddonProvider(
                 lower.contains("english") || Regex("""\beng\b""").containsMatchIn(lower) -> "en" to "English"
                 else -> null
             }
+        }
+    }
+}
+
+/**
+ * Adapter bridging any stream-capable [StremioAddonProvider] (Nuvio Streams, WebStreamr, DesiFlix,
+ * IndiaStreams, user-added addons) into [AnimeStreamProvider] so [FallbackAnimeStreamCoordinator]
+ * resolves anime episodes via `tt{imdbId}:1:{ep}`, `kitsu:{kitsuId}:{ep}`, and `mal:{malId}:{ep}`.
+ */
+class StremioAnimeStreamProviderAdapter(
+    private val stremioProvider: StremioAddonProvider,
+    private val titleByAnilistIdProvider: suspend (Int) -> String? = { null },
+) : AnimeStreamProvider {
+
+    override val providerId: String
+        get() = "stremio_anime_${stremioProvider.providerId}"
+
+    override suspend fun isConfigured(): Boolean = stremioProvider.isConfigured()
+
+    override suspend fun getEpisodes(
+        anilistId: Int,
+        audioTrack: AnimeAudioTrack,
+    ): ProviderResult<List<AnimeEpisode>> {
+        val count = AnimeIdMappingRepository.findByAnilistId(anilistId)?.knownEpisodeCount
+            ?: return ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
+        val eps = (1..count).map { ep ->
+            AnimeEpisode(
+                episodeId = "stremio:$anilistId:$ep",
+                number = ep,
+                title = "Episode $ep",
+            )
+        }
+        return ProviderResult.Success(eps)
+    }
+
+    override suspend fun getEpisodeStream(
+        anilistId: Int,
+        episodeNumber: Int,
+        episodeId: String,
+        audioTrack: AnimeAudioTrack,
+    ): ProviderResult<AnimeResolvedStream> = withContext(Dispatchers.IO) {
+        if (anilistId <= 0 || episodeNumber <= 0) {
+            return@withContext ProviderResult.Failure(providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
+        }
+        val title = runCatching { titleByAnilistIdProvider(anilistId) }.getOrNull().orEmpty()
+        val mapping = AnimeIdMappingRepository.findByAnilistId(anilistId)
+        val query = StreamQuery(
+            exactId = anilistId.toString(),
+            source = MediaSource.ANIME,
+            title = title,
+            imdbId = mapping?.imdbId,
+            anilistId = anilistId,
+            malId = mapping?.malId?.takeIf { it > 0 },
+            kitsuId = mapping?.kitsuId,
+            seasonNumber = 1,
+            episodeNumber = episodeNumber,
+        )
+        when (val res = stremioProvider.resolveByQuery(query)) {
+            is PlaybackResolutionResult.Success -> {
+                val pb = res.playback
+                val sources = pb.availableQualities.map { q ->
+                    AnimeStreamQualitySource(
+                        url = q.streamUrl,
+                        quality = q.label,
+                        isM3u8 = q.mimeType.contains("mpegurl", ignoreCase = true) ||
+                            q.streamUrl.contains(".m3u8", ignoreCase = true),
+                    )
+                }.ifEmpty {
+                    listOf(
+                        AnimeStreamQualitySource(
+                            url = pb.streamUrl,
+                            quality = "Auto",
+                            isM3u8 = pb.mimeType.contains("mpegurl", ignoreCase = true) ||
+                                pb.streamUrl.contains(".m3u8", ignoreCase = true),
+                        ),
+                    )
+                }
+                val subs = pb.externalSubtitles.map { sub ->
+                    AnimeSubtitleTrack(
+                        url = sub.url,
+                        lang = sub.language ?: "en",
+                        label = sub.label,
+                        mimeType = sub.mimeType,
+                    )
+                }
+                val mergedHeaders = AnimeStreamHeaders.fromRawMap(pb.effectiveHeadersMap())
+                ProviderResult.Success(
+                    AnimeResolvedStream(
+                        anilistId = anilistId,
+                        episodeNumber = episodeNumber,
+                        episodeId = episodeId,
+                        audioTrack = audioTrack,
+                        providerId = providerId,
+                        primaryUrl = pb.streamUrl,
+                        sources = sources,
+                        subtitles = subs,
+                        headers = mergedHeaders,
+                        audioLanguages = pb.audioLanguages,
+                    ),
+                )
+            }
+
+            is PlaybackResolutionResult.Failure -> {
+                val mappedReason = when (res.reason) {
+                    PlaybackErrorReason.ANTI_BOT_OR_BLOCKED -> AnimeErrorReason.RATE_LIMITED
+                    PlaybackErrorReason.NETWORK_ERROR -> AnimeErrorReason.NETWORK_ERROR
+                    PlaybackErrorReason.PROVIDER_UNCONFIGURED -> AnimeErrorReason.PROVIDER_NOT_CONFIGURED
+                    else -> AnimeErrorReason.NO_PLAYABLE_STREAM
+                }
+                ProviderResult.Failure(providerId, mappedReason)
+            }
+        }
+    }
+
+    override suspend fun testConnection(overrideBaseUrl: String?): ProviderHealthResult {
+        val start = System.currentTimeMillis()
+        val manifest = runCatching { stremioProvider.fetchManifest(forceRefresh = true) }.getOrNull()
+        val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+        return if (manifest != null) {
+            ProviderHealthResult(
+                providerId = providerId,
+                isHealthy = true,
+                statusReason = ProviderHealthStatus.CONNECTED,
+                latencyMs = latency,
+            )
+        } else {
+            ProviderHealthResult(
+                providerId = providerId,
+                isHealthy = false,
+                statusReason = ProviderHealthStatus.UNREACHABLE,
+                latencyMs = latency,
+            )
         }
     }
 }
