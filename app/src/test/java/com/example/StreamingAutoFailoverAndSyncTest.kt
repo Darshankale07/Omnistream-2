@@ -17,9 +17,7 @@ import com.example.anime.domain.model.AnimeResolvedStream
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.ProviderHealthResult
 import com.example.anime.domain.model.ProviderHealthStatus
-import com.example.core.BackendWarmupManager
 import com.example.core.SecureSettingsStore
-import com.example.core.WakeupPhase
 import com.example.data.local.OmniDatabase
 import com.example.data.remote.provider.HttpStreamProbeVerifier
 import com.example.data.remote.provider.MediaStreamProvider
@@ -320,57 +318,54 @@ class StreamingAutoFailoverAndSyncTest {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Anime Active /health Wake-Up Polling & Hard 12s Provider Timeout
+    // 4. On-Device Buffering Stall Failover & Hard 12s Provider Timeout
     // -------------------------------------------------------------------------
     @Test
-    fun backendWarmupManager_activelyPollsHealth_emitsProgress_andRespectsHardDeadline() = runBlocking {
-        // Case A: Server cold-starts (503 -> 503 -> 200 OK) and emits CONNECTING -> WAKING -> FINDING_STREAM
-        val callCount = AtomicInteger(0)
-        val nowMs = AtomicLong(1_000L)
-        val phases = mutableListOf<WakeupPhase>()
-
-        val wakingClient = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                val attempt = callCount.incrementAndGet()
-                val code = if (attempt >= 3) 200 else 503
-                buildResponse(chain.request(), code, "application/json", """{"ok":${code == 200}}""")
-            }
-            .build()
-
-        val warmup = BackendWarmupManager(
-            httpClient = wakingClient,
-            baseUrlsProvider = { listOf("https://anivexa-api-wd1r.onrender.com") },
-            wakeupPollIntervalMs = 3_000L,
-            maxWakeupDeadlineMs = 45_000L,
-            clock = { nowMs.get() },
-            sleeper = { ms -> nowMs.addAndGet(ms) },
+    fun playerViewModel_bufferingStallWatchdog_failsOverSilentlyToBackupStream() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = PlayerViewModel(
+            appContext = context,
+            mediaHttpClient = OkHttpClient(),
+            playbackResolver = null,
+            catalogRepository = null,
+            libraryRepository = null,
+            request = PlaybackRequest(
+                source = MediaSource.CINEMETA_MOVIE,
+                exactId = "tt0137523",
+                title = "Fight Club",
+            ),
+            exoPlayerCreator = { null },
+            isNetworkAvailableProvider = { true },
         )
-
-        val awake = warmup.ensureServerAwake { phases.add(it) }
-        assertTrue("Should wake up on 3rd health probe (HTTP 200)", awake)
-        assertEquals(3, callCount.get())
-        assertEquals(
-            listOf(WakeupPhase.CONNECTING, WakeupPhase.WAKING, WakeupPhase.WAKING, WakeupPhase.FINDING_STREAM),
-            phases,
+        val initial = ResolvedPlayback(
+            exactId = "tt0137523",
+            source = MediaSource.CINEMETA_MOVIE,
+            title = "Fight Club",
+            streamUrl = "https://primary-stalled.example.org/movie.m3u8",
+            mimeType = "application/x-mpegURL",
+            durationSeconds = 8340L,
+            isLive = false,
+            providerId = "mirror_1",
+            verifiedBackups = listOf(
+                VerifiedBackupStream(
+                    streamUrl = "https://backup-healthy.example.org/movie.m3u8",
+                    providerId = "mirror_2",
+                    label = "1080p",
+                    latencyMs = 95L,
+                ),
+            ),
         )
-        assertTrue(warmup.isServerWarm(nowMs.get()))
+        vm.applyResolvedPlayback(initial, startPositionMs = 90_000L, playWhenReady = true)
+        assertEquals("https://primary-stalled.example.org/movie.m3u8", vm.uiState.value.activeStreamUrl)
 
-        // Case B: Server stays offline -> exits cleanly at 45s cap without hanging
-        val deadClock = AtomicLong(1_000L)
-        val deadClient = OkHttpClient.Builder()
-            .addInterceptor { chain -> buildResponse(chain.request(), 503, "text/plain", "Unavailable") }
-            .build()
-        val deadWarmup = BackendWarmupManager(
-            httpClient = deadClient,
-            baseUrlsProvider = { listOf("https://anivexa-api-wd1r.onrender.com") },
-            wakeupPollIntervalMs = 3_000L,
-            maxWakeupDeadlineMs = 45_000L,
-            clock = { deadClock.get() },
-            sleeper = { ms -> deadClock.addAndGet(ms) },
-        )
-        val deadAwake = deadWarmup.ensureServerAwake()
-        assertFalse("Must stop cleanly when 45s hard deadline expires", deadAwake)
-        assertTrue("Elapsed virtual clock should reach 45s cap", deadClock.get() - 1_000L >= 45_000L)
+        vm.startBufferingStallWatchdog(timeoutMs = 25L)
+        kotlinx.coroutines.delay(80L)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+            .idleFor(java.time.Duration.ofMillis(200))
+
+        assertEquals("https://backup-healthy.example.org/movie.m3u8", vm.uiState.value.activeStreamUrl)
+        assertEquals(90_000L, vm.lastPreparedStartPositionMs)
+        assertEquals(PlayerViewModel.SWITCHING_BACKUP_STREAM_TOAST, vm.uiState.value.snackbarMessage)
     }
 
     @Test

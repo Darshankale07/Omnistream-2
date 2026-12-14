@@ -11,19 +11,26 @@ import com.example.anime.data.remote.provider.AnivexaStreamProvider
 import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
 import com.example.anime.data.remote.provider.MiruroStreamProvider
 import com.example.anime.data.repository.AnimeRepository
+import com.example.data.download.DownloadTrackInspector
 import com.example.data.download.OfflineDownloadRepository
 import com.example.data.download.OmniDownloadEngine
 import com.example.data.local.OmniDatabase
 import com.example.data.remote.NetworkModule
+import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.data.remote.enrichment.EnrichmentProxyClient
 import com.example.data.remote.provider.DebridUnrestrictor
+import com.example.data.remote.provider.HindiAnimeSiteExtractor
+import com.example.data.remote.provider.HindiMovieSiteExtractor
 import com.example.data.remote.provider.HttpMediaStreamProvider
 import com.example.data.remote.provider.HttpStreamProbeVerifier
 import com.example.data.remote.provider.MediaStreamCoordinator
 import com.example.data.remote.provider.MirrorHealthScorer
 import com.example.data.remote.provider.MovieBoxStreamProvider
+import com.example.data.remote.provider.OnDeviceAnimeMirrorProvider
 import com.example.data.remote.provider.ProviderCircuitBreaker
+import com.example.data.remote.provider.ProviderManager
 import com.example.data.remote.provider.StreamOrchestrator
+import com.example.data.remote.provider.StremioAddonEngine
 import com.example.data.remote.provider.StremioAddonProvider
 import com.example.data.remote.subtitles.OnlineSubtitleSearchRepository
 import com.example.data.remote.subtitles.OpenSubtitlesV3Client
@@ -90,26 +97,12 @@ class AppContainer(context: Context) {
             developerMoviesAndTvOverride = { settingsStore.getMoviesAndTvPrimaryUrlOverride() },
             developerEnrichmentProxyOverride = { settingsStore.getEnrichmentProxyBaseUrlOverride() },
             developerStremioAddonsProvider = { settingsStore.getStremioAddonManifestUrls() },
-        ).also { remoteConfigRef = it }
-
-    val backendWarmupManager: BackendWarmupManager = BackendWarmupManager(
-        httpClient = networkModule.mediaHttpClient,
-        baseUrlsProvider = {
-            buildList {
-                remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl()
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { add(it) }
-                remoteProviderConfigRepository.getFallbackMiruroBaseUrl()
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { add(it) }
-                com.example.BuildConfig.ANIVEXA_DEFAULT_URL
-                    .takeIf { it.isNotBlank() }
-                    ?.let { add(it) }
-            }.distinct()
-        },
-    ).also { warmup ->
-        warmup.triggerLaunchPreWarm(appScope)
-    }
+        ).also { repo ->
+            remoteConfigRef = repo
+            appScope.launch {
+                runCatching { repo.refreshIfStale(forceRefresh = false) }
+            }
+        }
 
     val openSubtitlesV3Client: OpenSubtitlesV3Client = OpenSubtitlesV3Client(
         httpClient = networkModule.mediaHttpClient,
@@ -160,11 +153,77 @@ class AppContainer(context: Context) {
         baseHttpClient = networkModule.mediaHttpClient,
     )
 
+    val stremioAddonEngine: StremioAddonEngine = StremioAddonEngine(
+        addonsSupplier = { getStremioAddonProviders() },
+    )
+
+    val providerManager: ProviderManager = ProviderManager(
+        providersSupplier = {
+            buildList {
+                add(stremioAddonEngine)
+                remoteProviderConfigRepository.getHindiMovieDomainEndpoints().forEach { ep ->
+                    add(
+                        HindiMovieSiteExtractor(
+                            endpoint = ep,
+                            httpClient = networkModule.mediaHttpClient,
+                            titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
+                        ),
+                    )
+                }
+                remoteProviderConfigRepository.getHindiAnimeDomainEndpoints().forEach { ep ->
+                    add(
+                        HindiAnimeSiteExtractor(
+                            endpoint = ep,
+                            httpClient = networkModule.mediaHttpClient,
+                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
+                        ),
+                    )
+                }
+                remoteProviderConfigRepository.getAnimeMirrorDomainEndpoints().forEach { ep ->
+                    add(
+                        OnDeviceAnimeMirrorProvider(
+                            endpoint = ep,
+                            httpClient = networkModule.mediaHttpClient,
+                            moshi = networkModule.moshi,
+                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
+                        ),
+                    )
+                }
+            }
+        },
+    )
+
+    private suspend fun lookupTitleForExtractor(exactId: String, source: com.example.domain.model.MediaSource): String? {
+        database.catalogCacheDao().findByMediaKey("${source.name}:$exactId")?.title?.takeIf { it.isNotBlank() }?.let { return it }
+        if (exactId.startsWith("tt", ignoreCase = true)) {
+            val details = runCatching {
+                cinemetaRepository.getDetails(
+                    imdbId = exactId,
+                    isSeries = source.isSeries,
+                )
+            }.getOrNull()
+            details?.item?.title?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return null
+    }
+
+    private suspend fun lookupAnimeTitleForExtractor(anilistId: Int): String? {
+        database.animeMetadataCacheDao().getDetail(anilistId)?.title?.takeIf { it.isNotBlank() }?.let { return it }
+        return AnimeIdMappingRepository.findByAnilistId(anilistId)?.canonicalTitle
+    }
+
     val streamOrchestrator: StreamOrchestrator = StreamOrchestrator(
         providersSupplier = {
             val endpoints = remoteProviderConfigRepository.getMovieTvProviderEndpoints()
             endpoints.map { ep ->
                 when {
+                    ep.type.equals("hindi_movie", ignoreCase = true) -> {
+                        HindiMovieSiteExtractor(
+                            endpoint = ep,
+                            httpClient = networkModule.mediaHttpClient,
+                            titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
+                        )
+                    }
                     ep.type.equals("moviebox", ignoreCase = true) -> {
                         MovieBoxStreamProvider(
                             httpClient = networkModule.mediaHttpClient,
@@ -288,37 +347,55 @@ class AppContainer(context: Context) {
     )
 
     val animeStreamCoordinator: FallbackAnimeStreamCoordinator = FallbackAnimeStreamCoordinator(
-        providers = listOf(
-            AnivexaStreamProvider(
-                httpClient = networkModule.anivexaHttpClient,
-                moshi = networkModule.moshi,
-                baseUrlProvider = { remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl() },
-                providerId = AnivexaStreamProvider.PROVIDER_ID,
-                preferredUpstreamIndex = 0,
-                serverHint = "hd-1",
-            ),
-            AnivexaStreamProvider(
-                httpClient = networkModule.anivexaHttpClient,
-                moshi = networkModule.moshi,
-                baseUrlProvider = { remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl() },
-                providerId = "${AnivexaStreamProvider.PROVIDER_ID}_mirror_2",
-                preferredUpstreamIndex = 1,
-                serverHint = "hd-2",
-            ),
-            AnivexaStreamProvider(
-                httpClient = networkModule.anivexaHttpClient,
-                moshi = networkModule.moshi,
-                baseUrlProvider = { remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl() },
-                providerId = "${AnivexaStreamProvider.PROVIDER_ID}_mirror_3",
-                preferredUpstreamIndex = 2,
-                serverHint = "megacloud",
-            ),
-            MiruroStreamProvider(
-                httpClient = networkModule.mediaHttpClient,
-                moshi = networkModule.moshi,
-                baseUrlProvider = { remoteProviderConfigRepository.getFallbackMiruroBaseUrl() },
-            ),
-        ),
+        providersSupplier = {
+            buildList {
+                // 1. On-device Hindi-Dubbed anime extractors (AnimeWorldIndia, AnimeDekho, AnimeSalt, DesiDubAnime)
+                remoteProviderConfigRepository.getHindiAnimeDomainEndpoints().forEach { ep ->
+                    add(
+                        HindiAnimeSiteExtractor(
+                            endpoint = ep,
+                            httpClient = networkModule.mediaHttpClient,
+                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
+                        ),
+                    )
+                }
+                // 2. On-device Sub / Eng Dub multi-mirror anime extractors (HiAnime Direct, AniWatch Mirror, Consumet Mirror)
+                remoteProviderConfigRepository.getAnimeMirrorDomainEndpoints().forEach { ep ->
+                    add(
+                        OnDeviceAnimeMirrorProvider(
+                            endpoint = ep,
+                            httpClient = networkModule.mediaHttpClient,
+                            moshi = networkModule.moshi,
+                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
+                        ),
+                    )
+                }
+                // 3. Optional developer-configured self-hosted overrides only (zero Render backend in default path)
+                val anivexaOverride = remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl()
+                if (anivexaOverride.isNotBlank()) {
+                    add(
+                        AnivexaStreamProvider(
+                            httpClient = networkModule.anivexaHttpClient,
+                            moshi = networkModule.moshi,
+                            baseUrlProvider = { anivexaOverride },
+                            providerId = AnivexaStreamProvider.PROVIDER_ID,
+                            preferredUpstreamIndex = 0,
+                            serverHint = "hd-1",
+                        ),
+                    )
+                }
+                val miruroOverride = remoteProviderConfigRepository.getFallbackMiruroBaseUrl()
+                if (miruroOverride.isNotBlank()) {
+                    add(
+                        MiruroStreamProvider(
+                            httpClient = networkModule.mediaHttpClient,
+                            moshi = networkModule.moshi,
+                            baseUrlProvider = { miruroOverride },
+                        ),
+                    )
+                }
+            }
+        },
         streamCacheDao = database.animeStreamCacheDao(),
         moshi = networkModule.moshi,
         circuitBreaker = providerCircuitBreaker,
@@ -339,12 +416,29 @@ class AppContainer(context: Context) {
         context = appContext,
         offlineDownloadDao = database.offlineDownloadDao(),
         moshi = networkModule.moshi,
+        httpClient = networkModule.mediaHttpClient,
+        hostHeaderRulesProvider = { host -> remoteProviderConfigRepository.resolveHeaderRulesForHost(host) },
+    ).also { engine ->
+        appScope.launch {
+            runCatching {
+                settingsStore.wifiOnlyDownloads.collect { wifiOnly ->
+                    engine.setWifiOnlyDownloads(wifiOnly)
+                }
+            }
+        }
+    }
+
+    val downloadTrackInspector: DownloadTrackInspector = DownloadTrackInspector(
+        context = appContext,
+        httpClient = networkModule.mediaHttpClient,
+        hostHeaderRulesProvider = { host -> remoteProviderConfigRepository.resolveHeaderRulesForHost(host) },
     )
 
     val offlineDownloadRepository: OfflineDownloadRepository = OfflineDownloadRepository(
         offlineDownloadDao = database.offlineDownloadDao(),
         downloadEngine = omniDownloadEngine,
         moshi = networkModule.moshi,
+        trackInspector = downloadTrackInspector,
     )
 
     val recommendationRepository: RecommendationRepository = RecommendationRepository(

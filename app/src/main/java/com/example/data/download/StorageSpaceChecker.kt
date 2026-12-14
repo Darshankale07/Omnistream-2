@@ -35,5 +35,9 @@ sealed interface DownloadEnqueueResult {
         val requiredBytes: Long = StorageSpaceChecker.MIN_REQUIRED_FREE_BYTES,
     ) : DownloadEnqueueResult
 
+    data class BlockedStream(
+        val message: String = "This stream cannot be saved offline. Try another quality.",
+    ) : DownloadEnqueueResult
+
     data object Failed : DownloadEnqueueResult
 }

@@ -686,6 +686,25 @@ private fun AnimePosterCard(
                     }
                 }
             }
+            if (item.hasHindiDub || com.example.anime.data.remote.anilist.AnimeIdMappingRepository.hasKnownHindiDub(item.anilistId)) {
+                Surface(
+                    color = Color(0xDD6C5CE7),
+                    shape = RoundedCornerShape(7.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(7.dp)
+                        .testTag("anime_hindi_dub_badge_${item.anilistId}"),
+                ) {
+                    Text(
+                        text = "Hindi Dub",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp),
+                    )
+                }
+            }
         }
         Spacer(modifier = Modifier.height(8.dp))
         Text(

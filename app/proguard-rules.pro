@@ -66,12 +66,19 @@
 
 # Keep Media3 player, download service, audio background service, WorkManager workers, and HTTP data source classes
 -keep class androidx.media3.** { *; }
+-keep class androidx.media3.exoplayer.offline.** { *; }
 -keep class com.example.data.download.DownloadedSubtitleTrack { *; }
 -keep class com.example.data.download.PendingSubtitleDownloadDto { *; }
+-keep class com.example.data.download.DownloadCustomHeadersDto { *; }
+-keep class com.example.data.download.DownloadStreamKeySpec { *; }
 -keep class com.example.data.download.OmniDownloadService { *; }
+-keep class com.example.data.download.OmniDownloadEngine { *; }
+-keep class com.example.data.download.DownloadTrackInspector { *; }
+-keep class com.example.data.download.InspectedAdaptiveTracks { *; }
 -keep class com.example.data.download.SubtitleDownloadWorker { *; }
 -keep class com.example.data.download.OfflineDownload* { *; }
 -keep class com.example.data.download.Download* { *; }
+-keep class com.example.data.local.entity.OfflineDownloadEntity { *; }
 -keep class com.example.data.remote.provider.MovieBox* { *; }
 -keep class com.example.ui.player.OmniAudioPlaybackService { *; }
 -keep class com.example.ui.player.PlayerUiState { *; }
@@ -104,3 +111,18 @@
 }
 -keep class com.example.data.remote.provider.MirrorHealthScorer { *; }
 -keep class com.example.data.remote.provider.MirrorHealthScorer$** { *; }
+
+# Keep NextLib FFmpeg software decoder extensions & JNI hooks
+-keep class io.github.anilbeesetti.nextlib.** { *; }
+-dontwarn io.github.anilbeesetti.nextlib.**
+
+# Keep OkHttp DNS-over-HTTPS and OmniStream Encrypted DNS resolvers
+-keep class okhttp3.dnsoverhttps.** { *; }
+-keep class com.example.data.remote.SecureDnsProvider { *; }
+-keep class com.example.data.remote.DynamicSafeFallbackDns { *; }
+-keep class com.example.data.remote.SafeFallbackDns { *; }
+
+# Keep offline AniList/MAL/Kitsu/IMDb mapping table and bundled providers.json models
+-keep class com.example.anime.data.remote.anilist.AnimeCrossIdMapping { *; }
+-keep class com.example.anime.data.remote.anilist.AnimeIdMappingRepository { *; }
+

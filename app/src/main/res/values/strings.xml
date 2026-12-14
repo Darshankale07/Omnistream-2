@@ -233,7 +233,7 @@
     <string name="player_stream_unavailable_body">This exact stream could not be played right now. Tap Retry to try again.</string>
     <string name="player_speed_2x_boost">2x Speed</string>
     <string name="player_reconnecting_pill">Reconnecting…</string>
-    <string name="player_waking_server_pill">Waking up server…</string>
+    <string name="player_switching_backup_toast">Switching to backup stream…</string>
     <string name="player_audio_sync_label">Audio Sync (Bluetooth)</string>
     <string name="offline_banner_message">You\'re offline</string>
     <string name="offline_banner_view_downloads">View Downloads</string>
@@ -261,6 +261,12 @@
     <string name="download_delete_cd">Delete download</string>
     <string name="download_play_offline_cd">Play offline</string>
     <string name="download_offline_badge">OFFLINE</string>
+    <string name="download_action_pause">Pause</string>
+    <string name="download_subtitle_label">Subtitles (Saved Offline)</string>
+    <string name="download_subtitle_none">None</string>
+    <string name="download_blocked_stream">This stream cannot be saved offline. Try another quality.</string>
+    <string name="download_storage_used_label">Storage Used</string>
+    <string name="download_storage_available_label">%1$s available on device</string>
     <string name="library_tab_downloads">Downloads</string>
     <string name="library_empty_downloads">No offline downloads yet. Tap Download on any Movie, TV episode, or Anime episode to watch offline.</string>
     <string name="library_downloads_storage_summary">%1$s used • %2$d saved</string>

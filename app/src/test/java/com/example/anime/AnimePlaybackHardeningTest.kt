@@ -333,6 +333,7 @@ class AnimePlaybackHardeningTest {
             assertEquals(1, anivexaCalls)
 
             // 2. Simulate HTTP 403 on cached stream -> invalidates cache and re-fetches fresh URL from Anivexa once
+            miruroRequestedEpNumber = null
             val recoveredSame = coordinator.recoverAfterPlaybackHttpError(
                 anilistId = 21,
                 episodeNumber = 5,

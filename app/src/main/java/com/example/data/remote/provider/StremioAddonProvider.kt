@@ -522,6 +522,9 @@ class StremioAddonProvider(
             }
 
         val mergedSubtitles = (primary.subtitles + parsed.flatMap { it.subtitles }).distinctBy { it.url }
+        val primaryAudioLanguages = StreamLanguageDetector.detectLanguages(
+            listOfNotNull(primary.displayName, primary.languageLabel, primary.languageCode).joinToString(" "),
+        )
 
         return PlaybackResolutionResult.Success(
             ResolvedPlayback(
@@ -542,6 +545,7 @@ class StremioAddonProvider(
                 availableAudioVariants = audioVariants,
                 activeAudioVariantId = audioVariants.firstOrNull { it.streamUrl == primary.url }?.id,
                 availableQualities = qualities,
+                audioLanguages = primaryAudioLanguages,
             ),
         )
     }

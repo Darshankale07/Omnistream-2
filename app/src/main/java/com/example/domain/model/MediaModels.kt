@@ -95,6 +95,7 @@ data class PlaybackRequest(
     val streamUrl: String? = null,
     val headers: Map<String, String> = emptyMap(),
     val subtitles: List<ExternalSubtitleTrack> = emptyList(),
+    val standaloneAudioUrl: String? = null,
     val type: PlaybackType = PlaybackType.infer(source, streamUrl ?: directMediaUri),
 ) {
     val id: String
@@ -286,6 +287,7 @@ data class MediaItem(
     val durationSeconds: Long? = null,
     val originalLanguage: String? = null,
     val genreIds: List<Int> = emptyList(),
+    val hasHindiDub: Boolean = false,
 ) {
     val mediaKey: String
         get() = buildMediaKey(source, exactId)
@@ -537,6 +539,9 @@ data class VerifiedBackupStream(
     val label: String = "Backup",
     val latencyMs: Long = 0L,
     val subtitles: List<ExternalSubtitleTrack> = emptyList(),
+    val standaloneAudioUrl: String? = null,
+    val standaloneAudioLanguage: String? = null,
+    val audioLanguages: List<String> = emptyList(),
 ) {
     fun effectiveHeadersMap(): Map<String, String> =
         if (requestHeaders.isNotEmpty()) {
@@ -567,6 +572,9 @@ data class ResolvedPlayback(
     val isOfflinePlayback: Boolean = false,
     val requestHeaders: Map<String, String> = headers.toRequestProperties(),
     val verifiedBackups: List<VerifiedBackupStream> = emptyList(),
+    val standaloneAudioUrl: String? = null,
+    val standaloneAudioLanguage: String? = null,
+    val audioLanguages: List<String> = emptyList(),
 ) {
     fun effectiveHeadersMap(): Map<String, String> =
         if (requestHeaders.isNotEmpty()) {

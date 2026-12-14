@@ -66,7 +66,7 @@ import com.example.data.local.entity.WatchlistEntity
         MirrorHealthEntity::class,
         NetworkResponseCacheEntity::class,
     ],
-    version = 11,
+    version = 12,
     exportSchema = false,
 )
 abstract class OmniDatabase : RoomDatabase() {
@@ -578,6 +578,32 @@ abstract class OmniDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `offline_downloads` ADD COLUMN `seriesTitle` TEXT DEFAULT NULL",
+                )
+                db.execSQL(
+                    "ALTER TABLE `offline_downloads` ADD COLUMN `localPosterPath` TEXT DEFAULT NULL",
+                )
+                db.execSQL(
+                    "ALTER TABLE `offline_downloads` ADD COLUMN `standaloneAudioUrl` TEXT DEFAULT NULL",
+                )
+                db.execSQL(
+                    "ALTER TABLE `offline_downloads` ADD COLUMN `localAudioPath` TEXT DEFAULT NULL",
+                )
+                db.execSQL(
+                    "ALTER TABLE `offline_downloads` ADD COLUMN `audioDownloadedBytes` INTEGER NOT NULL DEFAULT 0",
+                )
+                db.execSQL(
+                    "ALTER TABLE `offline_downloads` ADD COLUMN `audioTotalBytes` INTEGER NOT NULL DEFAULT 0",
+                )
+                db.execSQL(
+                    "ALTER TABLE `offline_downloads` ADD COLUMN `customHeadersJson` TEXT NOT NULL DEFAULT '{}'",
+                )
+            }
+        }
+
         fun build(context: Context): OmniDatabase = Room.databaseBuilder(
             context.applicationContext,
             OmniDatabase::class.java,
@@ -594,6 +620,7 @@ abstract class OmniDatabase : RoomDatabase() {
                 MIGRATION_8_9,
                 MIGRATION_9_10,
                 MIGRATION_10_11,
+                MIGRATION_11_12,
             )
             .build()
     }

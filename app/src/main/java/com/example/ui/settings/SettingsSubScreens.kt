@@ -397,10 +397,11 @@ internal fun DownloadsStorageSubScreen(
 ) {
     var confirmClearCache by remember { mutableStateOf(false) }
     var confirmDeleteDownloads by remember { mutableStateOf(false) }
-    val storageProgress = remember(state.downloadBytes) {
-        val capBytes = 2L * 1024L * 1024L * 1024L // 2 GB visual reference cap
-        (state.downloadBytes.toFloat() / capBytes.toFloat()).coerceIn(0.03f, 1f)
+    val storageProgress = remember(state.downloadBytes, state.availableStorageBytes) {
+        val totalCapacity = (state.downloadBytes + state.availableStorageBytes).coerceAtLeast(1L)
+        if (state.downloadBytes <= 0L) 0f else (state.downloadBytes.toFloat() / totalCapacity.toFloat()).coerceIn(0.04f, 1f)
     }
+    val hasDeletableDownloads = state.downloadCount > 0 || state.downloadBytes > 0L
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -435,14 +436,23 @@ internal fun DownloadsStorageSubScreen(
                         color = TextPrimary,
                     )
                     Text(
-                        text = formatBytes(state.downloadBytes),
+                        text = "Used: ${formatBytes(state.downloadBytes)}",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
-                        color = BrandElectricBlue,
+                        color = BrandVividViolet,
+                        modifier = Modifier.testTag("settings_storage_used_text"),
+                    )
+                }
+                if (state.availableStorageBytes > 0L) {
+                    Text(
+                        text = "Available phone storage: ${formatBytes(state.availableStorageBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        modifier = Modifier.testTag("settings_storage_available_text"),
                     )
                 }
                 MidnightGradientProgressBar(
-                    progress = if (state.downloadBytes > 0L) storageProgress else 0f,
+                    progress = storageProgress,
                     height = 6.dp,
                 )
                 Text(
@@ -463,7 +473,7 @@ internal fun DownloadsStorageSubScreen(
                     }
                     OutlinedButton(
                         onClick = { confirmDeleteDownloads = true },
-                        enabled = state.downloadCount > 0,
+                        enabled = hasDeletableDownloads,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
                         modifier = Modifier
                             .weight(1f)
@@ -472,7 +482,7 @@ internal fun DownloadsStorageSubScreen(
                     ) {
                         Text(
                             text = "Delete All",
-                            color = if (state.downloadCount > 0) MaterialTheme.colorScheme.error else TextMuted,
+                            color = if (hasDeletableDownloads) MaterialTheme.colorScheme.error else TextMuted,
                         )
                     }
                 }

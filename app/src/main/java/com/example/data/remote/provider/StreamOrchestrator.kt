@@ -324,6 +324,7 @@ class StreamOrchestrator(
                         isSeries = isSeries,
                         seasonNumber = safeSeason,
                         episodeNumber = safeEpisode,
+                        preferredAudioLanguage = preferredAudioLanguage,
                         expectedDurationSeconds = expectedDurationSeconds,
                         nowMs = now,
                     )
@@ -386,6 +387,7 @@ class StreamOrchestrator(
                     isSeries = isSeries,
                     seasonNumber = safeSeason,
                     episodeNumber = safeEpisode,
+                    preferredAudioLanguage = preferredAudioLanguage,
                     expectedDurationSeconds = expectedDurationSeconds,
                     nowMs = now,
                 )
@@ -446,6 +448,7 @@ class StreamOrchestrator(
         isSeries: Boolean,
         seasonNumber: Int,
         episodeNumber: Int,
+        preferredAudioLanguage: AudioLanguagePreference,
         expectedDurationSeconds: Long?,
         nowMs: Long,
     ): ParallelProbeOutcome {
@@ -494,19 +497,74 @@ class StreamOrchestrator(
             if (verified.isEmpty()) {
                 ParallelProbeOutcome.AllFailed(lastFailure)
             } else {
-                // Rank fastest verified, healthy server first (combining EWMA health tier & real probe latency)
+                // Rank verified streams by:
+                // 1) Preferred audio language match (Hindi first when enabled),
+                // 2) Healthy EWMA tier (>= 0.45),
+                // 3) Target resolution height,
+                // 4) Lowest verified probe latency with mild EWMA adjustment.
                 val ranked = verified.sortedWith(
                     compareByDescending<VerifiedProviderCandidate> {
-                        // Bucket EWMA health into Healthy (>=0.45) vs Degraded (<0.45) so healthy fast mirrors always win
+                        matchesPreferredAudio(it.playback, it.provider.providerId, preferredAudioLanguage)
+                    }.thenByDescending {
                         if (it.ewmaScore >= 0.45) 1 else 0
+                    }.thenByDescending {
+                        resolutionScoreForPlayback(it.playback)
                     }.thenBy {
-                        // Primary ranking: fastest verified latency with mild EWMA adjustment
                         val ewmaBonusMs = ((it.ewmaScore - 0.5) * 400.0).toLong()
                         (it.totalLatencyMs - ewmaBonusMs).coerceAtLeast(1L)
                     },
                 )
                 ParallelProbeOutcome.VerifiedPool(ranked)
             }
+        }
+    }
+
+    private fun matchesPreferredAudio(
+        playback: ResolvedPlayback,
+        providerId: String,
+        preferredAudioLanguage: AudioLanguagePreference,
+    ): Int {
+        if (preferredAudioLanguage == AudioLanguagePreference.AUTO) return 0
+        if (playback.audioLanguages.any { lang ->
+                preferredAudioLanguage.matchesLanguage(lang) ||
+                    (preferredAudioLanguage == AudioLanguagePreference.HINDI &&
+                        (lang.equals("Hindi", true) || lang.equals("Dual Audio", true) || lang.equals("Multi Audio", true)))
+            }
+        ) {
+            return 2
+        }
+        if (playback.standaloneAudioLanguage != null &&
+            preferredAudioLanguage.matchesLanguage(playback.standaloneAudioLanguage)
+        ) {
+            return 2
+        }
+        if (playback.availableAudioVariants.any { v ->
+                preferredAudioLanguage.matchesLanguage(v.languageCode) ||
+                    preferredAudioLanguage.matchesLanguage(v.label) ||
+                    preferredAudioLanguage.matchesLanguage(v.id)
+            }
+        ) {
+            return 2
+        }
+        if (preferredAudioLanguage == AudioLanguagePreference.HINDI) {
+            val lowerId = providerId.lowercase()
+            if (lowerId.contains("hindi") || lowerId.contains("bolly") || lowerId.contains("desi") ||
+                lowerId.contains("vega") || lowerId.contains("hdhub") || lowerId.contains("moviesdrive") ||
+                lowerId.contains("multimovies") || lowerId.contains("india")
+            ) {
+                return 1
+            }
+        }
+        return 0
+    }
+
+    private fun resolutionScoreForPlayback(playback: ResolvedPlayback): Int {
+        val maxHeight = playback.availableQualities.mapNotNull { it.resolutionHeight }.maxOrNull() ?: 0
+        return when {
+            maxHeight >= 1080 -> 3
+            maxHeight >= 720 -> 2
+            maxHeight >= 480 -> 1
+            else -> 0
         }
     }
 
@@ -712,6 +770,9 @@ class StreamOrchestrator(
                     label = alt.playback.availableQualities.firstOrNull()?.label ?: "Backup Mirror",
                     latencyMs = alt.totalLatencyMs,
                     subtitles = alt.playback.externalSubtitles,
+                    standaloneAudioUrl = alt.playback.standaloneAudioUrl,
+                    standaloneAudioLanguage = alt.playback.standaloneAudioLanguage,
+                    audioLanguages = alt.playback.audioLanguages,
                 )
             }
         }
@@ -991,8 +1052,8 @@ class StreamOrchestrator(
 
     companion object {
         private const val EWMA_TIER_GAP = 0.12
-        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 5_500L
-        const val MAX_VERIFIED_BACKUPS: Int = 3
+        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 6_000L
+        const val MAX_VERIFIED_BACKUPS: Int = 5
 
         fun buildCacheKey(
             source: MediaSource,

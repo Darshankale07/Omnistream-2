@@ -9,25 +9,29 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import com.example.anime.domain.model.AnimeStreamHeaders
 import com.example.anime.domain.model.AnimeSubtitleTrack
 import com.example.core.UrlSecurity
+import com.example.data.remote.DynamicSafeFallbackDns
+import com.example.data.remote.NetworkSecurity
 import com.example.ui.player.SubtitleTimestampShifter
+import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
- * Configures Media3 [DefaultHttpDataSource.Factory] so per-stream HTTP headers
- * (Cookie, Referer, Origin, User-Agent, and custom proxy headers) are propagated dynamically
- * to HLS, DASH, MP4, offline download, and external subtitle (.vtt / .srt) requests while
- * strictly enforcing HTTPS-only network URIs, optional read-only offline Media3 [Cache] playback,
- * and on-the-fly subtitle timing offset shifting.
+ * Configures Media3 [OkHttpDataSource.Factory] backed by OmniStream's DoH-enabled [OkHttpClient]
+ * so per-stream HTTP headers (Cookie, Referer, Origin, User-Agent, and custom proxy headers)
+ * are propagated dynamically to HLS, DASH, MP4/MKV, offline download, and external subtitle
+ * (.vtt / .srt / .ass) requests while strictly enforcing HTTPS-only network URIs, optional
+ * read-only offline Media3 [Cache] playback, and on-the-fly subtitle timing offset shifting.
  */
 @OptIn(UnstableApi::class)
 object AnimeHttpDataSourceBuilder {
@@ -36,6 +40,18 @@ object AnimeHttpDataSourceBuilder {
 
     private val RECOVERABLE_HTTP_CODES = setOf(403, 404, 410)
     private const val MAX_SUBTITLE_SHIFT_BYTES = 8 * 1024 * 1024
+
+    private val fallbackOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionSpecs(listOf(NetworkSecurity.strictTlsConnectionSpec))
+            .dns(DynamicSafeFallbackDns())
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(false)
+            .build()
+    }
 
     fun buildRequestHeaders(headers: AnimeStreamHeaders): Map<String, String> {
         val sanitized = headers.sanitized()
@@ -49,36 +65,44 @@ object AnimeHttpDataSourceBuilder {
     fun buildRequestHeaders(rawHeaders: Map<String, String>): Map<String, String> =
         buildRequestHeaders(AnimeStreamHeaders.fromRawMap(rawHeaders))
 
-    fun createHttpDataSourceFactory(headers: AnimeStreamHeaders): DefaultHttpDataSource.Factory =
-        createHttpDataSourceFactory(headers.toRequestProperties())
+    fun createHttpDataSourceFactory(
+        headers: AnimeStreamHeaders,
+        okHttpClient: OkHttpClient = fallbackOkHttpClient,
+    ): OkHttpDataSource.Factory =
+        createHttpDataSourceFactory(headers.toRequestProperties(), okHttpClient)
 
-    fun createHttpDataSourceFactory(rawHeaders: Map<String, String>): DefaultHttpDataSource.Factory {
+    fun createHttpDataSourceFactory(
+        rawHeaders: Map<String, String>,
+        okHttpClient: OkHttpClient = fallbackOkHttpClient,
+    ): OkHttpDataSource.Factory {
         val props = buildRequestHeaders(rawHeaders)
         val userAgent = props["User-Agent"] ?: DEFAULT_USER_AGENT
-        return DefaultHttpDataSource.Factory()
+        return OkHttpDataSource.Factory(okHttpClient)
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(props)
-            .setAllowCrossProtocolRedirects(false)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(20_000)
     }
 
     /**
      * Dynamic [DataSource.Factory] shared by BOTH live ExoPlayer playback and offline Media3
-     * DownloadManager requests. Resolves per-stream HTTP headers on every [DataSource.open] call
-     * so switching streams, servers, qualities, or downloading protected HLS/DASH segments never
+     * DownloadManager requests. Backed by [OkHttpDataSource.Factory] using our DoH-enabled
+     * [OkHttpClient], resolving per-stream HTTP headers on every [DataSource.open] call so
+     * switching streams, servers, qualities, or downloading protected HLS/DASH segments never
      * leaks stale headers and always blocks non-HTTPS URIs.
      */
     fun createDynamicHttpDataSourceFactory(
         headersProvider: (Uri) -> Map<String, String>,
         readTimeoutMs: Int = 25_000,
+        okHttpClient: OkHttpClient = fallbackOkHttpClient,
+        hostHeaderRulesProvider: ((String) -> Map<String, String>)? = null,
     ): DataSource.Factory = DynamicPerStreamHttpDataSourceFactory(
         headersProvider = headersProvider,
         readTimeoutMs = readTimeoutMs,
+        okHttpClient = okHttpClient,
+        hostHeaderRulesProvider = hostHeaderRulesProvider,
     )
 
     /**
-     * Wraps [DefaultHttpDataSource.Factory] inside [DefaultDataSource.Factory] with a strict URI
+     * Wraps [OkHttpDataSource.Factory] inside [DefaultDataSource.Factory] with a strict URI
      * scheme guard, allowing https://, content://, and app-private offline subtitle files while
      * rejecting http://, untrusted file://, javascript:, data:, and intent: URIs.
      */
@@ -86,37 +110,61 @@ object AnimeHttpDataSourceBuilder {
         appContext: Context,
         headers: AnimeStreamHeaders,
         offlineCache: Cache? = null,
+        okHttpClient: OkHttpClient = fallbackOkHttpClient,
     ): DataSource.Factory = createUnifiedMediaDataSourceFactory(
         appContext = appContext,
         headersProvider = { headers.toRequestProperties() },
         offlineCache = offlineCache,
         subtitleOffsetMsProvider = { 0L },
+        okHttpClient = okHttpClient,
     )
 
     /**
      * Unified Media3 [DataSource.Factory] used by the single consolidated ExoPlayer engine:
-     * - Dynamically injects per-stream headers per request via [DefaultHttpDataSource.Factory]
-     * - Enforces HTTPS / content:// / app-private subtitle URI safety
+     * - Dynamically injects per-stream headers per request via [OkHttpDataSource.Factory] (DoH-enabled)
+     * - Enforces HTTPS / content:// / app-private subtitle & audio URI safety
      * - Reads completed offline downloads from Media3 [Cache] when available
-     * - Applies live WebVTT / SRT cue timestamp shifting whenever [subtitleOffsetMsProvider] != 0
+     * - When [offlineOnlyProvider] returns true (completed offline download or Airplane Mode),
+     *   serves cached media chunks strictly from [offlineCache] with `upstreamDataSourceFactory = null`
+     *   while still serving local `file://` audio & subtitle files directly from app-private storage.
+     * - Applies live WebVTT / SRT / ASS cue timestamp shifting whenever [subtitleOffsetMsProvider] != 0
      */
     fun createUnifiedMediaDataSourceFactory(
         appContext: Context,
         headersProvider: (Uri) -> Map<String, String>,
         offlineCache: Cache? = null,
         subtitleOffsetMsProvider: () -> Long = { 0L },
+        okHttpClient: OkHttpClient = fallbackOkHttpClient,
+        hostHeaderRulesProvider: ((String) -> Map<String, String>)? = null,
+        offlineOnlyProvider: () -> Boolean = { false },
     ): DataSource.Factory {
-        val httpFactory = createDynamicHttpDataSourceFactory(headersProvider = headersProvider)
+        val trustedDirs = trustedLocalMediaDirs(appContext)
+        val httpFactory = createDynamicHttpDataSourceFactory(
+            headersProvider = headersProvider,
+            okHttpClient = okHttpClient,
+            hostHeaderRulesProvider = hostHeaderRulesProvider,
+        )
         val defaultFactory = DefaultDataSource.Factory(appContext, httpFactory)
-        val safeUpstream = wrapWithSafeUriGuard(defaultFactory, trustedSubtitlesDir(appContext))
+        val safeUpstream = wrapWithSafeUriGuard(defaultFactory, trustedDirs)
         val cachedOrDirect = if (offlineCache == null) {
             safeUpstream
         } else {
-            CacheDataSource.Factory()
+            val onlineCacheFactory = CacheDataSource.Factory()
                 .setCache(offlineCache)
                 .setUpstreamDataSourceFactory(safeUpstream)
                 .setCacheWriteDataSinkFactory(null) // Read-only cache lookup during playback
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+
+            val airplaneOfflineFactory = createOfflineOnlyMediaDataSourceFactory(
+                appContext = appContext,
+                offlineCache = offlineCache,
+            )
+
+            OfflineRoutingDataSourceFactory(
+                offlineOnlyProvider = offlineOnlyProvider,
+                offlineFactory = airplaneOfflineFactory,
+                onlineFactory = onlineCacheFactory,
+            )
         }
         return SubtitleOffsetDataSourceFactory(
             delegate = cachedOrDirect,
@@ -124,13 +172,63 @@ object AnimeHttpDataSourceBuilder {
         )
     }
 
+    /**
+     * Read-only Airplane Mode [DataSource.Factory] that serves cached streams strictly from
+     * Media3 [SimpleCache] (`setCacheWriteDataSinkFactory(null)` and `setUpstreamDataSourceFactory(null)`)
+     * while routing app-private `file://` audio & subtitle tracks directly to local storage
+     * with zero network calls.
+     */
+    fun createOfflineOnlyMediaDataSourceFactory(
+        appContext: Context,
+        offlineCache: Cache,
+    ): DataSource.Factory {
+        val trustedDirs = trustedLocalMediaDirs(appContext)
+        val localFileFactory = wrapWithSafeUriGuard(
+            delegate = DefaultDataSource.Factory(appContext),
+            trustedLocalDirs = trustedDirs,
+        )
+        val cacheOnlyFactory = CacheDataSource.Factory()
+            .setCache(offlineCache)
+            .setUpstreamDataSourceFactory(null)
+            .setCacheWriteDataSinkFactory(null)
+        return LocalFileOrCacheDataSourceFactory(
+            localFileFactory = localFileFactory,
+            cacheOnlyFactory = cacheOnlyFactory,
+            trustedLocalDirs = trustedDirs,
+        )
+    }
+
     fun trustedSubtitlesDir(context: Context): File =
+        File(context.applicationContext.filesDir, "subtitles")
+
+    fun legacySubtitlesDir(context: Context): File =
         File(context.applicationContext.filesDir, "offline_subtitles")
+
+    fun trustedAudioDir(context: Context): File =
+        File(context.applicationContext.filesDir, "audio")
+
+    fun trustedPostersDir(context: Context): File =
+        File(context.applicationContext.filesDir, "posters")
+
+    fun trustedLocalMediaDirs(context: Context): List<File> = listOf(
+        trustedSubtitlesDir(context),
+        legacySubtitlesDir(context),
+        trustedAudioDir(context),
+        trustedPostersDir(context),
+    )
 
     fun wrapWithSafeUriGuard(
         delegate: DataSource.Factory,
         trustedLocalDir: File? = null,
-    ): DataSource.Factory = SafeMediaUriDataSourceFactory(delegate, trustedLocalDir)
+    ): DataSource.Factory = SafeMediaUriDataSourceFactory(
+        delegate = delegate,
+        trustedLocalDirs = listOfNotNull(trustedLocalDir),
+    )
+
+    fun wrapWithSafeUriGuard(
+        delegate: DataSource.Factory,
+        trustedLocalDirs: List<File>,
+    ): DataSource.Factory = SafeMediaUriDataSourceFactory(delegate, trustedLocalDirs)
 
     /**
      * Builds Media3 [MediaItem.SubtitleConfiguration] entries from API subtitle tracks
@@ -140,10 +238,12 @@ object AnimeHttpDataSourceBuilder {
     fun buildSubtitleConfigurations(
         subtitles: List<AnimeSubtitleTrack>,
         trustedLocalDir: File? = null,
+        extraTrustedDirs: List<File> = emptyList(),
     ): List<MediaItem.SubtitleConfiguration> {
+        val allowedDirs = (listOfNotNull(trustedLocalDir) + extraTrustedDirs).distinct()
         val firstEnglishIndex = subtitles.indexOfFirst { it.isEnglish }
         return subtitles.mapIndexedNotNull { index, sub ->
-            val resolvedUri = resolveSubtitleUri(sub.url, trustedLocalDir) ?: return@mapIndexedNotNull null
+            val resolvedUri = resolveSubtitleUri(sub.url, allowedDirs) ?: return@mapIndexedNotNull null
             val builder = MediaItem.SubtitleConfiguration.Builder(resolvedUri)
                 .setMimeType(sub.mimeType)
                 .setLabel(sub.label.ifBlank { sub.lang })
@@ -155,16 +255,16 @@ object AnimeHttpDataSourceBuilder {
         }
     }
 
-    private fun resolveSubtitleUri(rawUrlOrPath: String, trustedLocalDir: File?): Uri? {
+    private fun resolveSubtitleUri(rawUrlOrPath: String, trustedLocalDirs: List<File>): Uri? {
         val https = UrlSecurity.sanitizeHttpsUrlOrNull(rawUrlOrPath)
         if (https != null) return Uri.parse(https)
-        if (trustedLocalDir != null) {
+        if (trustedLocalDirs.isNotEmpty()) {
             val file = if (rawUrlOrPath.startsWith("file://")) {
                 runCatching { File(Uri.parse(rawUrlOrPath).path.orEmpty()) }.getOrNull()
             } else {
                 File(rawUrlOrPath)
             }
-            if (file != null && isInsideTrustedDir(file, trustedLocalDir) && file.isFile) {
+            if (file != null && trustedLocalDirs.any { isInsideTrustedDir(file, it) } && file.isFile) {
                 return Uri.fromFile(file)
             }
         }
@@ -182,8 +282,11 @@ object AnimeHttpDataSourceBuilder {
         val raw = uri?.toString()?.lowercase().orEmpty()
         return path.endsWith(".vtt") ||
             path.endsWith(".srt") ||
+            path.endsWith(".ass") ||
+            path.endsWith(".ssa") ||
             raw.contains(".vtt?") ||
             raw.contains(".srt?") ||
+            raw.contains(".ass?") ||
             raw.contains("opensubtitles-v3.strem.io") ||
             raw.contains("/subtitles/")
     }
@@ -214,19 +317,29 @@ object AnimeHttpDataSourceBuilder {
 private class DynamicPerStreamHttpDataSourceFactory(
     private val headersProvider: (Uri) -> Map<String, String>,
     private val readTimeoutMs: Int,
+    private val okHttpClient: OkHttpClient,
+    private val hostHeaderRulesProvider: ((String) -> Map<String, String>)?,
 ) : DataSource.Factory {
+    private val mediaClient: OkHttpClient = okHttpClient.newBuilder()
+        .readTimeout(readTimeoutMs.toLong().coerceAtLeast(10_000L), TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(false)
+        .build()
+
     override fun createDataSource(): DataSource = DynamicPerStreamHttpDataSource(
         headersProvider = headersProvider,
-        readTimeoutMs = readTimeoutMs,
+        okHttpClient = mediaClient,
+        hostHeaderRulesProvider = hostHeaderRulesProvider,
     )
 }
 
 @OptIn(UnstableApi::class)
 private class DynamicPerStreamHttpDataSource(
     private val headersProvider: (Uri) -> Map<String, String>,
-    private val readTimeoutMs: Int,
+    private val okHttpClient: OkHttpClient,
+    private val hostHeaderRulesProvider: ((String) -> Map<String, String>)?,
 ) : DataSource {
-    private var delegate: DefaultHttpDataSource? = null
+    private var delegate: HttpDataSource? = null
     private val transferListeners = mutableListOf<TransferListener>()
 
     override fun addTransferListener(transferListener: TransferListener) {
@@ -239,12 +352,16 @@ private class DynamicPerStreamHttpDataSource(
         if (UrlSecurity.sanitizeHttpsUrlOrNull(rawUri) == null) {
             throw IOException("Blocked unsafe or non-HTTPS HTTP URI: ${dataSpec.uri.scheme}")
         }
-        val props = AnimeHttpDataSourceBuilder.buildRequestHeaders(headersProvider(dataSpec.uri))
+        val hostRules = dataSpec.uri.host?.let { host ->
+            hostHeaderRulesProvider?.invoke(host).orEmpty()
+        }.orEmpty()
+        val mergedRaw = LinkedHashMap<String, String>(hostRules.size + 4).apply {
+            putAll(hostRules)
+            putAll(headersProvider(dataSpec.uri))
+        }
+        val props = AnimeHttpDataSourceBuilder.buildRequestHeaders(mergedRaw)
         val userAgent = props["User-Agent"] ?: AnimeHttpDataSourceBuilder.DEFAULT_USER_AGENT
-        val http = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(false)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(readTimeoutMs)
+        val http = OkHttpDataSource.Factory(okHttpClient)
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(props)
             .createDataSource()
@@ -357,18 +474,86 @@ private class SubtitleOffsetDataSource(
 }
 
 @OptIn(UnstableApi::class)
-private class SafeMediaUriDataSourceFactory(
-    private val delegate: DataSource.Factory,
-    private val trustedLocalDir: File?,
+private class OfflineRoutingDataSourceFactory(
+    private val offlineOnlyProvider: () -> Boolean,
+    private val offlineFactory: DataSource.Factory,
+    private val onlineFactory: DataSource.Factory,
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource =
-        SafeMediaUriDataSource(delegate.createDataSource(), trustedLocalDir)
+        if (offlineOnlyProvider()) offlineFactory.createDataSource() else onlineFactory.createDataSource()
+}
+
+@OptIn(UnstableApi::class)
+private class LocalFileOrCacheDataSourceFactory(
+    private val localFileFactory: DataSource.Factory,
+    private val cacheOnlyFactory: DataSource.Factory,
+    private val trustedLocalDirs: List<File>,
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource = LocalFileOrCacheDataSource(
+        localFileDataSource = localFileFactory.createDataSource(),
+        cacheOnlyDataSource = cacheOnlyFactory.createDataSource(),
+        trustedLocalDirs = trustedLocalDirs,
+    )
+}
+
+@OptIn(UnstableApi::class)
+private class LocalFileOrCacheDataSource(
+    private val localFileDataSource: DataSource,
+    private val cacheOnlyDataSource: DataSource,
+    private val trustedLocalDirs: List<File>,
+) : DataSource {
+    private var activeDelegate: DataSource? = null
+    private val listeners = mutableListOf<TransferListener>()
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        listeners += transferListener
+        localFileDataSource.addTransferListener(transferListener)
+        cacheOnlyDataSource.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        val scheme = dataSpec.uri.scheme
+        val useLocal = scheme.equals("content", ignoreCase = true) ||
+            (
+                scheme.equals("file", ignoreCase = true) &&
+                    !dataSpec.uri.path.isNullOrBlank() &&
+                    trustedLocalDirs.any { AnimeHttpDataSourceBuilder.isInsideTrustedDir(File(dataSpec.uri.path!!), it) }
+                )
+        val target = if (useLocal) localFileDataSource else cacheOnlyDataSource
+        activeDelegate = target
+        return target.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        activeDelegate?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+
+    override fun getUri(): Uri? = activeDelegate?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> =
+        activeDelegate?.responseHeaders ?: emptyMap()
+
+    override fun close() {
+        try {
+            activeDelegate?.close()
+        } finally {
+            activeDelegate = null
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class SafeMediaUriDataSourceFactory(
+    private val delegate: DataSource.Factory,
+    private val trustedLocalDirs: List<File>,
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource =
+        SafeMediaUriDataSource(delegate.createDataSource(), trustedLocalDirs)
 }
 
 @OptIn(UnstableApi::class)
 private class SafeMediaUriDataSource(
     private val delegate: DataSource,
-    private val trustedLocalDir: File?,
+    private val trustedLocalDirs: List<File>,
 ) : DataSource {
     override fun addTransferListener(transferListener: TransferListener) {
         delegate.addTransferListener(transferListener)
@@ -378,10 +563,10 @@ private class SafeMediaUriDataSource(
         val uriString = dataSpec.uri.toString()
         val isAllowed = UrlSecurity.isSafeMediaUriString(uriString) ||
             (
-                trustedLocalDir != null &&
+                trustedLocalDirs.isNotEmpty() &&
                     dataSpec.uri.scheme.equals("file", ignoreCase = true) &&
                     !dataSpec.uri.path.isNullOrBlank() &&
-                    AnimeHttpDataSourceBuilder.isInsideTrustedDir(File(dataSpec.uri.path!!), trustedLocalDir)
+                    trustedLocalDirs.any { AnimeHttpDataSourceBuilder.isInsideTrustedDir(File(dataSpec.uri.path!!), it) }
                 )
         if (!isAllowed) {
             throw IOException("Blocked unsafe media URI scheme: ${dataSpec.uri.scheme}")

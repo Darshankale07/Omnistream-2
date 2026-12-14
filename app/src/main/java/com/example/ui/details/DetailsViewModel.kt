@@ -213,7 +213,7 @@ class DetailsViewModel(
 
         viewModelScope.launch {
             downloadSheetFlow.value = DownloadSheetUiState.Resolving(item.title)
-            val audioPref = settingsStore?.getPreferredAudioLanguage() ?: AudioLanguagePreference.AUTO
+            val audioPref = settingsStore?.getMoviesSeriesAudioLanguage() ?: AudioLanguagePreference.HINDI
             when (
                 val res = resolver.resolve(
                     source = item.source,
@@ -223,7 +223,19 @@ class DetailsViewModel(
                 )
             ) {
                 is PlaybackResolutionResult.Success -> {
-                    val options = OfflineDownloadRepository.buildOptionsFromPlayback(
+                    val repo = offlineDownloadRepository
+                    if (repo != null && !repo.isDownloadableStream(res.playback.streamUrl, item.title)) {
+                        downloadSheetFlow.value = DownloadSheetUiState.Error(
+                            title = item.title,
+                            message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
+                        )
+                        return@launch
+                    }
+                    val options = repo?.inspectAndBuildOptionsFromPlayback(
+                        playback = res.playback,
+                        title = item.title,
+                        posterUrl = item.posterUrl ?: item.backdropUrl,
+                    ) ?: OfflineDownloadRepository.buildOptionsFromPlayback(
                         playback = res.playback,
                         title = item.title,
                         posterUrl = item.posterUrl ?: item.backdropUrl,
@@ -234,7 +246,7 @@ class DetailsViewModel(
                 is PlaybackResolutionResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = item.title,
-                        message = "Could not resolve a downloadable stream right now. Please try again later.",
+                        message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
                     )
                 }
             }
@@ -249,7 +261,7 @@ class DetailsViewModel(
         viewModelScope.launch {
             val label = "${item.title} — S${episode.seasonNumber} E${episode.episodeNumber}"
             downloadSheetFlow.value = DownloadSheetUiState.Resolving(label)
-            val audioPref = settingsStore?.getPreferredAudioLanguage() ?: AudioLanguagePreference.AUTO
+            val audioPref = settingsStore?.getMoviesSeriesAudioLanguage() ?: AudioLanguagePreference.HINDI
             when (
                 val res = resolver.resolve(
                     source = item.source,
@@ -260,10 +272,26 @@ class DetailsViewModel(
                 )
             ) {
                 is PlaybackResolutionResult.Success -> {
-                    val options = OfflineDownloadRepository.buildOptionsFromPlayback(
+                    val repo = offlineDownloadRepository
+                    if (repo != null && !repo.isDownloadableStream(res.playback.streamUrl, label)) {
+                        downloadSheetFlow.value = DownloadSheetUiState.Error(
+                            title = label,
+                            message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
+                        )
+                        return@launch
+                    }
+                    val options = repo?.inspectAndBuildOptionsFromPlayback(
                         playback = res.playback,
                         title = "${item.title} — ${episode.title}",
                         posterUrl = episode.stillUrl ?: item.posterUrl ?: item.backdropUrl,
+                        seriesTitle = item.title,
+                        season = episode.seasonNumber,
+                        episode = episode.episodeNumber,
+                    ) ?: OfflineDownloadRepository.buildOptionsFromPlayback(
+                        playback = res.playback,
+                        title = "${item.title} — ${episode.title}",
+                        posterUrl = episode.stillUrl ?: item.posterUrl ?: item.backdropUrl,
+                        seriesTitle = item.title,
                         season = episode.seasonNumber,
                         episode = episode.episodeNumber,
                     )
@@ -273,7 +301,7 @@ class DetailsViewModel(
                 is PlaybackResolutionResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = label,
-                        message = "Could not resolve a downloadable stream for this episode right now.",
+                        message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
                     )
                 }
             }
@@ -291,8 +319,11 @@ class DetailsViewModel(
                 is DownloadEnqueueResult.InsufficientStorage ->
                     "Low storage (${StorageSpaceChecker.formatFreeMb(result.availableBytes)} MB free) — at least 500 MB free is required."
 
+                is DownloadEnqueueResult.BlockedStream ->
+                    result.message
+
                 DownloadEnqueueResult.Failed ->
-                    "Could not start download for this stream."
+                    OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE
             }
         }
     }

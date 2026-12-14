@@ -23,8 +23,9 @@ import com.example.anime.data.remote.anilist.AniListTitleDto
 import com.example.anime.data.remote.provider.MultiProviderJsonParser
 import com.example.anime.domain.model.AnimeAudioTrack
 import com.example.anime.domain.model.AnimeServiceResult
+import androidx.test.core.app.ApplicationProvider
+import com.example.anime.data.remote.config.RemoteProviderConfigRepository
 import com.example.anime.ui.detail.computeAnimeEpisodeRangePageSize
-import com.example.core.BackendWarmupManager
 import com.example.data.remote.provider.StremioAddonProvider
 import com.example.data.remote.subtitles.SkipSegment
 import com.example.data.remote.subtitles.SkipSegmentType
@@ -70,36 +71,26 @@ class OmniStreamUpgradeVerificationTest {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
 
     // -------------------------------------------------------------------------
-    // 1. Backend Cold-Start Pre-Warm & 4-Minute Keep-Alive Spacing
+    // 1. On-Device providers.json Bundled Fallback & Zero Render Backend Path
     // -------------------------------------------------------------------------
     @Test
-    fun `BackendWarmupManager pings health endpoint immediately on launch and throttles within keep-alive window`() = runTest {
-        val hitUrls = mutableListOf<String>()
-        var nowMs = 1_000_000L
-        val client = fakeHttpClient { url ->
-            hitUrls += url
-            200 to """{"status":"ok"}"""
-        }
-
-        val warmup = BackendWarmupManager(
+    fun `RemoteProviderConfigRepository loads bundled providers json and strips legacy Render hosts`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val client = fakeHttpClient { 503 to "offline" }
+        val repo = RemoteProviderConfigRepository(
+            context = context,
             httpClient = client,
-            baseUrlsProvider = { listOf("https://anivexa-api-wd1r.onrender.com/") },
-            clock = { nowMs },
+            moshi = moshi,
+            developerAnivexaOverride = { null },
+            developerMiruroOverride = { null },
         )
 
-        // First ping fires immediately
-        warmup.pingAllIfDue(force = true)
-        assertEquals(listOf("https://anivexa-api-wd1r.onrender.com/health"), hitUrls)
-
-        // Within 15s (non-forced) -> throttled by DEFAULT_MIN_PING_SPACING_MS
-        nowMs += 15_000L
-        warmup.pingAllIfDue(force = false)
-        assertEquals(1, hitUrls.size)
-
-        // After 4 minutes -> keep-alive ping fires cleanly
-        nowMs += BackendWarmupManager.DEFAULT_KEEP_ALIVE_INTERVAL_MS
-        warmup.pingAllIfDue(force = false)
-        assertEquals(2, hitUrls.size)
+        val resolved = repo.getResolvedConfig()
+        assertEquals("", resolved.primaryBaseUrl)
+        assertTrue(resolved.stremioAddons.isNotEmpty())
+        assertTrue(resolved.hindiMovieDomains.isNotEmpty())
+        assertTrue(resolved.hindiAnimeDomains.isNotEmpty())
+        assertTrue(RemoteProviderConfigRepository.isLegacyRenderHost("https://anivexa-api-wd1r.onrender.com"))
     }
 
     // -------------------------------------------------------------------------

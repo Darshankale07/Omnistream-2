@@ -289,9 +289,12 @@ class SecureSettingsStore(
     }
 
     val preferredAudioLanguage: Flow<AudioLanguagePreference> = dataStore.data.map { prefs ->
-        AudioLanguagePreference.fromNameOrDefault(
-            prefs[KEY_MOVIES_SERIES_AUDIO_LANG] ?: prefs[KEY_PREFERRED_AUDIO_LANG],
-        )
+        val raw = prefs[KEY_MOVIES_SERIES_AUDIO_LANG] ?: prefs[KEY_PREFERRED_AUDIO_LANG]
+        if (raw.isNullOrBlank()) {
+            AudioLanguagePreference.HINDI
+        } else {
+            AudioLanguagePreference.fromNameOrDefault(raw)
+        }
     }
 
     val moviesSeriesAudioLanguage: Flow<AudioLanguagePreference> = preferredAudioLanguage

@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,7 +29,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -50,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -294,6 +299,7 @@ fun LibraryScreen(
                 DownloadsTabContent(
                     downloads = state.downloads,
                     totalBytes = state.totalDownloadBytes,
+                    availableStorageBytes = state.availableStorageBytes,
                     onPlay = onPlayDownload,
                     onPause = viewModel::pauseDownload,
                     onResume = viewModel::resumeDownload,
@@ -775,10 +781,35 @@ private fun LocalVideoCard(
     }
 }
 
+private sealed interface DownloadLibraryDisplayNode {
+    val stableKey: String
+
+    data class MovieNode(val item: OfflineDownloadItem) : DownloadLibraryDisplayNode {
+        override val stableKey: String = "dl_${item.downloadId}"
+    }
+
+    data class ShowGroupNode(
+        val groupKey: String,
+        val showTitle: String,
+        val mediaType: DownloadMediaType,
+        val posterModel: String?,
+        val episodes: List<OfflineDownloadItem>,
+        val totalGroupBytes: Long,
+    ) : DownloadLibraryDisplayNode {
+        override val stableKey: String = "dl_group_$groupKey"
+    }
+}
+
+private val DownloadSurfaceCardBg = Color(0xFF151629)
+private val DownloadSurfaceCardBorder = Color(0x2E8B5CF6)
+private val DownloadAccentPrimary = Color(0xFF6C5CE7)
+private val DownloadAccentSecondary = Color(0xFF8B5CF6)
+
 @Composable
 private fun DownloadsTabContent(
     downloads: List<OfflineDownloadItem>,
     totalBytes: Long,
+    availableStorageBytes: Long,
     onPlay: (OfflineDownloadItem) -> Unit,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
@@ -788,30 +819,27 @@ private fun DownloadsTabContent(
 ) {
     if (downloads.isEmpty()) {
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.End,
-            ) {
-                OutlinedButton(
-                    onClick = onOpenDirectLink,
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("downloads_open_link_button"),
-                ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.local_files_open_link))
-                }
-            }
+            DownloadsStorageBanner(
+                usedBytes = totalBytes,
+                availableStorageBytes = availableStorageBytes,
+                itemCount = 0,
+                onOpenDirectLink = onOpenDirectLink,
+                modifier = Modifier.padding(top = 8.dp, bottom = 12.dp),
+            )
             LibraryEmptyState(message = stringResource(R.string.library_empty_downloads))
         }
         return
     }
+
+    val groupedNodes = remember(downloads) {
+        buildDownloadDisplayNodes(downloads)
+    }
+    val collapsedGroups = remember { mutableStateMapOf<String, Boolean>() }
 
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
@@ -821,56 +849,270 @@ private fun DownloadsTabContent(
             .testTag("library_downloads_list"),
     ) {
         item(key = "downloads_storage_summary") {
+            DownloadsStorageBanner(
+                usedBytes = totalBytes,
+                availableStorageBytes = availableStorageBytes,
+                itemCount = downloads.size,
+                onOpenDirectLink = onOpenDirectLink,
+            )
+        }
+
+        groupedNodes.forEach { node ->
+            when (node) {
+                is DownloadLibraryDisplayNode.MovieNode -> {
+                    item(key = node.stableKey) {
+                        OfflineDownloadCard(
+                            item = node.item,
+                            onPlay = { onPlay(node.item) },
+                            onPause = { onPause(node.item.downloadId) },
+                            onResume = { onResume(node.item.downloadId) },
+                            onCancel = { onCancel(node.item.downloadId) },
+                            onDelete = { onDelete(node.item.downloadId) },
+                        )
+                    }
+                }
+
+                is DownloadLibraryDisplayNode.ShowGroupNode -> {
+                    val isExpanded = collapsedGroups[node.groupKey] != true
+                    item(key = node.stableKey) {
+                        ShowDownloadGroupHeaderCard(
+                            group = node,
+                            isExpanded = isExpanded,
+                            onToggleExpand = {
+                                collapsedGroups[node.groupKey] = isExpanded
+                            },
+                        )
+                    }
+                    if (isExpanded) {
+                        items(
+                            items = node.episodes,
+                            key = { "dl_${it.downloadId}" },
+                        ) { ep ->
+                            OfflineDownloadCard(
+                                item = ep,
+                                isNestedEpisode = true,
+                                onPlay = { onPlay(ep) },
+                                onPause = { onPause(ep.downloadId) },
+                                onResume = { onResume(ep.downloadId) },
+                                onCancel = { onCancel(ep.downloadId) },
+                                onDelete = { onDelete(ep.downloadId) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun buildDownloadDisplayNodes(downloads: List<OfflineDownloadItem>): List<DownloadLibraryDisplayNode> {
+    val result = mutableListOf<DownloadLibraryDisplayNode>()
+    val episodicByShow = linkedMapOf<String, MutableList<OfflineDownloadItem>>()
+    val standaloneMovies = mutableListOf<OfflineDownloadItem>()
+
+    downloads.forEach { item ->
+        if (item.mediaType == DownloadMediaType.SERIES || item.mediaType == DownloadMediaType.ANIME) {
+            val groupKey = "${item.mediaType.name}_${item.mediaId}_${item.effectiveSeriesTitle.lowercase()}"
+            episodicByShow.getOrPut(groupKey) { mutableListOf() }.add(item)
+        } else {
+            standaloneMovies += item
+        }
+    }
+
+    episodicByShow.forEach { (groupKey, itemsInShow) ->
+        val sortedEps = itemsInShow.sortedWith(
+            compareBy<OfflineDownloadItem> { it.season ?: Int.MAX_VALUE }
+                .thenBy { it.episode ?: Int.MAX_VALUE }
+                .thenByDescending { it.createdAt },
+        )
+        val lead = sortedEps.first()
+        val groupBytes = sortedEps.sumOf { it.effectiveBytesDownloaded.coerceAtLeast(it.effectiveTotalBytes) }
+        result += DownloadLibraryDisplayNode.ShowGroupNode(
+            groupKey = groupKey,
+            showTitle = lead.effectiveSeriesTitle,
+            mediaType = lead.mediaType,
+            posterModel = sortedEps.firstNotNullOfOrNull { it.effectivePosterModel },
+            episodes = sortedEps,
+            totalGroupBytes = groupBytes,
+        )
+    }
+
+    standaloneMovies.forEach { movie ->
+        result += DownloadLibraryDisplayNode.MovieNode(movie)
+    }
+    return result
+}
+
+@Composable
+private fun DownloadsStorageBanner(
+    usedBytes: Long,
+    availableStorageBytes: Long,
+    itemCount: Int,
+    onOpenDirectLink: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val storageRatio = remember(usedBytes, availableStorageBytes) {
+        val total = (usedBytes + availableStorageBytes).coerceAtLeast(1L)
+        if (usedBytes <= 0L) 0f else (usedBytes.toFloat() / total.toFloat()).coerceIn(0.04f, 1f)
+    }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = DownloadSurfaceCardBg,
+        border = BorderStroke(1.dp, DownloadSurfaceCardBorder),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("downloads_storage_banner"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 4.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
                 ) {
                     Icon(
                         imageVector = OmniIcons.DownloadDone,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
+                        tint = DownloadAccentSecondary,
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
                         text = stringResource(
                             R.string.library_downloads_storage_summary,
-                            formatBytes(totalBytes),
-                            downloads.size,
+                            formatBytes(usedBytes),
+                            itemCount,
                         ),
                         style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.testTag("library_downloads_storage_summary"),
                     )
                 }
                 TextButton(
                     onClick = onOpenDirectLink,
                     modifier = Modifier
-                        .height(44.dp)
+                        .height(48.dp)
                         .testTag("downloads_open_link_button"),
                 ) {
-                    Text(stringResource(R.string.local_files_open_link))
+                    Text(
+                        text = stringResource(R.string.local_files_open_link),
+                        color = DownloadAccentSecondary,
+                    )
                 }
             }
+            if (availableStorageBytes > 0L) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Storage Used: ${formatBytes(usedBytes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFB4B6D0),
+                    )
+                    Text(
+                        text = "Available: ${formatBytes(availableStorageBytes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = DownloadAccentSecondary,
+                        modifier = Modifier.testTag("downloads_available_storage_text"),
+                    )
+                }
+            }
+            MidnightGradientProgressBar(
+                progress = storageRatio,
+                height = 5.dp,
+            )
         }
+    }
+}
 
-        items(
-            items = downloads,
-            key = { "dl_${it.downloadId}" },
-        ) { dl ->
-            OfflineDownloadCard(
-                item = dl,
-                onPlay = { onPlay(dl) },
-                onPause = { onPause(dl.downloadId) },
-                onResume = { onResume(dl.downloadId) },
-                onCancel = { onCancel(dl.downloadId) },
-                onDelete = { onDelete(dl.downloadId) },
+@Composable
+private fun ShowDownloadGroupHeaderCard(
+    group: DownloadLibraryDisplayNode.ShowGroupNode,
+    isExpanded: Boolean,
+    onToggleExpand: () -> Unit,
+) {
+    val epCount = group.episodes.size
+    val episodeLabel = if (epCount == 1) "1 episode" else "$epCount episodes"
+    val completedCount = group.episodes.count { it.status == DownloadStatus.COMPLETED }
+    val summaryLine = buildString {
+        append(episodeLabel)
+        if (group.totalGroupBytes > 0L) {
+            append(" • ")
+            append(formatBytes(group.totalGroupBytes))
+        }
+        if (completedCount < epCount) {
+            append(" • $completedCount/$epCount ready")
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = DownloadSurfaceCardBg,
+        border = BorderStroke(1.dp, DownloadSurfaceCardBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(role = Role.Button, onClick = onToggleExpand)
+            .testTag("download_show_group_${group.groupKey}"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            PixelSizedImage(
+                url = group.posterModel,
+                contentDescription = null,
+                width = 48.dp,
+                height = 68.dp,
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                SourcePill(
+                    text = if (group.mediaType == DownloadMediaType.ANIME) "ANIME" else "SERIES",
+                    containerColor = DownloadAccentPrimary.copy(alpha = 0.25f),
+                    contentColor = Color(0xFFD8D0FF),
+                )
+                Text(
+                    text = group.showTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = summaryLine,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color(0xFFB4B6D0),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = if (isExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = if (isExpanded) "Collapse episodes" else "Expand episodes",
+                tint = DownloadAccentSecondary,
+                modifier = Modifier.size(24.dp),
             )
         }
     }
@@ -879,6 +1121,7 @@ private fun DownloadsTabContent(
 @Composable
 private fun OfflineDownloadCard(
     item: OfflineDownloadItem,
+    isNestedEpisode: Boolean = false,
     onPlay: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -891,33 +1134,44 @@ private fun OfflineDownloadCard(
         DownloadMediaType.SERIES -> "SERIES"
         DownloadMediaType.ANIME -> "ANIME"
     }
+    val downloadedBytes = item.effectiveBytesDownloaded
+    val totalBytes = item.effectiveTotalBytes
     val statusDetail = when (item.status) {
         DownloadStatus.COMPLETED -> buildString {
-            append(formatBytes(item.bytesDownloaded.coerceAtLeast(item.totalBytes)))
+            append(formatBytes(downloadedBytes.coerceAtLeast(totalBytes)))
             if (item.localSubtitles.isNotEmpty()) {
                 append(" • ${item.localSubtitles.size} CC")
             }
+            if (!item.localAudioPath.isNullOrBlank()) {
+                append(" • Dual Audio")
+            }
         }
-        DownloadStatus.DOWNLOADING -> if (item.totalBytes > 0L) {
-            "Downloading • ${formatBytes(item.bytesDownloaded)} / ${formatBytes(item.totalBytes)}"
+        DownloadStatus.DOWNLOADING -> if (totalBytes > 0L) {
+            "Downloading • ${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}"
         } else {
-            "Downloading • ${formatBytes(item.bytesDownloaded)}"
+            "Downloading • ${formatBytes(downloadedBytes)}"
         }
         DownloadStatus.QUEUED -> "Queued • Waiting for connection"
-        DownloadStatus.PAUSED -> "Paused • ${formatBytes(item.bytesDownloaded)}"
-        DownloadStatus.FAILED -> "Failed • Tap resume to retry"
+        DownloadStatus.PAUSED -> if (totalBytes > 0L) {
+            "Paused • ${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}"
+        } else {
+            "Paused • ${formatBytes(downloadedBytes)}"
+        }
+        DownloadStatus.FAILED -> "Failed • Tap retry"
     }
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(start = if (isNestedEpisode) 10.dp else 0.dp)
             .clip(RoundedCornerShape(14.dp))
             .clickable(enabled = isCompleted, role = Role.Button, onClick = onPlay)
             .semantics { contentDescription = "${item.title}, ${item.status.name}" }
             .testTag("library_download_card_${item.downloadId}"),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            containerColor = if (isNestedEpisode) Color(0xFF121324) else DownloadSurfaceCardBg,
         ),
+        border = BorderStroke(1.dp, Color(0x1EFFFFFF)),
     ) {
         Row(
             modifier = Modifier
@@ -926,10 +1180,10 @@ private fun OfflineDownloadCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             PixelSizedImage(
-                url = item.posterUrl,
+                url = item.effectivePosterModel,
                 contentDescription = null,
-                width = 68.dp,
-                height = 98.dp,
+                width = if (isNestedEpisode) 58.dp else 68.dp,
+                height = if (isNestedEpisode) 84.dp else 98.dp,
                 modifier = Modifier.clip(RoundedCornerShape(10.dp)),
             )
             Spacer(modifier = Modifier.width(12.dp))
@@ -940,14 +1194,14 @@ private fun OfflineDownloadCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     SourcePill(
                         text = item.episodeBadge ?: typeBadge,
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        containerColor = DownloadAccentPrimary.copy(alpha = 0.28f),
+                        contentColor = Color(0xFFDFD8FF),
                     )
                     if (isCompleted) {
                         SourcePill(
                             text = stringResource(R.string.download_offline_badge),
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            containerColor = Color(0x284ADE80),
+                            contentColor = Color(0xFF86EFAC),
                         )
                     } else {
                         SourcePill(
@@ -960,14 +1214,14 @@ private fun OfflineDownloadCard(
                 Text(
                     text = item.title,
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = Color.White,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = "${item.qualityLabel} • ${item.audioLanguage}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = Color(0xFFA7AAC8),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -975,23 +1229,23 @@ private fun OfflineDownloadCard(
                     text = statusDetail,
                     style = MaterialTheme.typography.labelMedium,
                     color = when (item.status) {
-                        DownloadStatus.COMPLETED -> MaterialTheme.colorScheme.secondary
+                        DownloadStatus.COMPLETED -> Color(0xFF86EFAC)
                         DownloadStatus.FAILED -> MaterialTheme.colorScheme.error
-                        else -> MaterialTheme.colorScheme.primary
+                        else -> DownloadAccentSecondary
                     },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (!isCompleted && item.status != DownloadStatus.FAILED) {
-                    if (item.totalBytes > 0L) {
+                    if (totalBytes > 0L) {
                         LinearProgressIndicator(
                             progress = { item.progressFraction },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)
                                 .clip(RoundedCornerShape(4.dp)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            color = DownloadAccentSecondary,
+                            trackColor = Color(0xFF232542),
                         )
                     } else if (item.status == DownloadStatus.DOWNLOADING) {
                         LinearProgressIndicator(
@@ -999,8 +1253,8 @@ private fun OfflineDownloadCard(
                                 .fillMaxWidth()
                                 .height(4.dp)
                                 .clip(RoundedCornerShape(4.dp)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            color = DownloadAccentSecondary,
+                            trackColor = Color(0xFF232542),
                         )
                     }
                 }
@@ -1017,7 +1271,7 @@ private fun OfflineDownloadCard(
                         Icon(
                             imageVector = Icons.Filled.PlayArrow,
                             contentDescription = stringResource(R.string.download_play_offline_cd),
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = DownloadAccentSecondary,
                         )
                     }
                 }
@@ -1032,7 +1286,7 @@ private fun OfflineDownloadCard(
                         Icon(
                             imageVector = OmniIcons.Pause,
                             contentDescription = stringResource(R.string.download_pause_cd),
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = DownloadAccentSecondary,
                         )
                     }
                 }
@@ -1045,9 +1299,9 @@ private fun OfflineDownloadCard(
                             .testTag("download_resume_${item.downloadId}"),
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.PlayArrow,
+                            imageVector = if (item.status == DownloadStatus.FAILED) Icons.Filled.Refresh else Icons.Filled.PlayArrow,
                             contentDescription = stringResource(R.string.download_resume_cd),
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = DownloadAccentSecondary,
                         )
                     }
                 }
@@ -1073,7 +1327,7 @@ private fun OfflineDownloadCard(
                     contentDescription = stringResource(
                         if (isActiveOrPaused) R.string.download_cancel_cd else R.string.download_delete_cd,
                     ),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = Color(0xFFA7AAC8),
                 )
             }
         }

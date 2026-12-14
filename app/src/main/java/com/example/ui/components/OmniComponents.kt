@@ -67,6 +67,7 @@ import com.example.domain.model.MediaSource
 import com.example.ui.theme.OmniIcons
 import com.example.ui.theme.ShimmerBase
 import com.example.ui.theme.ShimmerHighlight
+import java.io.File
 import java.util.Locale
 
 /**
@@ -91,8 +92,9 @@ fun PixelSizedImage(
         if (url.isNullOrBlank()) {
             null
         } else {
+            val imageData: Any = if (url.startsWith("/")) File(url) else url
             ImageRequest.Builder(context)
-                .data(url)
+                .data(imageData)
                 .size(widthPx, heightPx)
                 .precision(Precision.EXACT)
                 .memoryCachePolicy(CachePolicy.ENABLED)
@@ -331,6 +333,7 @@ fun PosterCard(
 }
 
 internal fun resolvePosterMicroBadge(item: MediaItem): String? {
+    if (item.hasHindiDub) return "Hindi Dub"
     val subLower = item.subtitle.lowercase(Locale.US)
     val isReturningSeries = item.source.isSeries && (
         subLower.contains("new season") ||

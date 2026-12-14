@@ -665,7 +665,8 @@ private fun DetailsErrorView(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
+            .padding(24.dp)
+            .testTag("friendly_error_banner"),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -679,7 +680,7 @@ private fun DetailsErrorView(
             Button(
                 onClick = onRetry,
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED)),
-                modifier = Modifier.testTag("details_retry_button"),
+                modifier = Modifier.testTag("error_retry_button"),
             ) {
                 Icon(Icons.Filled.Refresh, contentDescription = null)
                 Spacer(modifier = Modifier.width(6.dp))

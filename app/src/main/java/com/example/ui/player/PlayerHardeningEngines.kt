@@ -13,9 +13,11 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import com.example.core.AppLogger
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -217,12 +219,19 @@ object ExoPlayerHardeningConfig {
             .build()
     }
 
+    fun buildNextRenderersFactory(context: Context): NextRenderersFactory =
+        NextRenderersFactory(context.applicationContext).apply {
+            setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            setEnableDecoderFallback(true)
+        }
+
     fun buildHardenedExoPlayer(
         context: Context,
         mediaSourceFactory: MediaSource.Factory,
     ): ExoPlayer {
         val lowRam = isLowRamDevice(context)
-        return ExoPlayer.Builder(context)
+        val renderersFactory = buildNextRenderersFactory(context)
+        return ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(buildMemorySafeLoadControl(lowRam))
             .setAudioAttributes(buildAudioAttributes(), HANDLE_AUDIO_FOCUS)

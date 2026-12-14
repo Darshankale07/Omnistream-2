@@ -210,7 +210,8 @@ class AnimeDetailViewModel(
 
     fun requestEpisodeDownload(episode: AnimeEpisode) {
         val item = itemFlow.value ?: return
-        if (offlineDownloadRepository == null) {
+        val repo = offlineDownloadRepository
+        if (repo == null) {
             snackbarMessageFlow.value = "Offline downloads are unavailable right now."
             return
         }
@@ -228,7 +229,14 @@ class AnimeDetailViewModel(
                 )
             ) {
                 is AnimeServiceResult.Success -> {
-                    val options = OfflineDownloadRepository.buildOptionsFromAnimeStream(
+                    if (!repo.isDownloadableStream(res.data.primaryUrl, label)) {
+                        downloadSheetFlow.value = DownloadSheetUiState.Error(
+                            title = label,
+                            message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
+                        )
+                        return@launch
+                    }
+                    val options = repo.inspectAndBuildOptionsFromAnimeStream(
                         stream = res.data,
                         animeTitle = item.title,
                         episodeTitle = epTitle,
@@ -241,7 +249,7 @@ class AnimeDetailViewModel(
                 is AnimeServiceResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = label,
-                        message = "Could not resolve a downloadable stream for Episode ${episode.number} right now.",
+                        message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
                     )
                 }
             }
@@ -259,8 +267,11 @@ class AnimeDetailViewModel(
                 is DownloadEnqueueResult.InsufficientStorage ->
                     "Low storage (${StorageSpaceChecker.formatFreeMb(result.availableBytes)} MB free) — at least 500 MB free is required."
 
+                is DownloadEnqueueResult.BlockedStream ->
+                    result.message
+
                 DownloadEnqueueResult.Failed ->
-                    "Could not start download for this stream."
+                    OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE
             }
         }
     }

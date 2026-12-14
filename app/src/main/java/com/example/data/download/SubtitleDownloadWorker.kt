@@ -71,12 +71,17 @@ class SubtitleDownloadWorker(
         val downloaded = mutableListOf<DownloadedSubtitleTrack>()
         pendingList.forEachIndexed { index, sub ->
             val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(sub.url) ?: return@forEachIndexed
-            val ext = if (sub.mimeType.equals("application/x-subrip", ignoreCase = true) ||
-                safeUrl.lowercase().contains(".srt")
-            ) {
-                "srt"
-            } else {
-                "vtt"
+            val lowerUrl = safeUrl.lowercase()
+            val (ext, normalizedMime) = when {
+                sub.mimeType.equals("text/x-ssa", ignoreCase = true) ||
+                    lowerUrl.contains(".ass") ||
+                    lowerUrl.contains(".ssa") ->
+                    (if (lowerUrl.contains(".ssa")) "ssa" else "ass") to "text/x-ssa"
+                sub.mimeType.equals("application/x-subrip", ignoreCase = true) ||
+                    lowerUrl.contains(".srt") ->
+                    "srt" to "application/x-subrip"
+                else ->
+                    "vtt" to "text/vtt"
             }
             val safeLang = (sub.language ?: "sub").replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank { "sub" }
             val outFile = File(targetDir, "track_${index}_$safeLang.$ext")
@@ -93,7 +98,7 @@ class SubtitleDownloadWorker(
                     downloaded += DownloadedSubtitleTrack(
                         label = sub.label,
                         localPath = outFile.canonicalPath,
-                        mimeType = sub.mimeType,
+                        mimeType = normalizedMime,
                         language = sub.language,
                     )
                 }

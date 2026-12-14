@@ -88,10 +88,7 @@ class LiveProvidersAndTrailerEmbedTest {
             "https://raw.githubusercontent.com/Darshankale07/omnistream-config/main/providers.json",
             BuildConfig.ANIME_CONFIG_URL,
         )
-        assertEquals(
-            "https://anivexa-api-wd1r.onrender.com",
-            BuildConfig.ANIVEXA_DEFAULT_URL,
-        )
+        assertEquals("", BuildConfig.ANIVEXA_DEFAULT_URL)
         assertEquals("", BuildConfig.MIRURO_DEFAULT_URL)
         assertEquals("", BuildConfig.TMDB_PROXY_DEFAULT_URL)
 
@@ -103,6 +100,7 @@ class LiveProvidersAndTrailerEmbedTest {
             BuildConfig.TMDB_PROXY_DEFAULT_URL,
         ).joinToString(" ")
 
+        assertFalse(allConfigValues.contains("onrender.com"))
         assertFalse(allConfigValues.contains("omnistream-config.pages.dev"))
         assertFalse(allConfigValues.contains("anivexa-api.vercel.app"))
         assertFalse(allConfigValues.contains("miruro-api.vercel.app"))
@@ -131,11 +129,11 @@ class LiveProvidersAndTrailerEmbedTest {
             )
             val fallbackResolved = fallbackRepo.refreshIfStale()
             assertEquals(ProviderConfigSource.COMPILED_DEFAULT, fallbackResolved.source)
-            assertEquals("https://anivexa-api-wd1r.onrender.com", fallbackResolved.primaryBaseUrl)
+            assertEquals("", fallbackResolved.primaryBaseUrl)
             assertEquals("", fallbackResolved.fallbackBaseUrl)
             assertTrue(fallbackResolved.stremioAddons.none { it.baseUrl.contains("pengu.uk") || it.baseUrl.contains("notorrent2") })
 
-            // 2. Live providers.json filters out pengu.uk, notorrent2, and insecure http:// while retaining healthy HTTPS mirrors
+            // 2. Live providers.json filters out pengu.uk, notorrent2, Render hosts, and insecure http:// while retaining healthy HTTPS mirrors
             val liveFetches = AtomicInteger(0)
             val liveClient = fakeJsonClient { url ->
                 liveFetches.incrementAndGet()

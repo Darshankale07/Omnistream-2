@@ -16,12 +16,21 @@ import java.util.concurrent.TimeUnit
  */
 object StreamContentFilter {
 
-    private val BLOCKED_ADDON_HOST_TOKENS = listOf(
+    private val DEFAULT_BLOCKED_ADDON_HOST_TOKENS = listOf(
         "pengu.uk",
         "penguplay",
         "notorrent2.workers.dev",
         "notorrent",
     )
+
+    @Volatile
+    private var dynamicBlockedHostTokens: Set<String> = emptySet()
+
+    fun updateDynamicBlacklist(hosts: Collection<String>) {
+        dynamicBlockedHostTokens = hosts
+            .mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
+            .toSet()
+    }
 
     private val BLOCKED_METADATA_PATTERNS = listOf(
         Regex("""\bsign[\s-]?in\b""", RegexOption.IGNORE_CASE),
@@ -29,7 +38,9 @@ object StreamContentFilter {
         Regex("""\baccount\s+required\b""", RegexOption.IGNORE_CASE),
         Regex("""\bcreate\s+(?:an?\s+)?account\b""", RegexOption.IGNORE_CASE),
         Regex("""\bsubscription\s+required\b""", RegexOption.IGNORE_CASE),
-        Regex("""\baddon\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bsubscribe\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bdebrid\s+required\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bconfigure\s+addon\b""", RegexOption.IGNORE_CASE),
         Regex("""\bunavailable\b""", RegexOption.IGNORE_CASE),
         Regex("""\bnot\s+available\b""", RegexOption.IGNORE_CASE),
         Regex("""\bno\s+streams?\b""", RegexOption.IGNORE_CASE),
@@ -78,7 +89,8 @@ object StreamContentFilter {
     fun isBlockedAddonHost(urlOrId: String?): Boolean {
         val lower = urlOrId?.trim()?.lowercase().orEmpty()
         if (lower.isEmpty()) return false
-        return BLOCKED_ADDON_HOST_TOKENS.any { lower.contains(it) }
+        return DEFAULT_BLOCKED_ADDON_HOST_TOKENS.any { lower.contains(it) } ||
+            dynamicBlockedHostTokens.any { lower.contains(it) }
     }
 
     fun isBlockedAddonEndpoint(id: String?, url: String?): Boolean =

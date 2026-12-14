@@ -266,6 +266,9 @@ data class AnimeVerifiedBackupStream(
     val headers: AnimeStreamHeaders = AnimeStreamHeaders(),
     val subtitles: List<AnimeSubtitleTrack> = emptyList(),
     val latencyMs: Long = 0L,
+    val standaloneAudioUrl: String? = null,
+    val standaloneAudioLanguage: String? = null,
+    val audioLanguages: List<String> = emptyList(),
 )
 
 data class AnimeResolvedStream(
@@ -282,6 +285,9 @@ data class AnimeResolvedStream(
     val availableServers: List<String> = emptyList(),
     val requestHeaders: Map<String, String> = headers.toRequestProperties(),
     val verifiedBackups: List<AnimeVerifiedBackupStream> = emptyList(),
+    val standaloneAudioUrl: String? = null,
+    val standaloneAudioLanguage: String? = null,
+    val audioLanguages: List<String> = emptyList(),
 )
 
 data class AnimeCollectionEntry(

@@ -88,6 +88,7 @@ data class LibraryUiState(
     val history: List<ContinueWatchingEntry> = emptyList(),
     val downloads: List<OfflineDownloadItem> = emptyList(),
     val totalDownloadBytes: Long = 0L,
+    val availableStorageBytes: Long = 0L,
     val localVideos: List<LocalVideoItem> = emptyList(),
     val isScanningLocal: Boolean = false,
 )
@@ -134,7 +135,11 @@ class LibraryViewModel(
         offlineDownloadRepository?.observeAllDownloads() ?: flowOf(emptyList()),
         offlineDownloadRepository?.observeTotalBytes() ?: flowOf(0L),
     ) { items, totalBytes ->
-        DownloadsSnapshot(items, totalBytes)
+        DownloadsSnapshot(
+            items = items,
+            totalBytes = totalBytes,
+            availableStorageBytes = offlineDownloadRepository?.getAvailableStorageBytes() ?: 0L,
+        )
     }
 
     private val baseCollectionFlow = combine(
@@ -223,6 +228,7 @@ class LibraryViewModel(
             history = snapshot.history,
             downloads = dlSnapshot.items,
             totalDownloadBytes = dlSnapshot.totalBytes,
+            availableStorageBytes = dlSnapshot.availableStorageBytes,
             localVideos = localSnap.videos,
             isScanningLocal = localSnap.scanning,
         )
@@ -416,6 +422,7 @@ class LibraryViewModel(
     private data class DownloadsSnapshot(
         val items: List<OfflineDownloadItem>,
         val totalBytes: Long,
+        val availableStorageBytes: Long,
     )
 
     private data class LocalFilesSnapshot(

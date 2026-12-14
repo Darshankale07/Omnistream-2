@@ -354,6 +354,8 @@ class AniListService(
                 )
             }
 
+        val crossMapping = AnimeIdMappingRepository.findByAnilistId(id)
+        val effectiveAiredCount = airedCount ?: crossMapping?.knownEpisodeCount
         val derivedAgeRating = deriveAnimeAgeRating(genres = genres, tags = cleanTags, isAdult = isAdult == true)
 
         return AnimeItem(
@@ -366,8 +368,8 @@ class AniListService(
             genres = genres,
             tags = cleanTags,
             averageScore = averageScore,
-            episodeCount = episodes,
-            airedEpisodeCount = airedCount,
+            episodeCount = episodes ?: crossMapping?.knownEpisodeCount,
+            airedEpisodeCount = effectiveAiredCount,
             status = AnimeStatus.fromApiOrNull(status),
             seasonYear = seasonYear,
             format = format,
@@ -375,7 +377,8 @@ class AniListService(
             trailerYoutubeId = trailerId,
             trailerSite = if (trailerId != null) rawTrailerSite else null,
             streamingLinks = safeStreamingLinks,
-            malId = idMal,
+            malId = idMal ?: crossMapping?.malId,
+            hasHindiDub = crossMapping?.hasHindiDub == true,
             relatedSeasons = relatedSeasons,
             ageRating = derivedAgeRating,
             durationMinutes = duration?.takeIf { it > 0 },

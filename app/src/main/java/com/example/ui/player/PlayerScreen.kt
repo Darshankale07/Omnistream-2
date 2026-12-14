@@ -84,6 +84,7 @@ import com.example.R
 import com.example.anime.domain.model.AnimeAudioTrack
 import com.example.domain.model.MediaItem
 import com.example.ui.components.PostWatchReactionPrompt
+import com.example.ui.download.DownloadPickerBottomSheet
 import com.example.ui.theme.OmniIcons
 import com.example.ui.theme.rememberAmbientWashColor
 import kotlinx.coroutines.delay
@@ -481,7 +482,6 @@ fun PlayerScreen(
                     if (state.isResolving || state.isBuffering || state.isRecoveringStream || state.isReconnecting) {
                         PlayerLoadingStatusOverlay(
                             isReconnecting = state.isReconnecting,
-                            isWakingServer = state.isWakingServer,
                             loadingStatusText = state.loadingStatusText,
                             modifier = Modifier.align(Alignment.Center),
                         )
@@ -549,7 +549,7 @@ fun PlayerScreen(
                         state = state,
                         ambientGlowColor = ambientGlowColor,
                         onToggleMyList = viewModel::toggleMyList,
-                        onDownload = viewModel::enqueueCurrentDownload,
+                        onDownload = viewModel::openDownloadPicker,
                         onOpenAudioSubtitles = {
                             viewModel.searchOnlineSubtitles(state.baseTitle.ifBlank { state.title })
                             showAudioSubtitleSheet = true
@@ -641,7 +641,6 @@ fun PlayerScreen(
                 if (state.isResolving || state.isBuffering || state.isRecoveringStream || state.isReconnecting) {
                     PlayerLoadingStatusOverlay(
                         isReconnecting = state.isReconnecting,
-                        isWakingServer = state.isWakingServer,
                         loadingStatusText = state.loadingStatusText,
                         modifier = Modifier.align(Alignment.Center),
                     )
@@ -1151,6 +1150,12 @@ fun PlayerScreen(
             },
         )
     }
+
+    DownloadPickerBottomSheet(
+        sheetState = state.downloadSheetState,
+        onDismiss = viewModel::dismissDownloadSheet,
+        onConfirmDownload = viewModel::confirmDownload,
+    )
 }
 
 /**
@@ -1183,7 +1188,6 @@ fun PlayerScreen(
 @Composable
 internal fun PlayerLoadingStatusOverlay(
     isReconnecting: Boolean,
-    isWakingServer: Boolean,
     loadingStatusText: String? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -1198,7 +1202,6 @@ internal fun PlayerLoadingStatusOverlay(
         val statusText = when {
             isReconnecting -> stringResource(R.string.player_reconnecting_pill)
             !loadingStatusText.isNullOrBlank() -> loadingStatusText
-            isWakingServer -> stringResource(R.string.player_waking_server_pill)
             else -> null
         }
         if (statusText != null) {

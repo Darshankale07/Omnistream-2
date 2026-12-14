@@ -229,7 +229,7 @@ class NetworkModule(
         .callTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    // Bounded 12s timeout for Anivexa-API resolution (Render cold-start wake-up is actively handled by BackendWarmupManager)
+    // Bounded 12s timeout for optional developer override or direct mirror resolution
     val anivexaHttpClient: OkHttpClient = baseClientBuilder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)

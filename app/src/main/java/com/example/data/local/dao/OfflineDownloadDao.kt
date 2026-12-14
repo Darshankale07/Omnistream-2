@@ -15,11 +15,14 @@ interface OfflineDownloadDao {
     @Query("SELECT * FROM offline_downloads WHERE mediaId = :mediaId ORDER BY season ASC, episode ASC, createdAt DESC")
     fun observeByMediaId(mediaId: String): Flow<List<OfflineDownloadEntity>>
 
-    @Query("SELECT COALESCE(SUM(bytesDownloaded), 0) FROM offline_downloads")
+    @Query("SELECT COALESCE(SUM(bytesDownloaded + audioDownloadedBytes), 0) FROM offline_downloads")
     fun observeTotalBytes(): Flow<Long>
 
     @Query("SELECT * FROM offline_downloads WHERE downloadId = :downloadId LIMIT 1")
     suspend fun getById(downloadId: String): OfflineDownloadEntity?
+
+    @Query("SELECT * FROM offline_downloads WHERE streamUrl = :streamUrl LIMIT 1")
+    suspend fun getByStreamUrl(streamUrl: String): OfflineDownloadEntity?
 
     @Query("SELECT * FROM offline_downloads ORDER BY createdAt DESC")
     suspend fun getAll(): List<OfflineDownloadEntity>
@@ -74,6 +77,26 @@ interface OfflineDownloadDao {
         totalBytes: Long,
         status: String,
     )
+
+    @Query(
+        """
+        UPDATE offline_downloads
+        SET audioDownloadedBytes = :audioDownloadedBytes,
+            audioTotalBytes = CASE WHEN :audioTotalBytes > 0 THEN :audioTotalBytes ELSE audioTotalBytes END
+        WHERE downloadId = :downloadId
+        """,
+    )
+    suspend fun updateAudioProgress(
+        downloadId: String,
+        audioDownloadedBytes: Long,
+        audioTotalBytes: Long,
+    )
+
+    @Query("UPDATE offline_downloads SET localAudioPath = :localAudioPath WHERE downloadId = :downloadId")
+    suspend fun updateLocalAudioPath(downloadId: String, localAudioPath: String?)
+
+    @Query("UPDATE offline_downloads SET localPosterPath = :localPosterPath WHERE downloadId = :downloadId")
+    suspend fun updateLocalPosterPath(downloadId: String, localPosterPath: String?)
 
     @Query("UPDATE offline_downloads SET status = :status WHERE downloadId = :downloadId")
     suspend fun updateStatus(downloadId: String, status: String)

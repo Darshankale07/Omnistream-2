@@ -248,15 +248,15 @@ class PlayerHardeningAndOfflineTest {
     }
 
     @Test
-    fun `player status overlay renders Reconnecting and Waking up server pills cleanly`() {
+    fun `player status overlay renders Reconnecting and Finding stream pills cleanly`() {
         var reconnecting by mutableStateOf(true)
-        var waking by mutableStateOf(false)
+        var statusText by mutableStateOf<String?>(null)
 
         composeTestRule.setContent {
             OmniStreamTheme {
                 PlayerLoadingStatusOverlay(
                     isReconnecting = reconnecting,
-                    isWakingServer = waking,
+                    loadingStatusText = statusText,
                 )
             }
         }
@@ -265,10 +265,10 @@ class PlayerHardeningAndOfflineTest {
         composeTestRule.onNodeWithText("Reconnecting…").assertIsDisplayed()
 
         reconnecting = false
-        waking = true
+        statusText = "Finding best stream…"
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("player_status_pill").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Waking up server…").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Finding best stream…").assertIsDisplayed()
     }
 
     @Test

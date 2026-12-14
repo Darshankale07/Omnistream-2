@@ -17,6 +17,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -162,6 +163,8 @@ fun OmniStreamRoot(
     isInPipMode: Boolean,
     pendingWatchPartyCode: String? = null,
     onConsumePendingWatchPartyCode: () -> Unit = {},
+    pendingOpenDownloads: Boolean = false,
+    onConsumePendingOpenDownloads: () -> Unit = {},
     onPlayerPlayingStateChanged: (Boolean) -> Unit,
 ) {
     var showSplash by rememberSaveable { mutableStateOf(true) }
@@ -172,6 +175,8 @@ fun OmniStreamRoot(
             isInPipMode = isInPipMode,
             pendingWatchPartyCode = pendingWatchPartyCode,
             onConsumePendingWatchPartyCode = onConsumePendingWatchPartyCode,
+            pendingOpenDownloads = pendingOpenDownloads,
+            onConsumePendingOpenDownloads = onConsumePendingOpenDownloads,
             onPlayerPlayingStateChanged = onPlayerPlayingStateChanged,
         )
         VectorSplashOverlay(
@@ -187,9 +192,19 @@ private fun OmniMainAppShell(
     isInPipMode: Boolean,
     pendingWatchPartyCode: String?,
     onConsumePendingWatchPartyCode: () -> Unit,
+    pendingOpenDownloads: Boolean,
+    onConsumePendingOpenDownloads: () -> Unit,
     onPlayerPlayingStateChanged: (Boolean) -> Unit,
 ) {
     val navController = rememberNavController()
+    LaunchedEffect(pendingOpenDownloads) {
+        if (pendingOpenDownloads) {
+            navController.navigate(OmniRoutes.library(MySpaceSection.DOWNLOADS)) {
+                launchSingleTop = true
+            }
+            onConsumePendingOpenDownloads()
+        }
+    }
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
     val haptics = LocalHapticFeedback.current
@@ -314,24 +329,30 @@ private fun OmniMainAppShell(
     }
 
     fun playOfflineDownload(download: OfflineDownloadItem) {
-        val track = if (download.audioLanguage.contains("dub", ignoreCase = true)) {
-            AnimeAudioTrack.DUB
+        val track = when {
+            download.audioLanguage.contains("hindi", ignoreCase = true) -> AnimeAudioTrack.HINDI
+            download.audioLanguage.contains("dub", ignoreCase = true) -> AnimeAudioTrack.DUB
+            else -> AnimeAudioTrack.SUB
+        }
+        val effectiveSource = if (download.mediaType == DownloadMediaType.ANIME) {
+            MediaSource.ANIME
         } else {
-            AnimeAudioTrack.SUB
+            download.mediaSource
         }
         watchSession.launch(
             request = PlaybackRequest(
-                source = download.mediaSource,
+                source = effectiveSource,
                 exactId = download.mediaId,
                 title = download.title,
                 seasonNumber = download.season,
                 episodeNumber = download.episode,
                 animeEpisodeId = download.episodeId,
                 animeAudioTrack = track,
-                posterUrl = download.posterUrl,
+                posterUrl = download.effectivePosterModel,
                 streamUrl = download.streamUrl,
-                headers = download.headers.toRequestProperties(),
+                headers = download.effectiveHeadersMap(),
                 subtitles = download.toExternalSubtitles(),
+                standaloneAudioUrl = download.effectiveLocalAudioUri(),
                 type = PlaybackType.OFFLINE_DOWNLOAD,
             ),
             initialMode = WatchPresentationMode.PORTRAIT,
@@ -781,7 +802,9 @@ private fun OmniMainAppShell(
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
                             recommendationRepository = container.recommendationRepository,
                             mirrorHealthScorer = container.mirrorHealthScorer,
-                            backendWarmupManager = container.backendWarmupManager,
+                            hostHeaderRulesProvider = { host ->
+                                container.remoteProviderConfigRepository.resolveHeaderRulesForHost(host)
+                            },
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -879,7 +902,9 @@ private fun OmniMainAppShell(
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
                             recommendationRepository = container.recommendationRepository,
                             mirrorHealthScorer = container.mirrorHealthScorer,
-                            backendWarmupManager = container.backendWarmupManager,
+                            hostHeaderRulesProvider = { host ->
+                                container.remoteProviderConfigRepository.resolveHeaderRulesForHost(host)
+                            },
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -930,7 +955,9 @@ private fun OmniMainAppShell(
                             onlineSubtitleSearchRepository = container.onlineSubtitleSearchRepository,
                             recommendationRepository = container.recommendationRepository,
                             mirrorHealthScorer = container.mirrorHealthScorer,
-                            backendWarmupManager = container.backendWarmupManager,
+                            hostHeaderRulesProvider = { host ->
+                                container.remoteProviderConfigRepository.resolveHeaderRulesForHost(host)
+                            },
                             moshi = container.networkModule.moshi,
                         ),
                     )

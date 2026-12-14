@@ -38,7 +38,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * resolver cap, pre-playback verification, and ordered pre-verified backup URLs for silent failover.
  */
 class FallbackAnimeStreamCoordinator(
-    private val providers: List<AnimeStreamProvider>,
+    private val providersSupplier: suspend () -> List<AnimeStreamProvider>,
     private val streamCacheDao: AnimeStreamCacheDao,
     moshi: Moshi,
     private val streamTtlMs: Long = DEFAULT_STREAM_TTL_MS,
@@ -48,6 +48,28 @@ class FallbackAnimeStreamCoordinator(
     private val perProviderTimeoutMs: Long = DEFAULT_PER_PROVIDER_TIMEOUT_MS,
     private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
 ) {
+    constructor(
+        providers: List<AnimeStreamProvider>,
+        streamCacheDao: AnimeStreamCacheDao,
+        moshi: Moshi,
+        streamTtlMs: Long = DEFAULT_STREAM_TTL_MS,
+        clock: () -> Long = { System.currentTimeMillis() },
+        circuitBreaker: ProviderCircuitBreaker = ProviderCircuitBreaker(clock = clock),
+        streamVerifier: StreamCandidateVerifier? = null,
+        perProviderTimeoutMs: Long = DEFAULT_PER_PROVIDER_TIMEOUT_MS,
+        overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
+    ) : this(
+        providersSupplier = { providers },
+        streamCacheDao = streamCacheDao,
+        moshi = moshi,
+        streamTtlMs = streamTtlMs,
+        clock = clock,
+        circuitBreaker = circuitBreaker,
+        streamVerifier = streamVerifier,
+        perProviderTimeoutMs = perProviderTimeoutMs,
+        overallTimeoutMs = overallTimeoutMs,
+    )
+
     private val streamAdapter = moshi.adapter(AnimeResolvedStream::class.java)
     private val subtitlesListType = Types.newParameterizedType(List::class.java, AnimeSubtitleTrack::class.java)
     private val subtitlesAdapter = moshi.adapter<List<AnimeSubtitleTrack>>(subtitlesListType)
@@ -58,7 +80,7 @@ class FallbackAnimeStreamCoordinator(
 
     suspend fun getServerStatuses(activeProviderId: String? = null): List<ServerStatusItem> {
         val now = clock()
-        val configured = providers.filter { it.isConfigured() }.distinctBy { it.providerId }
+        val configured = providersSupplier().filter { it.isConfigured() }.distinctBy { it.providerId }
         if (configured.isEmpty()) {
             return defaultCleanServerMirrors(activeProviderId = activeProviderId)
         }
@@ -84,7 +106,7 @@ class FallbackAnimeStreamCoordinator(
         anilistId: Int,
         audioTrack: AnimeAudioTrack = AnimeAudioTrack.SUB,
     ): AnimeServiceResult<List<AnimeEpisode>> = withContext(Dispatchers.IO) {
-        val configured = providers.filter { it.isConfigured() }
+        val configured = providersSupplier().filter { it.isConfigured() }
         if (configured.isEmpty()) {
             return@withContext AnimeServiceResult.Failure(AnimeErrorReason.PROVIDER_NOT_CONFIGURED)
         }
@@ -128,7 +150,7 @@ class FallbackAnimeStreamCoordinator(
     ): AnimeServiceResult<AnimeResolvedStream> = withContext(Dispatchers.IO) {
         val now = clock()
         val cacheKey = AnimeStreamCacheEntity.buildKey(anilistId, episodeId, audioTrack)
-        val configured = providers.filter { it.isConfigured() }
+        val configured = providersSupplier().filter { it.isConfigured() }
         val serverIds = configured.map { it.providerId }.distinct()
 
         if (!forceRefresh && preferredProviderId == null && excludeProviderIds.isEmpty()) {
@@ -207,7 +229,7 @@ class FallbackAnimeStreamCoordinator(
         val cacheKey = AnimeStreamCacheEntity.buildKey(anilistId, episodeId, audioTrack)
         streamCacheDao.deleteByKey(cacheKey)
 
-        val configured = providers.filter { it.isConfigured() }
+        val configured = providersSupplier().filter { it.isConfigured() }
         if (configured.isEmpty()) {
             return@withContext AnimeServiceResult.Failure(AnimeErrorReason.PROVIDER_NOT_CONFIGURED)
         }
@@ -252,7 +274,7 @@ class FallbackAnimeStreamCoordinator(
         providerId: String,
         overrideBaseUrl: String? = null,
     ): ProviderHealthResult = withContext(Dispatchers.IO) {
-        val provider = providers.firstOrNull { it.providerId == providerId }
+        val provider = providersSupplier().firstOrNull { it.providerId == providerId }
             ?: return@withContext ProviderHealthResult(
                 providerId = providerId,
                 isHealthy = false,
@@ -406,7 +428,26 @@ class FallbackAnimeStreamCoordinator(
             }
         }
 
-        verified.sortedBy { it.latencyMs } to lastError
+        val ranked = verified.sortedWith(
+            compareByDescending<VerifiedAnimeCandidate> { cand ->
+                if (audioTrack != AnimeAudioTrack.HINDI) {
+                    0
+                } else {
+                    val hasHindiMeta = cand.stream.audioLanguages.any {
+                        it.equals("Hindi", true) || it.equals("Dual Audio", true) || it.equals("Multi Audio", true)
+                    } || !cand.stream.standaloneAudioUrl.isNullOrBlank()
+                    val lowerId = cand.provider.providerId.lowercase()
+                    val isHindiProvider = lowerId.contains("hindi") || lowerId.contains("animeworld") ||
+                        lowerId.contains("animedekho") || lowerId.contains("animesalt") || lowerId.contains("desidub")
+                    when {
+                        hasHindiMeta -> 2
+                        isHindiProvider -> 1
+                        else -> 0
+                    }
+                }
+            }.thenBy { it.latencyMs },
+        )
+        ranked to lastError
     }
 
     private suspend fun invokeAndVerifyAnimeProvider(
@@ -564,6 +605,9 @@ class FallbackAnimeStreamCoordinator(
                     headers = alt.stream.headers,
                     subtitles = alt.stream.subtitles,
                     latencyMs = alt.latencyMs,
+                    standaloneAudioUrl = alt.stream.standaloneAudioUrl,
+                    standaloneAudioLanguage = alt.stream.standaloneAudioLanguage,
+                    audioLanguages = alt.stream.audioLanguages,
                 )
             }
         }
@@ -669,7 +713,7 @@ class FallbackAnimeStreamCoordinator(
         const val DEFAULT_STREAM_TTL_MS: Long = 15L * 60L * 1000L
         const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 6_000L
         const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
-        const val MAX_VERIFIED_BACKUPS: Int = 3
+        const val MAX_VERIFIED_BACKUPS: Int = 5
         private const val DEFAULT_ANIME_EPISODE_DURATION_SEC: Long = 1_440L
     }
 }

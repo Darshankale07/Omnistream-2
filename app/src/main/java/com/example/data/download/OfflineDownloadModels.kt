@@ -42,39 +42,84 @@ data class DownloadedSubtitleTrack(
     val language: String? = null,
 )
 
+@JsonClass(generateAdapter = false)
+data class DownloadCustomHeadersDto(
+    val headers: Map<String, String> = emptyMap(),
+)
+
+/**
+ * Pure value representation of a Media3 [androidx.media3.common.StreamKey] for selecting
+ * specific HLS/DASH adaptive video or audio renditions during offline download.
+ */
+data class DownloadStreamKeySpec(
+    val periodIndex: Int,
+    val groupIndex: Int,
+    val streamIndex: Int,
+)
+
 data class OfflineDownloadItem(
     val downloadId: String,
     val mediaId: String,
     val mediaType: DownloadMediaType,
     val mediaSource: MediaSource,
     val title: String,
+    val seriesTitle: String? = null,
     val season: Int? = null,
     val episode: Int? = null,
     val episodeId: String? = null,
     val posterUrl: String? = null,
+    val localPosterPath: String? = null,
     val streamUrl: String,
     val mimeType: String,
     val qualityLabel: String,
     val audioLanguage: String,
     val headers: AnimeStreamHeaders = AnimeStreamHeaders(),
+    val customHeaders: Map<String, String> = emptyMap(),
     val localSubtitles: List<DownloadedSubtitleTrack> = emptyList(),
+    val standaloneAudioUrl: String? = null,
+    val localAudioPath: String? = null,
     val bytesDownloaded: Long = 0L,
     val totalBytes: Long = 0L,
+    val audioDownloadedBytes: Long = 0L,
+    val audioTotalBytes: Long = 0L,
     val status: DownloadStatus = DownloadStatus.QUEUED,
     val createdAt: Long = 0L,
 ) {
+    /** Combined video + standalone audio downloaded bytes for unified UI progress. */
+    val effectiveBytesDownloaded: Long
+        get() = (bytesDownloaded.coerceAtLeast(0L) + audioDownloadedBytes.coerceAtLeast(0L))
+
+    /** Combined video + standalone audio total bytes when known. */
+    val effectiveTotalBytes: Long
+        get() = (totalBytes.coerceAtLeast(0L) + audioTotalBytes.coerceAtLeast(0L))
+
     val progressFraction: Float
         get() = when {
             status == DownloadStatus.COMPLETED -> 1f
-            totalBytes > 0L -> (bytesDownloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            effectiveTotalBytes > 0L -> (effectiveBytesDownloaded.toFloat() / effectiveTotalBytes.toFloat()).coerceIn(0f, 1f)
             else -> 0f
         }
+
+    /** Prefers locally saved poster file so artwork loads 100% offline in Airplane Mode. */
+    val effectivePosterModel: String?
+        get() = localPosterPath?.takeIf { it.isNotBlank() } ?: posterUrl
+
+    /** Effective show grouping key/name for TV Series & Anime. */
+    val effectiveSeriesTitle: String
+        get() = seriesTitle?.takeIf { it.isNotBlank() }
+            ?: title.substringBefore(" — ").trim().ifBlank { title }
 
     val episodeBadge: String?
         get() = when {
             mediaType == DownloadMediaType.ANIME && episode != null -> "EP $episode"
             season != null && episode != null -> "S${season}E${episode}"
             else -> null
+        }
+
+    fun effectiveHeadersMap(): Map<String, String> =
+        LinkedHashMap<String, String>().apply {
+            putAll(headers.toRequestProperties())
+            putAll(customHeaders)
         }
 
     fun toExternalSubtitles(): List<ExternalSubtitleTrack> = localSubtitles.map { sub ->
@@ -85,6 +130,10 @@ data class OfflineDownloadItem(
             language = sub.language,
         )
     }
+
+    fun effectiveLocalAudioUri(): String? = localAudioPath?.takeIf { it.isNotBlank() }?.let { path ->
+        if (path.startsWith("file://")) path else "file://$path"
+    }
 }
 
 data class DownloadQualityChoice(
@@ -94,6 +143,8 @@ data class DownloadQualityChoice(
     val mimeType: String,
     val estimatedBytes: Long? = null,
     val isDataSaver: Boolean = false,
+    val resolutionHeight: Int? = null,
+    val streamKeys: List<DownloadStreamKeySpec> = emptyList(),
 )
 
 data class DownloadAudioChoice(
@@ -103,6 +154,9 @@ data class DownloadAudioChoice(
     val streamUrl: String? = null,
     val mimeType: String? = null,
     val headers: AnimeStreamHeaders? = null,
+    val standaloneAudioUrl: String? = null,
+    val streamKeys: List<DownloadStreamKeySpec> = emptyList(),
+    val isHindi: Boolean = false,
 )
 
 data class DownloadPickerOptions(
@@ -110,6 +164,7 @@ data class DownloadPickerOptions(
     val mediaType: DownloadMediaType,
     val mediaSource: MediaSource,
     val title: String,
+    val seriesTitle: String? = null,
     val season: Int? = null,
     val episode: Int? = null,
     val episodeId: String? = null,
@@ -117,6 +172,7 @@ data class DownloadPickerOptions(
     val qualities: List<DownloadQualityChoice>,
     val audioChoices: List<DownloadAudioChoice>,
     val defaultHeaders: AnimeStreamHeaders = AnimeStreamHeaders(),
+    val customHeaders: Map<String, String> = emptyMap(),
     val subtitles: List<ExternalSubtitleTrack> = emptyList(),
 )
 
@@ -125,6 +181,7 @@ data class DownloadRequestSpec(
     val mediaType: DownloadMediaType,
     val mediaSource: MediaSource,
     val title: String,
+    val seriesTitle: String? = null,
     val season: Int? = null,
     val episode: Int? = null,
     val episodeId: String? = null,
@@ -135,8 +192,17 @@ data class DownloadRequestSpec(
     val audioLanguage: String,
     val estimatedBytes: Long = 0L,
     val headers: AnimeStreamHeaders = AnimeStreamHeaders(),
+    val customHeaders: Map<String, String> = emptyMap(),
     val subtitles: List<ExternalSubtitleTrack> = emptyList(),
+    val standaloneAudioUrl: String? = null,
+    val streamKeys: List<DownloadStreamKeySpec> = emptyList(),
 ) {
+    fun effectiveHeadersMap(): Map<String, String> =
+        LinkedHashMap<String, String>().apply {
+            putAll(headers.toRequestProperties())
+            putAll(customHeaders)
+        }
+
     fun buildDownloadId(): String = buildDownloadId(
         mediaType = mediaType,
         mediaId = mediaId,

@@ -1049,7 +1049,7 @@ fun RichEpisodeCard(
                         IconButton(
                             onClick = onDownloadClick,
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(48.dp)
                                 .then(
                                     if (downloadButtonTestTag != null) {
                                         Modifier.testTag(downloadButtonTestTag)
@@ -1060,21 +1060,30 @@ fun RichEpisodeCard(
                         ) {
                             when {
                                 isDownloading -> CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = Color(0xFFC084FC),
-                                )
-                                isDownloaded -> Icon(
-                                    imageVector = OmniIcons.DownloadDone,
-                                    contentDescription = stringResource(R.string.download_downloaded),
-                                    tint = Color(0xFF4ADE80),
                                     modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color(0xFF8B5CF6),
                                 )
+                                isDownloaded -> Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0x286C5CE7))
+                                        .border(1.dp, Color(0xFF8B5CF6), CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = OmniIcons.DownloadDone,
+                                        contentDescription = stringResource(R.string.download_downloaded),
+                                        tint = Color(0xFF8B5CF6),
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
                                 else -> Icon(
                                     imageVector = OmniIcons.Download,
                                     contentDescription = stringResource(R.string.download_action),
                                     tint = DetailsSecondaryText,
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                         }

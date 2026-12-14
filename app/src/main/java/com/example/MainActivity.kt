@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     private var isInPipMode by mutableStateOf(false)
     private var isActivePlayerPlaying: Boolean = false
     private var pendingWatchPartyCode by mutableStateOf<String?>(null)
+    private var pendingOpenDownloads by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -31,9 +32,8 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
-        handleWatchPartyIntent(intent)
+        handleIncomingIntent(intent)
         val container = (application as OmniStreamApp).container
-        container.backendWarmupManager.startForegroundKeepAlive(this)
 
         setContent {
             val amoledPureBlack by container.settingsStore.amoledPureBlack
@@ -52,6 +52,8 @@ class MainActivity : ComponentActivity() {
                     isInPipMode = isInPipMode,
                     pendingWatchPartyCode = pendingWatchPartyCode,
                     onConsumePendingWatchPartyCode = { pendingWatchPartyCode = null },
+                    pendingOpenDownloads = pendingOpenDownloads,
+                    onConsumePendingOpenDownloads = { pendingOpenDownloads = false },
                     onPlayerPlayingStateChanged = { playing ->
                         isActivePlayerPlaying = playing
                     },
@@ -63,11 +65,15 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleWatchPartyIntent(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun handleWatchPartyIntent(incoming: Intent?) {
-        if (incoming?.action != Intent.ACTION_VIEW) return
+    private fun handleIncomingIntent(incoming: Intent?) {
+        if (incoming == null) return
+        if (incoming.getBooleanExtra(com.example.data.download.OmniDownloadService.EXTRA_OPEN_DOWNLOADS, false)) {
+            pendingOpenDownloads = true
+        }
+        if (incoming.action != Intent.ACTION_VIEW) return
         val roomCode = WatchPartyDeepLinkParser.parseRoomCode(incoming.data)
         if (roomCode != null) {
             pendingWatchPartyCode = roomCode

@@ -53,7 +53,7 @@ data class AdvancedProviderOverridesState(
 )
 
 data class SettingsUiState(
-    val preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.AUTO,
+    val preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.HINDI,
     val preferredSubtitleLanguage: SubtitleLanguagePreference = SubtitleLanguagePreference.ENGLISH,
     val subtitleStyle: SubtitleStylePreferences = SubtitleStylePreferences(),
     val autoplayNextEpisode: Boolean = true,
@@ -70,7 +70,7 @@ data class SettingsUiState(
     val isTraktConnected: Boolean = false,
     val traktDeviceSession: TraktDeviceCodeSession? = null,
     val customM3uPlaylistUrls: List<String> = emptyList(),
-    val dohProvider: DohProviderOption = DohProviderOption.SYSTEM,
+    val dohProvider: DohProviderOption = DohProviderOption.CLOUDFLARE,
     val configuredDebridServices: Set<DebridServiceType> = emptySet(),
     val advancedProviders: AdvancedProviderOverridesState = AdvancedProviderOverridesState(),
     val anivexaTest: ProviderTestUiState = ProviderTestUiState(),
@@ -81,6 +81,7 @@ data class SettingsUiState(
     val wifiOnlyDownloads: Boolean = true,
     val downloadCount: Int = 0,
     val downloadBytes: Long = 0L,
+    val availableStorageBytes: Long = 0L,
 )
 
 class SettingsViewModel(
@@ -132,7 +133,14 @@ class SettingsViewModel(
         container.offlineDownloadRepository.observeAllDownloads(),
         container.offlineDownloadRepository.observeTotalBytes(),
     ) { cached, watchlist, history, downloads, dlBytes ->
-        SettingsCountsSnapshot(cached, watchlist, history, downloads.size, dlBytes)
+        SettingsCountsSnapshot(
+            cached = cached,
+            watchlist = watchlist,
+            history = history,
+            downloadCount = downloads.size,
+            downloadBytes = dlBytes,
+            availableStorageBytes = container.offlineDownloadRepository.getAvailableStorageBytes(),
+        )
     }
 
     private val preferencesFlow = combine(
@@ -221,6 +229,7 @@ class SettingsViewModel(
             wifiOnlyDownloads = prefs.wifiOnly,
             downloadCount = counts.downloadCount,
             downloadBytes = counts.downloadBytes,
+            availableStorageBytes = counts.availableStorageBytes,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -633,6 +642,7 @@ class SettingsViewModel(
         val history: Int,
         val downloadCount: Int,
         val downloadBytes: Long,
+        val availableStorageBytes: Long,
     )
 
     companion object {

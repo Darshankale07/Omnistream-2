@@ -1,0 +1,76 @@
+package com.example.anime.data.remote.anilist
+
+/**
+ * Lightweight offline AniList <-> MAL <-> Kitsu <-> IMDb mapping entry (Fribb anime-lists style)
+ * enabling instant cross-provider resolution (Stremio addons via IMDb ID, Hindi anime extractors,
+ * and reliable long-running episode counts with zero external API latency).
+ */
+data class AnimeCrossIdMapping(
+    val anilistId: Int,
+    val malId: Int,
+    val kitsuId: Int? = null,
+    val imdbId: String? = null,
+    val canonicalTitle: String,
+    val knownEpisodeCount: Int? = null,
+    val hasHindiDub: Boolean = false,
+)
+
+object AnimeIdMappingRepository {
+
+    private val BUNDLED_MAPPINGS: List<AnimeCrossIdMapping> = listOf(
+        AnimeCrossIdMapping(21, 21, 12, "tt0388629", "One Piece", 1122, hasHindiDub = true),
+        AnimeCrossIdMapping(20, 20, 11, "tt0409591", "Naruto", 220, hasHindiDub = true),
+        AnimeCrossIdMapping(1735, 1735, 1555, "tt0988824", "Naruto Shippuden", 500, hasHindiDub = true),
+        AnimeCrossIdMapping(269, 269, 244, "tt0434665", "Bleach", 366, hasHindiDub = true),
+        AnimeCrossIdMapping(116674, 41467, 43086, "tt14986406", "Bleach: Thousand-Year Blood War", 39, hasHindiDub = true),
+        AnimeCrossIdMapping(101922, 38000, 41370, "tt9335498", "Demon Slayer: Kimetsu no Yaiba", 26, hasHindiDub = true),
+        AnimeCrossIdMapping(113415, 40748, 42765, "tt12343534", "Jujutsu Kaisen", 24, hasHindiDub = true),
+        AnimeCrossIdMapping(145064, 51009, 45857, "tt12343534", "Jujutsu Kaisen Season 2", 23, hasHindiDub = true),
+        AnimeCrossIdMapping(16498, 16498, 7442, "tt2560140", "Attack on Titan", 25, hasHindiDub = true),
+        AnimeCrossIdMapping(151807, 52299, 46231, "tt21209876", "Solo Leveling", 12, hasHindiDub = true),
+        AnimeCrossIdMapping(176496, 58567, 48715, "tt21209876", "Solo Leveling Season 2", 13, hasHindiDub = true),
+        AnimeCrossIdMapping(813, 813, 720, "tt0214341", "Dragon Ball Z", 291, hasHindiDub = true),
+        AnimeCrossIdMapping(21175, 30694, 10879, "tt4644488", "Dragon Ball Super", 131, hasHindiDub = true),
+        AnimeCrossIdMapping(1535, 1535, 1376, "tt0877057", "Death Note", 37, hasHindiDub = true),
+        AnimeCrossIdMapping(5114, 5114, 3936, "tt1355642", "Fullmetal Alchemist: Brotherhood", 64, hasHindiDub = true),
+        AnimeCrossIdMapping(11061, 11061, 6448, "tt2098220", "Hunter x Hunter", 148, hasHindiDub = true),
+        AnimeCrossIdMapping(21459, 31964, 11469, "tt5626028", "My Hero Academia", 13, hasHindiDub = true),
+        AnimeCrossIdMapping(127230, 44511, 43806, "tt13616990", "Chainsaw Man", 12, hasHindiDub = true),
+        AnimeCrossIdMapping(140960, 50265, 45398, "tt13706018", "Spy x Family", 12, hasHindiDub = true),
+        AnimeCrossIdMapping(171018, 57334, 48248, "tt30217403", "DAN DA DAN", 12, hasHindiDub = true),
+        AnimeCrossIdMapping(137822, 49596, 44973, "tt15222080", "Blue Lock", 24, hasHindiDub = true),
+        AnimeCrossIdMapping(153288, 52588, 46300, "tt21975436", "Kaiju No. 8", 12, hasHindiDub = true),
+        AnimeCrossIdMapping(154587, 52991, 46474, "tt22248376", "Frieren: Beyond Journey's End", 28, hasHindiDub = true),
+        AnimeCrossIdMapping(101348, 37521, 41084, "tt10233448", "Vinland Saga", 24, hasHindiDub = true),
+        AnimeCrossIdMapping(97940, 34572, 13209, "tt7441658", "Black Clover", 170, hasHindiDub = true),
+        AnimeCrossIdMapping(120120, 42249, 43321, "tt13196080", "Tokyo Revengers", 24, hasHindiDub = true),
+        AnimeCrossIdMapping(105333, 38691, 42080, "tt9679542", "Dr. Stone", 24, hasHindiDub = true),
+        AnimeCrossIdMapping(20464, 20583, 8133, "tt3398540", "Haikyu!!", 25, hasHindiDub = true),
+        AnimeCrossIdMapping(21087, 30276, 10740, "tt4508902", "One Punch Man", 12, hasHindiDub = true),
+        AnimeCrossIdMapping(235, 235, 210, "tt0131179", "Detective Conan", 1150, hasHindiDub = true),
+        AnimeCrossIdMapping(527, 527, 486, "tt0168366", "Pokemon", 276, hasHindiDub = true),
+        AnimeCrossIdMapping(101280, 37430, 41024, "tt9054364", "That Time I Got Reincarnated as a Slime", 24, hasHindiDub = true),
+        AnimeCrossIdMapping(99147, 35790, 13537, "tt8788458", "The Rising of the Shield Hero", 25, hasHindiDub = true),
+        AnimeCrossIdMapping(11757, 11757, 6589, "tt2250192", "Sword Art Online", 25, hasHindiDub = true),
+        AnimeCrossIdMapping(108632, 39535, 42322, "tt13293588", "Mushoku Tensei: Jobless Reincarnation", 11, hasHindiDub = true),
+    )
+
+    private val byAnilistId: Map<Int, AnimeCrossIdMapping> = BUNDLED_MAPPINGS.associateBy { it.anilistId }
+    private val byMalId: Map<Int, AnimeCrossIdMapping> = BUNDLED_MAPPINGS.associateBy { it.malId }
+    private val byImdbId: Map<String, AnimeCrossIdMapping> = BUNDLED_MAPPINGS
+        .filter { !it.imdbId.isNullOrBlank() }
+        .associateBy { it.imdbId!!.lowercase() }
+
+    fun findByAnilistId(anilistId: Int): AnimeCrossIdMapping? = byAnilistId[anilistId]
+
+    fun findByMalId(malId: Int): AnimeCrossIdMapping? = byMalId[malId]
+
+    fun findByImdbId(imdbId: String?): AnimeCrossIdMapping? =
+        imdbId?.trim()?.lowercase()?.let { byImdbId[it] }
+
+    fun resolveImdbIdForAnilist(anilistId: Int): String? = byAnilistId[anilistId]?.imdbId
+
+    fun hasKnownHindiDub(anilistId: Int): Boolean = byAnilistId[anilistId]?.hasHindiDub == true
+
+    fun allKnownHindiAnilistIds(): Set<Int> = BUNDLED_MAPPINGS.filter { it.hasHindiDub }.map { it.anilistId }.toSet()
+}

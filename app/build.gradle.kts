@@ -35,7 +35,7 @@ android {
     buildConfigField(
       "String",
       "ANIVEXA_DEFAULT_URL",
-      "\"https://anivexa-api-wd1r.onrender.com\"",
+      "\"\"",
     )
     buildConfigField(
       "String",
@@ -106,6 +106,7 @@ android {
     unitTests {
       isIncludeAndroidResources = true
       all {
+        it.maxHeapSize = "2048m"
         it.systemProperty(
           "robolectric.dependency.repo.url",
           System.getProperty("robolectric.dependency.repo.url")
@@ -164,6 +165,7 @@ dependencies {
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.media3.datasource.okhttp)
   implementation(libs.androidx.media3.session)
+  implementation(libs.nextlib.media3ext)
   implementation(libs.androidx.palette.ktx)
   implementation(libs.androidx.work.runtime.ktx)
   // implementation(libs.firebase.ai)

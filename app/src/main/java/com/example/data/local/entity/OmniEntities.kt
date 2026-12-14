@@ -313,5 +313,12 @@ data class OfflineDownloadEntity(
     val totalBytes: Long = 0L,
     val status: String = "QUEUED",
     val createdAt: Long,
+    val seriesTitle: String? = null,
+    val localPosterPath: String? = null,
+    val standaloneAudioUrl: String? = null,
+    val localAudioPath: String? = null,
+    val audioDownloadedBytes: Long = 0L,
+    val audioTotalBytes: Long = 0L,
+    val customHeadersJson: String = "{}",
 )
 

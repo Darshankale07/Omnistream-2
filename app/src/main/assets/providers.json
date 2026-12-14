@@ -1,0 +1,186 @@
+{
+  "version": 2,
+  "updatedAt": "2026-01-01T00:00:00Z",
+  "stremioAddons": [
+    {
+      "id": "stremio_indiastreams",
+      "type": "stremio",
+      "manifestUrl": "https://indiastreams.stremio-addons.net/manifest.json",
+      "languages": ["hi", "en", "ta", "te"]
+    },
+    {
+      "id": "stremio_desiflix",
+      "type": "stremio",
+      "manifestUrl": "https://desiflix.stremio-addons.net/manifest.json",
+      "languages": ["hi", "en"]
+    },
+    {
+      "id": "stremio_webstreamr",
+      "type": "stremio",
+      "manifestUrl": "https://webstreamr.hayd.uk/manifest.json",
+      "languages": ["en", "hi"]
+    },
+    {
+      "id": "stremio_nuvio",
+      "type": "stremio",
+      "manifestUrl": "https://nuviostreams.hayd.uk/manifest.json",
+      "languages": ["en", "hi"]
+    }
+  ],
+  "hindiMovieDomains": [
+    {
+      "id": "bollyflix",
+      "type": "hindi_movie",
+      "name": "Bollyflix",
+      "baseUrl": "https://bollyflix.yoga",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "en"]
+    },
+    {
+      "id": "vegamovies",
+      "type": "hindi_movie",
+      "name": "VegaMovies",
+      "baseUrl": "https://vegamovies.rs",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "en"]
+    },
+    {
+      "id": "moviesdrive",
+      "type": "hindi_movie",
+      "name": "MoviesDrive",
+      "baseUrl": "https://moviesdrive.cv",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "en"]
+    },
+    {
+      "id": "hdhub4u",
+      "type": "hindi_movie",
+      "name": "HDHub4u",
+      "baseUrl": "https://hdhub4u.tv",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "en"]
+    },
+    {
+      "id": "multimovies",
+      "type": "hindi_movie",
+      "name": "MultiMovies",
+      "baseUrl": "https://multimovies.cloud",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "ta", "te", "en"]
+    }
+  ],
+  "hindiAnimeDomains": [
+    {
+      "id": "animeworld_india",
+      "type": "hindi_anime",
+      "name": "AnimeWorldIndia",
+      "baseUrl": "https://watchanimeworld.in",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "ta", "te", "en", "ja"]
+    },
+    {
+      "id": "animedekho",
+      "type": "hindi_anime",
+      "name": "AnimeDekho",
+      "baseUrl": "https://animedekho.net",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "en", "ja"]
+    },
+    {
+      "id": "animesalt",
+      "type": "hindi_anime",
+      "name": "AnimeSalt",
+      "baseUrl": "https://animesalt.cc",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "ta", "te", "en", "ja"]
+    },
+    {
+      "id": "desidubanime",
+      "type": "hindi_anime",
+      "name": "DesiDubAnime",
+      "baseUrl": "https://desidubanime.me",
+      "searchPath": "/?s={query}",
+      "languages": ["hi", "en"]
+    }
+  ],
+  "animeMirrorDomains": [
+    {
+      "id": "hianime_ondevice",
+      "type": "anime_mirror",
+      "name": "HiAnime Direct",
+      "baseUrl": "https://hianime.to",
+      "languages": ["ja", "en"]
+    },
+    {
+      "id": "aniwatch_mirror",
+      "type": "anime_mirror",
+      "name": "AniWatch Mirror",
+      "baseUrl": "https://aniwatchtv.to",
+      "languages": ["ja", "en"]
+    },
+    {
+      "id": "consumet_ondevice",
+      "type": "consumet_anime",
+      "name": "Consumet Mirror",
+      "baseUrl": "https://api.consumet.org",
+      "languages": ["ja", "en"]
+    }
+  ],
+  "subtitleProviders": [
+    {
+      "id": "opensubtitles_v3",
+      "type": "subtitles",
+      "manifestUrl": "https://opensubtitles-v3.strem.io/manifest.json"
+    }
+  ],
+  "blacklistedHosts": [
+    "pengu.uk",
+    "penguplay",
+    "notorrent2.workers.dev",
+    "notorrent"
+  ],
+  "headerRules": [
+    {
+      "hostPattern": "megacloud",
+      "referer": "https://megacloud.blog/",
+      "origin": "https://megacloud.blog",
+      "userAgent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    },
+    {
+      "hostPattern": "vidcloud",
+      "referer": "https://vidcloud9.com/",
+      "origin": "https://vidcloud9.com",
+      "userAgent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    },
+    {
+      "hostPattern": "watchanimeworld",
+      "referer": "https://watchanimeworld.in/",
+      "origin": "https://watchanimeworld.in"
+    },
+    {
+      "hostPattern": "animesalt",
+      "referer": "https://animesalt.cc/",
+      "origin": "https://animesalt.cc"
+    },
+    {
+      "hostPattern": "animedekho",
+      "referer": "https://animedekho.net/",
+      "origin": "https://animedekho.net"
+    },
+    {
+      "hostPattern": "bollyflix",
+      "referer": "https://bollyflix.yoga/",
+      "origin": "https://bollyflix.yoga"
+    },
+    {
+      "hostPattern": "vegamovies",
+      "referer": "https://vegamovies.rs/",
+      "origin": "https://vegamovies.rs"
+    },
+    {
+      "hostPattern": "hdhub4u",
+      "referer": "https://hdhub4u.tv/",
+      "origin": "https://hdhub4u.tv"
+    }
+  ]
+}

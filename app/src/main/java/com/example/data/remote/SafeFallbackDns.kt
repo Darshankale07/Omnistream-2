@@ -22,7 +22,7 @@ enum class DohProviderOption(
 ) {
     SYSTEM(
         id = "system",
-        label = "System Default",
+        label = "System DNS (Off)",
         dohUrl = null,
         bootstrapIps = emptyList(),
     ),
@@ -31,6 +31,12 @@ enum class DohProviderOption(
         label = "Cloudflare (1.1.1.1)",
         dohUrl = "https://cloudflare-dns.com/dns-query",
         bootstrapIps = listOf("1.1.1.1", "1.0.0.1"),
+    ),
+    GOOGLE(
+        id = "google",
+        label = "Google (8.8.8.8)",
+        dohUrl = "https://dns.google/dns-query",
+        bootstrapIps = listOf("8.8.8.8", "8.8.4.4"),
     ),
     ADGUARD(
         id = "adguard",
@@ -51,6 +57,38 @@ enum class DohProviderOption(
             return entries.firstOrNull { it.id == clean || it.name.equals(clean, ignoreCase = true) }
                 ?: CLOUDFLARE
         }
+    }
+}
+
+/**
+ * Factory for building encrypted DNS-over-HTTPS (DoH) [Dns] resolvers with automatic fallback
+ * to [Dns.SYSTEM] so ISP-level DNS blocks on streaming domains are bypassed transparently.
+ */
+object SecureDnsProvider {
+
+    fun createBootstrapClient(): OkHttpClient = OkHttpClient.Builder()
+        .connectionSpecs(listOf(NetworkSecurity.strictTlsConnectionSpec))
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    fun buildDns(
+        option: DohProviderOption = DohProviderOption.CLOUDFLARE,
+        bootstrapClient: OkHttpClient = createBootstrapClient(),
+        fallbackDns: Dns = Dns.SYSTEM,
+    ): Dns {
+        val url = option.dohUrl ?: return fallbackDns
+        val bootstrapAddresses = option.bootstrapIps.mapNotNull { ip ->
+            runCatching { InetAddress.getByName(ip) }.getOrNull()
+        }
+        val doh = DnsOverHttps.Builder()
+            .client(bootstrapClient)
+            .url(url.toHttpUrl())
+            .bootstrapDnsHosts(bootstrapAddresses)
+            .includeIPv6(false)
+            .build()
+        return SafeFallbackDns(primaryDns = doh, fallbackDns = fallbackDns)
     }
 }
 
@@ -96,12 +134,7 @@ class DynamicSafeFallbackDns(
     private val fallbackDns: Dns = Dns.SYSTEM,
 ) : Dns {
 
-    private val bootstrapClient: OkHttpClient = OkHttpClient.Builder()
-        .connectionSpecs(listOf(NetworkSecurity.strictTlsConnectionSpec))
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .callTimeout(8, TimeUnit.SECONDS)
-        .build()
+    private val bootstrapClient: OkHttpClient = SecureDnsProvider.createBootstrapClient()
 
     private val activeOptionRef = AtomicReference(initialOption)
     private val activeDnsRef = AtomicReference<Dns>(buildDelegate(initialOption))
@@ -118,17 +151,10 @@ class DynamicSafeFallbackDns(
     override fun lookup(hostname: String): List<InetAddress> =
         activeDnsRef.get().lookup(hostname)
 
-    private fun buildDelegate(option: DohProviderOption): Dns {
-        val url = option.dohUrl ?: return fallbackDns
-        val bootstrapAddresses = option.bootstrapIps.mapNotNull { ip ->
-            runCatching { InetAddress.getByName(ip) }.getOrNull()
-        }
-        val doh = DnsOverHttps.Builder()
-            .client(bootstrapClient)
-            .url(url.toHttpUrl())
-            .bootstrapDnsHosts(bootstrapAddresses)
-            .includeIPv6(false)
-            .build()
-        return SafeFallbackDns(primaryDns = doh, fallbackDns = fallbackDns)
-    }
+    private fun buildDelegate(option: DohProviderOption): Dns =
+        SecureDnsProvider.buildDns(
+            option = option,
+            bootstrapClient = bootstrapClient,
+            fallbackDns = fallbackDns,
+        )
 }
