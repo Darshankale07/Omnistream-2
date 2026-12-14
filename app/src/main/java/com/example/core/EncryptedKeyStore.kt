@@ -461,6 +461,25 @@ class SecureSettingsStore(
         .distinct()
         .toList()
 
+    val providersConfigUrlOverride: Flow<String?> = dataStore.data.map { prefs ->
+        UrlSecurity.sanitizeConfiguredProviderUrlOrNull(prefs[KEY_PROVIDERS_CONFIG_URL])
+    }
+
+    suspend fun getProvidersConfigUrlOverride(): String? = withContext(Dispatchers.IO) {
+        providersConfigUrlOverride.first()
+    }
+
+    suspend fun saveProvidersConfigUrlOverride(rawUrl: String?): Boolean = withContext(Dispatchers.IO) {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            dataStore.edit { prefs -> prefs.remove(KEY_PROVIDERS_CONFIG_URL) }
+            return@withContext true
+        }
+        val safe = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(trimmed) ?: return@withContext false
+        dataStore.edit { prefs -> prefs[KEY_PROVIDERS_CONFIG_URL] = safe }
+        true
+    }
+
     suspend fun resetAnimeProviderOverrides() = resetAllProviderOverrides()
 
     suspend fun resetAllProviderOverrides() = withContext(Dispatchers.IO) {
@@ -472,6 +491,7 @@ class SecureSettingsStore(
             prefs.remove(KEY_MOVIES_TV_PRIMARY_URL)
             prefs.remove(KEY_ENRICHMENT_PROXY_BASE_URL)
             prefs.remove(KEY_STREMIO_ADDONS)
+            prefs.remove(KEY_PROVIDERS_CONFIG_URL)
         }
     }
 
@@ -705,5 +725,6 @@ class SecureSettingsStore(
         private val KEY_AUDIO_SYNC_OFFSET_MS = stringPreferencesKey("player_audio_sync_offset_ms")
         private val KEY_MOVIES_SERIES_AUDIO_LANG = stringPreferencesKey("movies_series_audio_language")
         private val KEY_ANIME_AUDIO_MODE = stringPreferencesKey("anime_audio_mode")
+        private val KEY_PROVIDERS_CONFIG_URL = stringPreferencesKey("providers_config_override_url")
     }
 }

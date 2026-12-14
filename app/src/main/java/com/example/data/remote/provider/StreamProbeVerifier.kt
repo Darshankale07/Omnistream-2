@@ -10,11 +10,26 @@ import okhttp3.Request
 import java.net.ProtocolException
 import java.util.concurrent.TimeUnit
 
+data class ActiveFilterRulesSnapshot(
+    val blockedAddonIds: List<String>,
+    val blockedHostKeywords: List<String>,
+    val blockedTitleKeywords: List<String>,
+    val minEpisodeDurationSec: Long,
+    val minMovieDurationSec: Long,
+    val probeTimeoutMs: Long,
+)
+
 /**
  * Deterministic filter blocking login-wall addons, dead NoTorrent entries, sign-in placeholder clips,
  * HTML error pages, and suspiciously short promo clips before they ever reach ExoPlayer.
+ * Dynamically updated from remote/bundled `providers.json` without requiring an APK rebuild.
  */
 object StreamContentFilter {
+
+    private val DEFAULT_BLOCKED_ADDON_IDS = setOf(
+        "penguplay",
+        "notorrent",
+    )
 
     private val DEFAULT_BLOCKED_ADDON_HOST_TOKENS = listOf(
         "pengu.uk",
@@ -23,14 +38,71 @@ object StreamContentFilter {
         "notorrent",
     )
 
+    private val DEFAULT_BLOCKED_TITLE_KEYWORDS = listOf(
+        "sign in",
+        "login required",
+        "configure addon",
+        "debrid required",
+        "subscribe to watch",
+        "unavailable",
+    )
+
+    @Volatile
+    private var dynamicBlockedAddonIds: Set<String> = emptySet()
+
     @Volatile
     private var dynamicBlockedHostTokens: Set<String> = emptySet()
+
+    @Volatile
+    private var dynamicBlockedTitleKeywords: Set<String> = emptySet()
+
+    @Volatile
+    private var dynamicMinEpisodeDurationSec: Long = MIN_VALID_FULL_STREAM_SECONDS
+
+    @Volatile
+    private var dynamicMinMovieDurationSec: Long = DEFAULT_MIN_MOVIE_DURATION_SECONDS
+
+    @Volatile
+    private var dynamicProbeTimeoutMs: Long = DEFAULT_CONFIG_PROBE_TIMEOUT_MS
 
     fun updateDynamicBlacklist(hosts: Collection<String>) {
         dynamicBlockedHostTokens = hosts
             .mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
             .toSet()
     }
+
+    fun updateDynamicFilters(
+        blockedAddonIds: Collection<String> = emptyList(),
+        blockedHostKeywords: Collection<String> = emptyList(),
+        blockedTitleKeywords: Collection<String> = emptyList(),
+        minEpisodeDurationSec: Long? = null,
+        minMovieDurationSec: Long? = null,
+        probeTimeoutMs: Long? = null,
+    ) {
+        dynamicBlockedAddonIds = blockedAddonIds
+            .mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
+            .toSet()
+        dynamicBlockedHostTokens = blockedHostKeywords
+            .mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
+            .toSet()
+        dynamicBlockedTitleKeywords = blockedTitleKeywords
+            .mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
+            .toSet()
+        minEpisodeDurationSec?.takeIf { it in 30L..1800L }?.let { dynamicMinEpisodeDurationSec = it }
+        minMovieDurationSec?.takeIf { it in 60L..3600L }?.let { dynamicMinMovieDurationSec = it }
+        probeTimeoutMs?.takeIf { it in 1500L..20000L }?.let { dynamicProbeTimeoutMs = it }
+    }
+
+    fun activeProbeTimeoutMs(): Long = dynamicProbeTimeoutMs
+
+    fun activeFilterSnapshot(): ActiveFilterRulesSnapshot = ActiveFilterRulesSnapshot(
+        blockedAddonIds = (DEFAULT_BLOCKED_ADDON_IDS + dynamicBlockedAddonIds).sorted(),
+        blockedHostKeywords = (DEFAULT_BLOCKED_ADDON_HOST_TOKENS + dynamicBlockedHostTokens).distinct().sorted(),
+        blockedTitleKeywords = (DEFAULT_BLOCKED_TITLE_KEYWORDS + dynamicBlockedTitleKeywords).distinct().sorted(),
+        minEpisodeDurationSec = dynamicMinEpisodeDurationSec,
+        minMovieDurationSec = dynamicMinMovieDurationSec,
+        probeTimeoutMs = dynamicProbeTimeoutMs,
+    )
 
     private val BLOCKED_METADATA_PATTERNS = listOf(
         Regex("""\bsign[\s-]?in\b""", RegexOption.IGNORE_CASE),
@@ -77,8 +149,14 @@ object StreamContentFilter {
     private val SHORT_MINUTES_REGEX = Regex("""\b(\d+)\s*(?:min|mins|minute|minutes)\b""", RegexOption.IGNORE_CASE)
     private val SHORT_SECONDS_REGEX = Regex("""\b(\d+)\s*(?:sec|secs|second|seconds)\b""", RegexOption.IGNORE_CASE)
 
-    /** Minimum acceptable VOD duration (2 minutes) for full episodes/movies. */
+    /** Minimum acceptable VOD duration (2 minutes) for full episodes. */
     const val MIN_VALID_FULL_STREAM_SECONDS: Long = 120L
+
+    /** Default minimum acceptable VOD duration (5 minutes) for movies. */
+    const val DEFAULT_MIN_MOVIE_DURATION_SECONDS: Long = 300L
+
+    /** Default probe timeout (6 seconds) matching providers.json defaults. */
+    const val DEFAULT_CONFIG_PROBE_TIMEOUT_MS: Long = 6_000L
 
     /** Expected duration threshold (20 minutes) above which short clips are rejected as promos/placeholders. */
     const val FULL_EPISODE_THRESHOLD_SECONDS: Long = 1_200L
@@ -86,15 +164,23 @@ object StreamContentFilter {
     /** Minimum Content-Length for progressive video files (256 KB) to reject tiny error clips. */
     const val MIN_PROGRESSIVE_VIDEO_BYTES: Long = 256L * 1024L
 
+    fun isBlockedAddonId(id: String?): Boolean {
+        val lower = id?.trim()?.lowercase().orEmpty()
+        if (lower.isEmpty()) return false
+        return DEFAULT_BLOCKED_ADDON_IDS.any { lower == it || lower.contains(it) } ||
+            dynamicBlockedAddonIds.any { lower == it || lower.contains(it) }
+    }
+
     fun isBlockedAddonHost(urlOrId: String?): Boolean {
         val lower = urlOrId?.trim()?.lowercase().orEmpty()
         if (lower.isEmpty()) return false
         return DEFAULT_BLOCKED_ADDON_HOST_TOKENS.any { lower.contains(it) } ||
-            dynamicBlockedHostTokens.any { lower.contains(it) }
+            dynamicBlockedHostTokens.any { lower.contains(it) } ||
+            isBlockedAddonId(lower)
     }
 
     fun isBlockedAddonEndpoint(id: String?, url: String?): Boolean =
-        isBlockedAddonHost(id) || isBlockedAddonHost(url)
+        isBlockedAddonId(id) || isBlockedAddonHost(id) || isBlockedAddonHost(url)
 
     fun hasBlockedStreamMetadata(
         name: String?,
@@ -105,25 +191,35 @@ object StreamContentFilter {
             .joinToString(" ")
             .trim()
         if (combined.isEmpty()) return false
-        return BLOCKED_METADATA_PATTERNS.any { it.containsMatchIn(combined) }
+        if (BLOCKED_METADATA_PATTERNS.any { it.containsMatchIn(combined) }) return true
+        val lower = combined.lowercase()
+        return dynamicBlockedTitleKeywords.any { keyword ->
+            keyword.isNotEmpty() && lower.contains(keyword)
+        }
     }
 
     /**
-     * Rejects placeholder/promo clips (e.g. < 2 minutes for a 20+ minute episode or 60+ minute movie).
+     * Rejects placeholder/promo clips (e.g. < 2 minutes for episodes or < 5 minutes for movies).
      */
     fun isPlaceholderDuration(
         actualDurationSeconds: Long?,
         expectedDurationSeconds: Long?,
         isLive: Boolean = false,
+        isMovie: Boolean = false,
     ): Boolean {
         if (isLive) return false
         if (actualDurationSeconds == null || actualDurationSeconds <= 0L) return false
-        if (expectedDurationSeconds != null && expectedDurationSeconds >= FULL_EPISODE_THRESHOLD_SECONDS) {
-            return actualDurationSeconds < MIN_VALID_FULL_STREAM_SECONDS
+        val minSeconds = if (isMovie || (expectedDurationSeconds != null && expectedDurationSeconds >= 3_600L)) {
+            dynamicMinMovieDurationSec
+        } else {
+            dynamicMinEpisodeDurationSec
         }
-        // Even without explicit expected duration, non-live movies/episodes under 2 minutes are promo/nag clips
+        if (expectedDurationSeconds != null && expectedDurationSeconds >= FULL_EPISODE_THRESHOLD_SECONDS) {
+            return actualDurationSeconds < minSeconds
+        }
+        // Even without explicit expected duration, non-live movies/episodes under minimum threshold are promo/nag clips
         if (expectedDurationSeconds == null) {
-            return actualDurationSeconds < MIN_VALID_FULL_STREAM_SECONDS
+            return actualDurationSeconds < minSeconds
         }
         return false
     }

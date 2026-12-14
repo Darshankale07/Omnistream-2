@@ -15,6 +15,8 @@ import com.example.core.TraktDeviceCodeSession
 import com.example.core.TraktTokenPollResult
 import com.example.core.UrlSecurity
 import com.example.data.remote.DohProviderOption
+import com.example.data.remote.provider.ProviderHealthReport
+import com.example.data.remote.provider.StreamContentFilter
 import com.example.data.remote.provider.StremioAddonProvider
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.SubtitleLanguagePreference
@@ -52,6 +54,20 @@ data class AdvancedProviderOverridesState(
     val isValidatingStremioAddon: Boolean = false,
 )
 
+data class ProviderHealthUiState(
+    val report: ProviderHealthReport? = null,
+    val isRunningCheck: Boolean = false,
+    val isRefreshingConfig: Boolean = false,
+    val providersConfigUrlOverride: String = "",
+    val activeProvidersConfigUrl: String = "",
+    val configSource: ProviderConfigSource = ProviderConfigSource.BUNDLED_ASSET,
+    val schemaVersion: Int = 1,
+    val updatedAt: String = "",
+    val lastSyncedAtMs: Long = 0L,
+    val activeAddonCount: Int = 0,
+    val blockedRuleCount: Int = 0,
+)
+
 data class SettingsUiState(
     val preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.HINDI,
     val preferredSubtitleLanguage: SubtitleLanguagePreference = SubtitleLanguagePreference.ENGLISH,
@@ -73,6 +89,7 @@ data class SettingsUiState(
     val dohProvider: DohProviderOption = DohProviderOption.CLOUDFLARE,
     val configuredDebridServices: Set<DebridServiceType> = emptySet(),
     val advancedProviders: AdvancedProviderOverridesState = AdvancedProviderOverridesState(),
+    val providerHealth: ProviderHealthUiState = ProviderHealthUiState(),
     val anivexaTest: ProviderTestUiState = ProviderTestUiState(),
     val miruroTest: ProviderTestUiState = ProviderTestUiState(),
     val cachedItemCount: Int = 0,
@@ -89,6 +106,7 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val advancedProvidersFlow = MutableStateFlow(AdvancedProviderOverridesState())
+    private val providerHealthFlow = MutableStateFlow(ProviderHealthUiState())
     private val providerTestsFlow = MutableStateFlow(ProviderTestUiState() to ProviderTestUiState())
     private val traktDeviceSessionFlow = MutableStateFlow<TraktDeviceCodeSession?>(null)
 
@@ -103,6 +121,7 @@ class SettingsViewModel(
             val moviesAndTvOverride = container.settingsStore.getMoviesAndTvPrimaryUrlOverride().orEmpty()
             val anivexaOverride = container.settingsStore.getAnivexaBaseUrlOverride().orEmpty()
             val miruroOverride = container.settingsStore.getMiruroBaseUrlOverride().orEmpty()
+            val configUrlOverride = container.settingsStore.getProvidersConfigUrlOverride().orEmpty()
             val userStremioAddons = container.settingsStore.getStremioAddonManifestUrls()
             val resolved = container.remoteProviderConfigRepository.getResolvedConfig()
             val remoteStremioAddons = resolved.stremioAddons
@@ -123,6 +142,20 @@ class SettingsViewModel(
                 userStremioAddonUrls = userStremioAddons,
                 remoteStremioAddonUrls = remoteStremioAddons,
             )
+            providerHealthFlow.update { current ->
+                current.copy(
+                    providersConfigUrlOverride = configUrlOverride,
+                    activeProvidersConfigUrl = resolved.activeConfigUrl,
+                    configSource = resolved.source,
+                    schemaVersion = resolved.schemaVersion,
+                    updatedAt = resolved.updatedAt,
+                    lastSyncedAtMs = resolved.fetchedAtMs,
+                    activeAddonCount = resolved.stremioAddons.size,
+                    blockedRuleCount = resolved.filters.blockedAddonIds.size +
+                        resolved.filters.blockedHostKeywords.size +
+                        resolved.filters.blockedTitleKeywords.size,
+                )
+            }
         }
     }
 
@@ -196,10 +229,10 @@ class SettingsViewModel(
     val uiState: StateFlow<SettingsUiState> = combine(
         combine(preferencesFlow, consumerPrefsFlow, playbackSubPrefsFlow) { p, c, ps -> Triple(p, c, ps) },
         extendedAdvancedFlow,
-        advancedProvidersFlow,
+        combine(advancedProvidersFlow, providerHealthFlow) { adv, health -> adv to health },
         providerTestsFlow,
         countsFlow,
-    ) { (prefs, consumer, playbackSub), extAdv, advanced, tests, counts ->
+    ) { (prefs, consumer, playbackSub), extAdv, (advanced, health), tests, counts ->
         SettingsUiState(
             preferredAudioLanguage = prefs.audioLang,
             preferredSubtitleLanguage = prefs.subLang,
@@ -221,6 +254,7 @@ class SettingsViewModel(
             dohProvider = extAdv.doh,
             configuredDebridServices = extAdv.debrid,
             advancedProviders = advanced,
+            providerHealth = health,
             anivexaTest = tests.first,
             miruroTest = tests.second,
             cachedItemCount = counts.cached,
@@ -516,7 +550,7 @@ class SettingsViewModel(
 
     fun addStremioAddon(rawManifestUrl: String, onResult: (added: Boolean, addonLabel: String?) -> Unit) {
         val normalized = StremioAddonProvider.normalizeManifestUrl(rawManifestUrl)
-        if (normalized == null) {
+        if (normalized == null || StreamContentFilter.isBlockedAddonHost(normalized)) {
             onResult(false, null)
             return
         }
@@ -528,6 +562,11 @@ class SettingsViewModel(
                 manifestUrlProvider = { normalized },
             )
             val manifest = runCatching { probe.fetchManifest(forceRefresh = true) }.getOrNull()
+            if (manifest != null && StreamContentFilter.isBlockedAddonEndpoint(manifest.id, normalized)) {
+                advancedProvidersFlow.update { it.copy(isValidatingStremioAddon = false) }
+                onResult(false, null)
+                return@launch
+            }
             container.settingsStore.addStremioAddonManifestUrl(normalized)
             container.streamOrchestrator.clearCache()
             advancedProvidersFlow.update { it.copy(isValidatingStremioAddon = false) }
@@ -546,9 +585,117 @@ class SettingsViewModel(
         }
     }
 
+    fun runProviderHealthCheck(
+        forceRefreshConfig: Boolean = false,
+        onComplete: ((String) -> Unit)? = null,
+    ) {
+        viewModelScope.launch {
+            providerHealthFlow.update {
+                it.copy(
+                    isRunningCheck = true,
+                    isRefreshingConfig = forceRefreshConfig,
+                )
+            }
+            val report = runCatching {
+                container.providerHealthDiagnosticsService.runDiagnostics(forceRefreshConfig = forceRefreshConfig)
+            }.getOrNull()
+
+            if (report != null) {
+                providerHealthFlow.update { current ->
+                    current.copy(
+                        report = report,
+                        isRunningCheck = false,
+                        isRefreshingConfig = false,
+                        activeProvidersConfigUrl = report.activeConfigUrl,
+                        configSource = report.configSource,
+                        schemaVersion = report.schemaVersion,
+                        updatedAt = report.updatedAt,
+                        lastSyncedAtMs = report.lastSyncedAtMs,
+                        blockedRuleCount = report.filters.blockedAddonIds.size +
+                            report.filters.blockedHostKeywords.size +
+                            report.filters.blockedTitleKeywords.size,
+                    )
+                }
+                refreshAdvancedProviderState()
+                onComplete?.invoke(
+                    "Health check finished: ${report.healthyCount} online, ${report.offlineCount} offline.",
+                )
+            } else {
+                providerHealthFlow.update {
+                    it.copy(isRunningCheck = false, isRefreshingConfig = false)
+                }
+                onComplete?.invoke("Health check failed. Check your network connection.")
+            }
+        }
+    }
+
+    fun refreshRemoteProviderConfig(onMessage: (String) -> Unit) {
+        viewModelScope.launch {
+            providerHealthFlow.update { it.copy(isRefreshingConfig = true) }
+            val resolved = runCatching {
+                container.remoteProviderConfigRepository.refreshIfStale(forceRefresh = true)
+            }.getOrNull()
+            container.streamOrchestrator.clearCache()
+            container.animeStreamCoordinator.clearStreamCache()
+            providerHealthFlow.update { it.copy(isRefreshingConfig = false) }
+            refreshAdvancedProviderState()
+            if (resolved != null) {
+                val sourceLabel = when (resolved.source) {
+                    ProviderConfigSource.REMOTE_CONFIG -> "Remote GitHub config"
+                    ProviderConfigSource.DEVELOPER_OVERRIDE -> "Custom config"
+                    ProviderConfigSource.BUNDLED_ASSET -> "Bundled fallback"
+                    ProviderConfigSource.COMPILED_DEFAULT -> "Default config"
+                }
+                onMessage("Loaded $sourceLabel (schema v${resolved.schemaVersion}, ${resolved.stremioAddons.size} active addons).")
+            } else {
+                onMessage("Could not sync remote providers.json; keeping cached fallback.")
+            }
+        }
+    }
+
+    fun saveProvidersConfigUrl(rawUrl: String, onResult: (Boolean, String) -> Unit) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isNotEmpty() && UrlSecurity.sanitizeConfiguredProviderUrlOrNull(trimmed) == null) {
+            onResult(false, "Enter a valid HTTPS raw providers.json URL.")
+            return
+        }
+        viewModelScope.launch {
+            val ok = container.settingsStore.saveProvidersConfigUrlOverride(trimmed.ifEmpty { null })
+            if (!ok) {
+                onResult(false, "URL rejected. Use a direct HTTPS providers.json link.")
+                return@launch
+            }
+            container.remoteProviderConfigRepository.clearCachedRemoteConfig()
+            val resolved = runCatching {
+                container.remoteProviderConfigRepository.refreshIfStale(forceRefresh = true)
+            }.getOrNull()
+            container.streamOrchestrator.clearCache()
+            refreshAdvancedProviderState()
+            if (trimmed.isEmpty()) {
+                onResult(true, "Reset to default GitHub providers.json URL.")
+            } else if (resolved != null && resolved.source != ProviderConfigSource.BUNDLED_ASSET) {
+                onResult(true, "Synced custom providers.json (schema v${resolved.schemaVersion}).")
+            } else {
+                onResult(true, "Saved custom URL (using bundled fallback until reachable).")
+            }
+        }
+    }
+
+    fun resetProvidersConfigUrl(onDone: () -> Unit) {
+        viewModelScope.launch {
+            container.settingsStore.saveProvidersConfigUrlOverride(null)
+            container.remoteProviderConfigRepository.clearCachedRemoteConfig()
+            runCatching { container.remoteProviderConfigRepository.refreshIfStale(forceRefresh = true) }
+            container.streamOrchestrator.clearCache()
+            refreshAdvancedProviderState()
+            onDone()
+        }
+    }
+
     fun resetAllProviderOverrides(onDone: () -> Unit) {
         viewModelScope.launch {
             container.settingsStore.resetAllProviderOverrides()
+            container.remoteProviderConfigRepository.clearCachedRemoteConfig()
             container.animeStreamCoordinator.clearStreamCache()
             container.mediaStreamCoordinator.clearCache()
             container.streamOrchestrator.clearCache()

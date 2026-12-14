@@ -198,6 +198,9 @@ object UrlSecurity {
         "placeholder",
         "your-",
         "your_",
+        "your-active-http-addon-domain",
+        "update-with-current-",
+        "update-with-",
         "changeme",
         "replace-me",
         "replace_me",
@@ -217,21 +220,31 @@ object UrlSecurity {
     )
 
     /**
+     * Returns true when [raw] contains template/placeholder tokens (e.g. `YOUR-ACTIVE-HTTP-ADDON-DOMAIN`
+     * or `UPDATE-WITH-CURRENT-HINDI-ANIME-DOMAIN.tld`) indicating the entry still needs a live domain.
+     */
+    fun isPlaceholderProviderUrl(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return true
+        val lower = trimmed.lowercase(Locale.US)
+        if (lower.contains('<') || lower.contains('>') || lower.contains('{') || lower.contains('}')) {
+            return true
+        }
+        val host = runCatching { URI(trimmed).host?.lowercase(Locale.US)?.trimEnd('.') }.getOrNull().orEmpty()
+        if (host in PLACEHOLDER_EXACT_HOSTS) return true
+        return PLACEHOLDER_HOST_TOKENS.any { token -> host.contains(token) || lower.contains(token) }
+    }
+
+    /**
      * Validates an HTTPS provider URL and silently rejects blank, malformed, loopback,
      * or template/placeholder URLs so unconfigured endpoints never surface setup errors.
      */
     fun sanitizeConfiguredProviderUrlOrNull(raw: String?): String? {
         val safe = sanitizeHttpsUrlOrNull(raw) ?: return null
-        val lower = safe.lowercase(Locale.US)
-        if (lower.contains('<') || lower.contains('>') || lower.contains('{') || lower.contains('}')) {
-            return null
-        }
+        if (isPlaceholderProviderUrl(safe)) return null
         return try {
             val host = URI(safe).host?.lowercase(Locale.US)?.trimEnd('.') ?: return null
-            if (host in PLACEHOLDER_EXACT_HOSTS) return null
-            if (PLACEHOLDER_HOST_TOKENS.any { token -> host.contains(token) || lower.contains(token) }) {
-                return null
-            }
+            if (host.isBlank()) return null
             safe.trimEnd('/')
         } catch (_: Exception) {
             null

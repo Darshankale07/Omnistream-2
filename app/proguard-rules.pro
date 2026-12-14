@@ -125,4 +125,15 @@
 # Keep offline AniList/MAL/Kitsu/IMDb mapping table and bundled providers.json models
 -keep class com.example.anime.data.remote.anilist.AnimeCrossIdMapping { *; }
 -keep class com.example.anime.data.remote.anilist.AnimeIdMappingRepository { *; }
-
+-keepclassmembers enum com.example.anime.data.remote.config.ProviderConfigSource {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keepclassmembers enum com.example.data.remote.provider.ProviderHealthItemStatus {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keepclassmembers enum com.example.data.remote.provider.ProviderHealthCategory {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}

@@ -152,15 +152,20 @@ class OnDeviceStreamingArchitectureTest {
             developerAnivexaOverride = { null },
             developerMiruroOverride = { null },
         )
+        repo.clearCachedRemoteConfig()
 
         val config = repo.getResolvedConfig()
         assertEquals(ProviderConfigSource.BUNDLED_ASSET, config.source)
+        assertEquals(1, config.schemaVersion)
         assertEquals("", config.primaryBaseUrl)
-        assertTrue(config.stremioAddons.size >= 3)
-        assertTrue(config.hindiMovieDomains.any { it.id == "bollyflix" })
-        assertTrue(config.hindiMovieDomains.any { it.id == "vegamovies" })
-        assertTrue(config.hindiAnimeDomains.any { it.id == "animeworld_india" })
-        assertTrue(config.animeMirrorDomains.any { it.id == "hianime_ondevice" })
+        assertEquals(3, config.stremioAddons.size)
+        assertTrue(config.stremioAddons.any { it.id == "india_streams" })
+        assertTrue(config.stremioAddons.any { it.id == "desiflix" })
+        assertTrue(config.stremioAddons.any { it.id == "opensubtitles_v3" })
+        // Disabled placeholder entries must stay excluded from active playback but visible for diagnostics
+        assertTrue(config.stremioAddons.none { it.id == "custom_http_stream_addon" })
+        assertEquals(3, config.allConfiguredExtractors.size)
+        assertTrue(config.allConfiguredExtractors.all { !it.enabled && it.isPlaceholder })
         assertTrue(config.blacklistedHosts.any { it.contains("pengu.uk") })
 
         val megacloudHeaders = repo.resolveHeaderRulesForHost("cdn.megacloud.tv")

@@ -81,6 +81,7 @@ private enum class MoreSubView {
     APPEARANCE,
     DOWNLOADS_STORAGE,
     CONTENT_PRIVACY,
+    PROVIDER_HEALTH,
     ADVANCED_TECH,
     ABOUT,
 }
@@ -134,6 +135,7 @@ fun SettingsScreen(
                         MoreSubView.APPEARANCE -> stringResource(R.string.more_row_appearance)
                         MoreSubView.DOWNLOADS_STORAGE -> stringResource(R.string.more_row_downloads_storage)
                         MoreSubView.CONTENT_PRIVACY -> stringResource(R.string.more_row_content_privacy)
+                        MoreSubView.PROVIDER_HEALTH -> stringResource(R.string.more_row_provider_health)
                         MoreSubView.ADVANCED_TECH -> stringResource(R.string.more_row_advanced_dev)
                         MoreSubView.ABOUT -> stringResource(R.string.more_row_about)
                         MoreSubView.HUB -> stringResource(R.string.nav_more)
@@ -214,6 +216,30 @@ fun SettingsScreen(
                         },
                     )
                 }
+
+                MoreSubView.PROVIDER_HEALTH -> ProviderHealthSubScreen(
+                    state = state,
+                    onRunHealthCheck = { forceRefresh ->
+                        viewModel.runProviderHealthCheck(forceRefreshConfig = forceRefresh) { msg ->
+                            showToast(msg)
+                        }
+                    },
+                    onRefreshRemoteConfig = {
+                        viewModel.refreshRemoteProviderConfig { msg ->
+                            showToast(msg)
+                        }
+                    },
+                    onSaveProvidersConfigUrl = { rawUrl ->
+                        viewModel.saveProvidersConfigUrl(rawUrl) { _, msg ->
+                            showToast(msg)
+                        }
+                    },
+                    onResetProvidersConfigUrl = {
+                        viewModel.resetProvidersConfigUrl {
+                            showToast("Reset to default GitHub providers.json")
+                        }
+                    },
+                )
 
                 MoreSubView.ADVANCED_TECH -> AdvancedDeveloperSubScreen(
                     state = state,
@@ -452,6 +478,16 @@ private fun MoreHubLevel1(
                     trailingBadge = if (state.parentalLockEnabled) "PIN On" else "Standard",
                     testTag = "settings_row_parental",
                     onClick = { onSelectSubView(MoreSubView.CONTENT_PRIVACY) },
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider, modifier = Modifier.padding(horizontal = 16.dp))
+                MoreGroupRow(
+                    icon = OmniIcons.Wifi,
+                    title = stringResource(R.string.more_row_provider_health),
+                    trailingBadge = state.providerHealth.report?.let {
+                        "${it.healthyCount} Online"
+                    } ?: "v${state.providerHealth.schemaVersion} • ${state.providerHealth.activeAddonCount} Active",
+                    testTag = "settings_row_provider_health",
+                    onClick = { onSelectSubView(MoreSubView.PROVIDER_HEALTH) },
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider, modifier = Modifier.padding(horizontal = 16.dp))
                 MoreGroupRow(

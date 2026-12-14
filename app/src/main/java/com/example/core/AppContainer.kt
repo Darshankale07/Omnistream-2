@@ -28,6 +28,7 @@ import com.example.data.remote.provider.MirrorHealthScorer
 import com.example.data.remote.provider.MovieBoxStreamProvider
 import com.example.data.remote.provider.OnDeviceAnimeMirrorProvider
 import com.example.data.remote.provider.ProviderCircuitBreaker
+import com.example.data.remote.provider.ProviderHealthDiagnosticsService
 import com.example.data.remote.provider.ProviderManager
 import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.remote.provider.StremioAddonEngine
@@ -97,12 +98,21 @@ class AppContainer(context: Context) {
             developerMoviesAndTvOverride = { settingsStore.getMoviesAndTvPrimaryUrlOverride() },
             developerEnrichmentProxyOverride = { settingsStore.getEnrichmentProxyBaseUrlOverride() },
             developerStremioAddonsProvider = { settingsStore.getStremioAddonManifestUrls() },
+            developerProvidersConfigUrlOverride = { settingsStore.getProvidersConfigUrlOverride() },
         ).also { repo ->
             remoteConfigRef = repo
             appScope.launch {
                 runCatching { repo.refreshIfStale(forceRefresh = false) }
             }
         }
+
+    val providerHealthDiagnosticsService: ProviderHealthDiagnosticsService =
+        ProviderHealthDiagnosticsService(
+            remoteProviderConfigRepository = remoteProviderConfigRepository,
+            baseHttpClient = networkModule.mediaHttpClient,
+            activeDohPresetProvider = { settingsStore.dohProvider.first().name.lowercase() },
+            mirrorHealthScorer = mirrorHealthScorer,
+        )
 
     val openSubtitlesV3Client: OpenSubtitlesV3Client = OpenSubtitlesV3Client(
         httpClient = networkModule.mediaHttpClient,
@@ -129,7 +139,7 @@ class AppContainer(context: Context) {
     )
 
     suspend fun getStremioAddonProviders(): List<StremioAddonProvider> =
-        remoteProviderConfigRepository.getStremioAddonEndpoints().map { ep ->
+        remoteProviderConfigRepository.getStreamCapableStremioAddonEndpoints().map { ep ->
             StremioAddonProvider(
                 httpClient = networkModule.mediaHttpClient,
                 moshi = networkModule.moshi,

@@ -473,4 +473,20 @@
     <string name="details_episodes_season_header">Episodes • %1$s</string>
     <string name="details_share_text">Watch %1$s on OmniStream</string>
     <string name="details_download_coming_soon">Open the player or tap Download on an episode to save offline.</string>
+
+    <!-- Remote Provider Config & Provider Health Diagnostics -->
+    <string name="more_row_provider_health">Provider Health</string>
+    <string name="provider_health_remote_config_title">Remote Provider Config</string>
+    <string name="provider_health_run_check">Run Health Check</string>
+    <string name="provider_health_checking">Checking…</string>
+    <string name="provider_health_refresh_config">Refresh Config</string>
+    <string name="provider_health_syncing">Syncing…</string>
+    <string name="provider_health_edit_custom_url">Custom providers.json URL</string>
+    <string name="provider_health_hide_custom_url">Hide custom URL</string>
+    <string name="provider_health_custom_url_label">Raw GitHub providers.json HTTPS URL</string>
+    <string name="provider_health_save_url">Save &amp; Sync</string>
+    <string name="provider_health_reset_url">Reset</string>
+    <string name="provider_health_probing_title">Probing Streaming Providers…</string>
+    <string name="provider_health_probing_subtitle">Testing Encrypted DNS, metadata catalogs, Stremio addons, and extractors.</string>
+    <string name="provider_health_blocklist_title">Active Blocklist &amp; Stream Filters</string>
 </resources>

@@ -144,10 +144,12 @@ class StremioAddonProvider(
             cachedManifest?.let { return@withContext it }
         }
         val manifestUrl = resolveManifestUrl() ?: return@withContext null
+        if (StreamContentFilter.isBlockedAddonEndpoint(providerId, manifestUrl)) return@withContext null
         val baseUrl = stripManifestSuffix(manifestUrl) ?: return@withContext null
         val body = executeJsonGet(manifestUrl) ?: return@withContext null
         val dto = runCatching { manifestAdapter.fromJson(body) }.getOrNull() ?: return@withContext null
         val id = dto.id?.trim()?.takeIf { it.isNotEmpty() } ?: return@withContext null
+        if (StreamContentFilter.isBlockedAddonEndpoint(id, manifestUrl)) return@withContext null
         val name = dto.name?.trim()?.takeIf { it.isNotEmpty() } ?: id
         val summary = StremioManifestSummary(
             id = id,

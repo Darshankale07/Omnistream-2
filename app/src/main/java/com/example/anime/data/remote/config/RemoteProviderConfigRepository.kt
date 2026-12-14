@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.URI
 import java.util.concurrent.atomic.AtomicReference
 
 private val Context.remoteProviderConfigDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -31,6 +32,58 @@ enum class ProviderConfigSource {
     COMPILED_DEFAULT,
 }
 
+data class ResolvedProviderDefaults(
+    val preferredAudioLanguages: List<String> = listOf("hi", "hin", "hindi", "en", "eng", "ja", "jpn"),
+    val preferredSubtitleLanguages: List<String> = listOf("en", "eng", "hi", "hin"),
+    val probeTimeoutMs: Long = 6_000L,
+    val minEpisodeDurationSec: Long = 120L,
+    val minMovieDurationSec: Long = 300L,
+    val dohPreset: String = "cloudflare",
+)
+
+data class ResolvedDnsPreset(
+    val id: String,
+    val url: String,
+    val bootstrapIps: List<String> = emptyList(),
+)
+
+data class ResolvedMetadataEndpoints(
+    val cinemetaManifest: String = "https://v3-cinemeta.strem.io/manifest.json",
+    val animeKitsuManifest: String = "https://anime-kitsu.strem.fun/manifest.json",
+    val animeIdMapUrl: String = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json",
+    val aniListGraphQl: String = "https://graphql.anilist.co",
+)
+
+data class ResolvedFilterRules(
+    val blockedAddonIds: List<String> = listOf("penguplay", "notorrent"),
+    val blockedHostKeywords: List<String> = listOf("pengu.uk", "penguplay", "notorrent", "notorrent2.workers.dev"),
+    val blockedTitleKeywords: List<String> = listOf(
+        "sign in",
+        "login required",
+        "configure addon",
+        "debrid required",
+        "subscribe to watch",
+        "unavailable",
+    ),
+)
+
+data class ConfiguredProviderDiagnosticEntry(
+    val id: String,
+    val name: String,
+    val category: String, // "stremio_addon" or "on_device_extractor"
+    val url: String,
+    val enabled: Boolean,
+    val priority: Int,
+    val roles: List<String> = emptyList(),
+    val types: List<String> = emptyList(),
+    val languages: List<String> = emptyList(),
+    val adapter: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+    val isPlaceholder: Boolean = false,
+    val isBlocked: Boolean = false,
+    val isUserAdded: Boolean = false,
+)
+
 data class ResolvedProviderEndpoint(
     val id: String,
     val type: String,
@@ -38,7 +91,15 @@ data class ResolvedProviderEndpoint(
     val name: String? = null,
     val searchPath: String? = null,
     val languages: List<String> = emptyList(),
-)
+    val roles: List<String> = emptyList(),
+    val types: List<String> = emptyList(),
+    val priority: Int = 100,
+    val adapter: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+) {
+    fun hasRole(role: String): Boolean =
+        roles.isEmpty() || roles.any { it.equals(role, ignoreCase = true) }
+}
 
 data class ProviderHeaderRule(
     val hostPattern: String,
@@ -78,6 +139,56 @@ data class ResolvedProviderConfig(
     val blacklistedHosts: List<String> = emptyList(),
     val headerRules: List<ProviderHeaderRule> = emptyList(),
     val source: ProviderConfigSource = ProviderConfigSource.BUNDLED_ASSET,
+    val schemaVersion: Int = 1,
+    val updatedAt: String = "",
+    val fetchedAtMs: Long = 0L,
+    val activeConfigUrl: String = BuildConfig.PROVIDERS_CONFIG_URL,
+    val defaults: ResolvedProviderDefaults = ResolvedProviderDefaults(),
+    val dnsPresets: Map<String, ResolvedDnsPreset> = RemoteProviderConfigRepository.DEFAULT_DNS_PRESETS,
+    val metadata: ResolvedMetadataEndpoints = ResolvedMetadataEndpoints(),
+    val filters: ResolvedFilterRules = ResolvedFilterRules(),
+    val allConfiguredStremioAddons: List<ConfiguredProviderDiagnosticEntry> = emptyList(),
+    val allConfiguredExtractors: List<ConfiguredProviderDiagnosticEntry> = emptyList(),
+)
+
+data class RemoteDefaultsDto(
+    val preferredAudioLanguages: List<String>? = null,
+    val preferredSubtitleLanguages: List<String>? = null,
+    val probeTimeoutMs: Long? = null,
+    val minEpisodeDurationSec: Long? = null,
+    val minMovieDurationSec: Long? = null,
+    val dohPreset: String? = null,
+)
+
+data class RemoteDnsPresetDto(
+    val url: String? = null,
+    val bootstrapIps: List<String>? = null,
+)
+
+data class RemoteMetadataConfigDto(
+    val cinemetaManifest: String? = null,
+    val animeKitsuManifest: String? = null,
+    val animeIdMapUrl: String? = null,
+    val aniListGraphQl: String? = null,
+)
+
+data class RemoteOnDeviceExtractorDto(
+    val id: String? = null,
+    val name: String? = null,
+    val enabled: Boolean? = null,
+    val adapter: String? = null,
+    val baseUrl: String? = null,
+    val types: List<String>? = null,
+    val languages: List<String>? = null,
+    val priority: Int? = null,
+    val headers: Map<String, String>? = null,
+    val searchPath: String? = null,
+)
+
+data class RemoteFiltersDto(
+    val blockedAddonIds: List<String>? = null,
+    val blockedHostKeywords: List<String>? = null,
+    val blockedTitleKeywords: List<String>? = null,
 )
 
 data class RemoteProviderEndpointDto(
@@ -89,6 +200,12 @@ data class RemoteProviderEndpointDto(
     val url: String? = null,
     val searchPath: String? = null,
     val languages: List<String>? = null,
+    val enabled: Boolean? = null,
+    val priority: Int? = null,
+    val roles: List<String>? = null,
+    val types: List<String>? = null,
+    val adapter: String? = null,
+    val headers: Map<String, String>? = null,
 )
 
 data class RemoteHeaderRuleDto(
@@ -107,6 +224,13 @@ data class RemoteMoviesAndTvConfigDto(
 )
 
 data class RemoteProviderConfigDto(
+    val schemaVersion: Int? = null,
+    val updatedAt: String? = null,
+    val defaults: RemoteDefaultsDto? = null,
+    val dns: Map<String, RemoteDnsPresetDto>? = null,
+    val metadata: RemoteMetadataConfigDto? = null,
+    val onDeviceExtractors: List<RemoteOnDeviceExtractorDto>? = null,
+    val filters: RemoteFiltersDto? = null,
     val primary: RemoteProviderEndpointDto? = null,
     val fallback: RemoteProviderEndpointDto? = null,
     val anivexa: String? = null,
@@ -129,9 +253,13 @@ data class RemoteProviderConfigDto(
 /**
  * On-device remote `providers.json` configuration manager.
  *
+ * Supports schema v1 (`defaults`, `dns`, `metadata`, `stremioAddons`, `onDeviceExtractors`, `filters`)
+ * as well as legacy endpoint lists, enabling domain/addon/blocklist updates from GitHub without
+ * rebuilding the APK.
+ *
  * Resolution priority:
- * 1. Optional Developer Overrides configured under Settings -> Advanced
- * 2. Remote HTTPS `providers.json` fetched from [configUrl] and cached locally in DataStore (6h TTL)
+ * 1. Optional Developer Overrides configured under Settings -> Advanced / Provider Health
+ * 2. Remote HTTPS `providers.json` fetched from GitHub (or custom URL override) and cached in DataStore (6h TTL)
  * 3. Bundled offline `app/src/main/assets/providers.json` fallback
  * 4. Compiled HTTPS fallback defaults (zero Render backend dependency)
  */
@@ -145,6 +273,7 @@ class RemoteProviderConfigRepository(
     private val developerMoviesAndTvOverride: suspend () -> String? = { null },
     private val developerEnrichmentProxyOverride: suspend () -> String? = { null },
     private val developerStremioAddonsProvider: suspend () -> List<String> = { emptyList() },
+    private val developerProvidersConfigUrlOverride: suspend () -> String? = { null },
     private val configUrl: String = BuildConfig.PROVIDERS_CONFIG_URL,
     private val defaultAnivexaUrl: String = BuildConfig.ANIVEXA_DEFAULT_URL,
     private val defaultMiruroUrl: String = BuildConfig.MIRURO_DEFAULT_URL,
@@ -165,6 +294,7 @@ class RemoteProviderConfigRepository(
         developerMoviesAndTvOverride: suspend () -> String? = { null },
         developerEnrichmentProxyOverride: suspend () -> String? = { null },
         developerStremioAddonsProvider: suspend () -> List<String> = { emptyList() },
+        developerProvidersConfigUrlOverride: suspend () -> String? = { null },
     ) : this(
         dataStore = context.applicationContext.remoteProviderConfigDataStore,
         httpClient = httpClient,
@@ -175,6 +305,7 @@ class RemoteProviderConfigRepository(
         developerMoviesAndTvOverride = developerMoviesAndTvOverride,
         developerEnrichmentProxyOverride = developerEnrichmentProxyOverride,
         developerStremioAddonsProvider = developerStremioAddonsProvider,
+        developerProvidersConfigUrlOverride = developerProvidersConfigUrlOverride,
         bundledAssetJsonLoader = {
             runCatching {
                 context.applicationContext.assets.open(BUNDLED_ASSET_FILENAME).bufferedReader().use { it.readText() }
@@ -195,16 +326,15 @@ class RemoteProviderConfigRepository(
         runCatching { configAdapter.fromJson(raw) }.getOrNull()
     }
 
-    private val latestHeaderRulesRef = AtomicReference<List<ProviderHeaderRule>>(emptyList())
+    private val latestHeaderRulesRef = AtomicReference<List<ProviderHeaderRule>>(DEFAULT_HEADER_RULES)
 
     init {
-        // Hydrate blacklist & header rules from bundled assets immediately at startup (no I/O hang).
+        // Hydrate blocklist, filter rules, and header rules from bundled assets immediately at startup.
         cachedBundledDto?.let { bundled ->
-            val hosts = bundled.blacklistedHosts.orEmpty().map { it.trim().lowercase() }.filter { it.isNotEmpty() }
-            if (hosts.isNotEmpty()) {
-                StreamContentFilter.updateDynamicBlacklist(hosts)
-            }
-            latestHeaderRulesRef.set(parseHeaderRules(bundled.headerRules))
+            val filters = resolveFilterRules(bundled, extraBlacklistedHosts = emptyList())
+            val defaults = resolveDefaults(bundled.defaults)
+            applyFiltersToRuntime(filters, defaults)
+            latestHeaderRulesRef.set(mergeHeaderRules(parseHeaderRules(bundled.headerRules), extractorHeaderRules(bundled.onDeviceExtractors)))
         }
     }
 
@@ -220,6 +350,11 @@ class RemoteProviderConfigRepository(
             ?: emptyMap()
     }
 
+    suspend fun getActiveConfigUrl(): String {
+        val override = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerProvidersConfigUrlOverride())
+        return override ?: configUrl
+    }
+
     suspend fun refreshIfStale(forceRefresh: Boolean = false): ResolvedProviderConfig =
         withContext(Dispatchers.IO) {
             val now = clock()
@@ -231,9 +366,10 @@ class RemoteProviderConfigRepository(
                 return@withContext resolveEffectiveConfig(prefs)
             }
 
-            val fetched = fetchRemoteConfigFromNetwork()
-            if (fetched != null) {
-                persistRemoteConfig(fetched, now)
+            val effectiveUrl = getActiveConfigUrl()
+            val fetchedPair = fetchRemoteConfigFromNetwork(effectiveUrl)
+            if (fetchedPair != null) {
+                persistRemoteConfig(fetchedPair.first, fetchedPair.second, effectiveUrl, now)
             }
 
             resolveEffectiveConfig(dataStore.data.first())
@@ -285,6 +421,17 @@ class RemoteProviderConfigRepository(
     suspend fun getStremioAddonEndpoints(): List<ResolvedProviderEndpoint> =
         refreshIfStale(forceRefresh = false).stremioAddons
 
+    suspend fun getStreamCapableStremioAddonEndpoints(): List<ResolvedProviderEndpoint> =
+        refreshIfStale(forceRefresh = false).stremioAddons.filter { it.hasRole("stream") }
+
+    suspend fun getCatalogCapableStremioAddonEndpoints(): List<ResolvedProviderEndpoint> =
+        refreshIfStale(forceRefresh = false).stremioAddons.filter { it.hasRole("catalog") }
+
+    suspend fun getSubtitleCapableStremioAddonEndpoints(): List<ResolvedProviderEndpoint> =
+        refreshIfStale(forceRefresh = false).stremioAddons.filter {
+            it.roles.any { role -> role.equals("subtitles", ignoreCase = true) }
+        }
+
     suspend fun getAnimeProviderEndpoints(): List<ResolvedProviderEndpoint> =
         refreshIfStale(forceRefresh = false).animeProviders
 
@@ -307,6 +454,8 @@ class RemoteProviderConfigRepository(
 
     suspend fun clearCachedRemoteConfig() = withContext(Dispatchers.IO) {
         dataStore.edit { prefs ->
+            prefs.remove(KEY_RAW_REMOTE_CONFIG_JSON)
+            prefs.remove(KEY_REMOTE_CONFIG_URL_USED)
             prefs.remove(KEY_PRIMARY_URL)
             prefs.remove(KEY_PRIMARY_TYPE)
             prefs.remove(KEY_FALLBACK_URL)
@@ -330,7 +479,8 @@ class RemoteProviderConfigRepository(
     }
 
     private fun hasAnyCachedValue(prefs: Preferences): Boolean =
-        UrlSecurity.sanitizeHttpsUrlOrNull(prefs[KEY_PRIMARY_URL]) != null ||
+        !prefs[KEY_RAW_REMOTE_CONFIG_JSON].isNullOrBlank() ||
+            UrlSecurity.sanitizeHttpsUrlOrNull(prefs[KEY_PRIMARY_URL]) != null ||
             UrlSecurity.sanitizeHttpsUrlOrNull(prefs[KEY_FALLBACK_URL]) != null ||
             UrlSecurity.sanitizeHttpsUrlOrNull(prefs[KEY_TMDB_PROXY_URL]) != null ||
             UrlSecurity.sanitizeHttpsUrlOrNull(prefs[KEY_MOVIES_TV_PRIMARY_URL]) != null ||
@@ -343,14 +493,18 @@ class RemoteProviderConfigRepository(
             !prefs[KEY_HINDI_ANIME_DOMAINS_JSON].isNullOrBlank() ||
             !prefs[KEY_ANIME_MIRROR_DOMAINS_JSON].isNullOrBlank()
 
-    private suspend fun persistRemoteConfig(fetched: RemoteProviderConfigDto, now: Long) {
-        val sanitizedBlacklist = fetched.blacklistedHosts.orEmpty()
-            .mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
-            .distinct()
-        if (sanitizedBlacklist.isNotEmpty()) {
-            StreamContentFilter.updateDynamicBlacklist(sanitizedBlacklist)
-        }
+    private suspend fun persistRemoteConfig(
+        fetched: RemoteProviderConfigDto,
+        rawJson: String,
+        fetchedFromUrl: String,
+        now: Long,
+    ) {
+        val filters = resolveFilterRules(fetched, extraBlacklistedHosts = emptyList())
+        val defaults = resolveDefaults(fetched.defaults)
+        // Enforce dynamic filters BEFORE sanitizing endpoint lists so newly blocked addons/hosts are immediately filtered.
+        applyFiltersToRuntime(filters, defaults)
 
+        val sanitizedBlacklist = filters.blockedHostKeywords
         val sanitizedAnimeList = sanitizeFlexibleEndpoints(fetched.animeProviders, defaultType = "anime_mirror")
         val sanitizedMovieTvList = sanitizeFlexibleEndpoints(fetched.movieTvProviders, defaultType = "media_hls")
         val rawMovieBox = (fetched.moviesAndTv?.movieBoxProviders.orEmpty() + fetched.movieBoxProviders.orEmpty())
@@ -358,9 +512,20 @@ class RemoteProviderConfigRepository(
         val rawStremio = (fetched.moviesAndTv?.stremioAddons.orEmpty() + fetched.stremioAddons.orEmpty())
         val sanitizedStremioList = sanitizeFlexibleEndpoints(rawStremio, defaultType = "stremio")
         val sanitizedSubList = sanitizeFlexibleEndpoints(fetched.subtitleProviders, defaultType = "subtitles")
-        val sanitizedHindiMovies = sanitizeFlexibleEndpoints(fetched.hindiMovieDomains, defaultType = "hindi_movie")
-        val sanitizedHindiAnime = sanitizeFlexibleEndpoints(fetched.hindiAnimeDomains, defaultType = "hindi_anime")
-        val sanitizedAnimeMirrors = sanitizeFlexibleEndpoints(fetched.animeMirrorDomains, defaultType = "anime_mirror")
+
+        val extractorEndpoints = extractActiveEndpointsFromV1(fetched.onDeviceExtractors)
+        val sanitizedHindiMovies = (
+            sanitizeFlexibleEndpoints(fetched.hindiMovieDomains, defaultType = "hindi_movie") +
+                extractorEndpoints.hindiMovies.map { it.toDto() }
+            ).distinctBy { it.baseUrl?.lowercase() }
+        val sanitizedHindiAnime = (
+            sanitizeFlexibleEndpoints(fetched.hindiAnimeDomains, defaultType = "hindi_anime") +
+                extractorEndpoints.hindiAnime.map { it.toDto() }
+            ).distinctBy { it.baseUrl?.lowercase() }
+        val sanitizedAnimeMirrors = (
+            sanitizeFlexibleEndpoints(fetched.animeMirrorDomains, defaultType = "anime_mirror") +
+                extractorEndpoints.animeMirrors.map { it.toDto() }
+            ).distinctBy { it.baseUrl?.lowercase() }
         val sanitizedHeaderRules = fetched.headerRules.orEmpty().filter { !it.hostPattern.isNullOrBlank() }
 
         // Ignore legacy Render cold-start hosts so remote configs never re-introduce Render stalls
@@ -388,7 +553,15 @@ class RemoteProviderConfigRepository(
             fetched.enrichmentProxy?.baseUrl ?: fetched.enrichmentProxy?.url,
         )?.trimEnd('/')
 
-        val anyValid = safePrimary != null ||
+        val hasV1SchemaContent = fetched.schemaVersion != null ||
+            fetched.defaults != null ||
+            !fetched.dns.isNullOrEmpty() ||
+            fetched.metadata != null ||
+            fetched.filters != null ||
+            fetched.onDeviceExtractors != null
+
+        val anyValid = hasV1SchemaContent ||
+            safePrimary != null ||
             safeFallback != null ||
             safeTmdbProxy != null ||
             safeMoviesTv != null ||
@@ -407,6 +580,8 @@ class RemoteProviderConfigRepository(
         if (!anyValid) return
 
         dataStore.edit { mutable ->
+            mutable[KEY_RAW_REMOTE_CONFIG_JSON] = rawJson
+            mutable[KEY_REMOTE_CONFIG_URL_USED] = fetchedFromUrl
             if (safePrimary != null) {
                 mutable[KEY_PRIMARY_URL] = safePrimary
                 mutable[KEY_PRIMARY_TYPE] = (fetched.primary?.type ?: sanitizedAnimeList.firstOrNull()?.type)
@@ -426,33 +601,53 @@ class RemoteProviderConfigRepository(
             if (safeEnrichment != null) mutable[KEY_ENRICHMENT_PROXY_URL] = safeEnrichment
             if (sanitizedAnimeList.isNotEmpty()) {
                 mutable[KEY_ANIME_PROVIDERS_JSON] = endpointListAdapter.toJson(sanitizedAnimeList)
+            } else {
+                mutable.remove(KEY_ANIME_PROVIDERS_JSON)
             }
             if (sanitizedMovieTvList.isNotEmpty()) {
                 mutable[KEY_MOVIE_TV_PROVIDERS_JSON] = endpointListAdapter.toJson(sanitizedMovieTvList)
+            } else {
+                mutable.remove(KEY_MOVIE_TV_PROVIDERS_JSON)
             }
             if (sanitizedMovieBoxList.isNotEmpty()) {
                 mutable[KEY_MOVIEBOX_PROVIDERS_JSON] = endpointListAdapter.toJson(sanitizedMovieBoxList)
+            } else {
+                mutable.remove(KEY_MOVIEBOX_PROVIDERS_JSON)
             }
             if (sanitizedStremioList.isNotEmpty()) {
                 mutable[KEY_STREMIO_ADDONS_JSON] = endpointListAdapter.toJson(sanitizedStremioList)
+            } else {
+                mutable.remove(KEY_STREMIO_ADDONS_JSON)
             }
             if (sanitizedSubList.isNotEmpty()) {
                 mutable[KEY_SUBTITLE_PROVIDERS_JSON] = endpointListAdapter.toJson(sanitizedSubList)
+            } else {
+                mutable.remove(KEY_SUBTITLE_PROVIDERS_JSON)
             }
             if (sanitizedHindiMovies.isNotEmpty()) {
                 mutable[KEY_HINDI_MOVIE_DOMAINS_JSON] = endpointListAdapter.toJson(sanitizedHindiMovies)
+            } else {
+                mutable.remove(KEY_HINDI_MOVIE_DOMAINS_JSON)
             }
             if (sanitizedHindiAnime.isNotEmpty()) {
                 mutable[KEY_HINDI_ANIME_DOMAINS_JSON] = endpointListAdapter.toJson(sanitizedHindiAnime)
+            } else {
+                mutable.remove(KEY_HINDI_ANIME_DOMAINS_JSON)
             }
             if (sanitizedAnimeMirrors.isNotEmpty()) {
                 mutable[KEY_ANIME_MIRROR_DOMAINS_JSON] = endpointListAdapter.toJson(sanitizedAnimeMirrors)
+            } else {
+                mutable.remove(KEY_ANIME_MIRROR_DOMAINS_JSON)
             }
             if (sanitizedBlacklist.isNotEmpty()) {
                 mutable[KEY_BLACKLISTED_HOSTS_JSON] = stringListAdapter.toJson(sanitizedBlacklist)
+            } else {
+                mutable.remove(KEY_BLACKLISTED_HOSTS_JSON)
             }
             if (sanitizedHeaderRules.isNotEmpty()) {
                 mutable[KEY_HEADER_RULES_JSON] = headerRuleListAdapter.toJson(sanitizedHeaderRules)
+            } else {
+                mutable.remove(KEY_HEADER_RULES_JSON)
             }
             mutable[KEY_FETCHED_AT_MS] = now
         }
@@ -460,18 +655,31 @@ class RemoteProviderConfigRepository(
 
     private suspend fun resolveEffectiveConfig(prefs: Preferences): ResolvedProviderConfig {
         val bundled = cachedBundledDto
+        val cachedRemoteDto = prefs[KEY_RAW_REMOTE_CONFIG_JSON]
+            ?.takeIf { it.isNotBlank() }
+            ?.let { raw -> runCatching { configAdapter.fromJson(raw) }.getOrNull() }
+        val activeDto = cachedRemoteDto ?: bundled
 
         val cachedBlacklist = parseStringList(prefs[KEY_BLACKLISTED_HOSTS_JSON])
-        val bundledBlacklist = bundled?.blacklistedHosts.orEmpty()
-            .mapNotNull { it.trim().lowercase().takeIf { s -> s.isNotEmpty() } }
-        val effectiveBlacklist = (cachedBlacklist + bundledBlacklist).distinct()
-        if (effectiveBlacklist.isNotEmpty()) {
-            StreamContentFilter.updateDynamicBlacklist(effectiveBlacklist)
-        }
+        val effectiveFilters = resolveFilterRules(activeDto, extraBlacklistedHosts = cachedBlacklist)
+        val effectiveDefaults = resolveDefaults(activeDto?.defaults ?: bundled?.defaults)
+        applyFiltersToRuntime(effectiveFilters, effectiveDefaults)
+
+        val effectiveDnsPresets = resolveDnsPresets(activeDto?.dns ?: bundled?.dns)
+        val effectiveMetadata = resolveMetadataEndpoints(activeDto?.metadata ?: bundled?.metadata)
 
         val cachedHeaderRules = parseCachedHeaderRules(prefs[KEY_HEADER_RULES_JSON])
+        val activeDtoHeaderRules = parseHeaderRules(activeDto?.headerRules)
         val bundledHeaderRules = parseHeaderRules(bundled?.headerRules)
-        val effectiveHeaderRules = if (cachedHeaderRules.isNotEmpty()) cachedHeaderRules else bundledHeaderRules
+        val extractorRules = extractorHeaderRules(activeDto?.onDeviceExtractors ?: bundled?.onDeviceExtractors)
+        val effectiveHeaderRules = mergeHeaderRules(
+            primary = when {
+                cachedHeaderRules.isNotEmpty() -> cachedHeaderRules
+                activeDtoHeaderRules.isNotEmpty() -> activeDtoHeaderRules
+                else -> bundledHeaderRules
+            },
+            extractorRules = extractorRules,
+        )
         latestHeaderRulesRef.set(effectiveHeaderRules)
 
         val devAnivexa = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerAnivexaOverride())?.trimEnd('/')
@@ -479,6 +687,7 @@ class RemoteProviderConfigRepository(
         val devTmdbProxy = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerTmdbProxyOverride())?.trimEnd('/')
         val devMoviesTv = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerMoviesAndTvOverride())?.trimEnd('/')
         val devEnrichment = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerEnrichmentProxyOverride())?.trimEnd('/')
+        val devConfigUrlOverride = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerProvidersConfigUrlOverride())
 
         val cachedPrimary = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(prefs[KEY_PRIMARY_URL])
             ?.trimEnd('/')?.takeUnless { isLegacyRenderHost(it) }
@@ -503,7 +712,11 @@ class RemoteProviderConfigRepository(
         val effectiveFallback = devMiruro ?: cachedFallback ?: compiledFallback
         val effectiveMoviesTv = devMoviesTv ?: cachedMoviesTv ?: compiledMoviesTv
 
-        val bundledStremio = resolveEndpointsFromDto(bundled?.stremioAddons, defaultType = "stremio")
+        // Schema v1 onDeviceExtractors handling: if onDeviceExtractors is declared in the active config,
+        // respect its explicit `enabled` flags instead of silently injecting legacy hardcoded domains.
+        val usesExplicitV1Extractors = activeDto?.onDeviceExtractors != null
+        val v1Extractors = extractActiveEndpointsFromV1(activeDto?.onDeviceExtractors)
+
         val bundledHindiMovies = resolveEndpointsFromDto(bundled?.hindiMovieDomains, defaultType = "hindi_movie")
         val bundledHindiAnime = resolveEndpointsFromDto(bundled?.hindiAnimeDomains, defaultType = "hindi_anime")
         val bundledAnimeMirrors = resolveEndpointsFromDto(bundled?.animeMirrorDomains, defaultType = "anime_mirror")
@@ -513,9 +726,24 @@ class RemoteProviderConfigRepository(
         val cachedHindiAnime = parseCachedEndpoints(prefs[KEY_HINDI_ANIME_DOMAINS_JSON], defaultType = "hindi_anime")
         val cachedAnimeMirrors = parseCachedEndpoints(prefs[KEY_ANIME_MIRROR_DOMAINS_JSON], defaultType = "anime_mirror")
 
-        val effectiveHindiMovies = cachedHindiMovies.ifEmpty { bundledHindiMovies }.ifEmpty { DEFAULT_HINDI_MOVIE_DOMAINS }
-        val effectiveHindiAnime = cachedHindiAnime.ifEmpty { bundledHindiAnime }.ifEmpty { DEFAULT_HINDI_ANIME_DOMAINS }
-        val effectiveAnimeMirrors = cachedAnimeMirrors.ifEmpty { bundledAnimeMirrors }.ifEmpty { DEFAULT_ANIME_MIRROR_DOMAINS }
+        val effectiveHindiMovies = when {
+            usesExplicitV1Extractors -> (v1Extractors.hindiMovies + cachedHindiMovies).distinctBy { it.baseUrl.lowercase() }.sortedBy { it.priority }
+            cachedHindiMovies.isNotEmpty() -> cachedHindiMovies
+            bundledHindiMovies.isNotEmpty() -> bundledHindiMovies
+            else -> DEFAULT_HINDI_MOVIE_DOMAINS
+        }
+        val effectiveHindiAnime = when {
+            usesExplicitV1Extractors -> (v1Extractors.hindiAnime + cachedHindiAnime).distinctBy { it.baseUrl.lowercase() }.sortedBy { it.priority }
+            cachedHindiAnime.isNotEmpty() -> cachedHindiAnime
+            bundledHindiAnime.isNotEmpty() -> bundledHindiAnime
+            else -> DEFAULT_HINDI_ANIME_DOMAINS
+        }
+        val effectiveAnimeMirrors = when {
+            usesExplicitV1Extractors -> (v1Extractors.animeMirrors + cachedAnimeMirrors).distinctBy { it.baseUrl.lowercase() }.sortedBy { it.priority }
+            cachedAnimeMirrors.isNotEmpty() -> cachedAnimeMirrors
+            bundledAnimeMirrors.isNotEmpty() -> bundledAnimeMirrors
+            else -> DEFAULT_ANIME_MIRROR_DOMAINS
+        }
 
         val cachedAnimeList = parseCachedEndpoints(prefs[KEY_ANIME_PROVIDERS_JSON], defaultType = "anime_mirror")
             .filterNot { isLegacyRenderHost(it.baseUrl) }
@@ -536,23 +764,37 @@ class RemoteProviderConfigRepository(
         val cachedMovieTvList = parseCachedEndpoints(prefs[KEY_MOVIE_TV_PROVIDERS_JSON], defaultType = "media_hls")
         val cachedMovieBoxList = parseCachedEndpoints(prefs[KEY_MOVIEBOX_PROVIDERS_JSON], defaultType = "moviebox")
         val cachedStremioList = parseCachedEndpoints(prefs[KEY_STREMIO_ADDONS_JSON], defaultType = "stremio")
-        val userStremioUrls = developerStremioAddonsProvider()
+        val activeDtoStremio = resolveEndpointsFromDto(activeDto?.stremioAddons, defaultType = "stremio")
+        val bundledStremio = resolveEndpointsFromDto(bundled?.stremioAddons, defaultType = "stremio")
+
+        val rawUserStremioUrls = developerStremioAddonsProvider()
+            .mapNotNull { UrlSecurity.sanitizeHttpsUrlOrNull(it)?.trimEnd('/') }
+            .distinct()
+        val allowedUserStremioUrls = rawUserStremioUrls
             .mapNotNull { UrlSecurity.sanitizeConfiguredProviderUrlOrNull(it)?.trimEnd('/') }
             .filterNot { StreamContentFilter.isBlockedAddonHost(it) }
-            .distinct()
 
         val mergedStremioAddons = buildList {
-            userStremioUrls.forEachIndexed { idx, manifestUrl ->
+            allowedUserStremioUrls.forEachIndexed { idx, manifestUrl ->
                 add(
                     ResolvedProviderEndpoint(
                         id = "stremio_user_${idx + 1}",
                         type = "stremio",
                         baseUrl = manifestUrl,
+                        name = "Custom Stremio #${idx + 1}",
+                        roles = listOf("catalog", "meta", "stream", "subtitles"),
+                        priority = idx,
                     ),
                 )
             }
-            cachedStremioList
+            val remoteOrActiveStremio = when {
+                cachedRemoteDto != null -> activeDtoStremio
+                cachedStremioList.isNotEmpty() -> cachedStremioList
+                else -> emptyList()
+            }
+            remoteOrActiveStremio
                 .filterNot { StreamContentFilter.isBlockedAddonEndpoint(it.id, it.baseUrl) }
+                .sortedBy { it.priority }
                 .forEach { ep ->
                     if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
                         add(ep.copy(type = "stremio"))
@@ -560,23 +802,28 @@ class RemoteProviderConfigRepository(
                 }
             cachedMovieTvList
                 .filter { it.type.equals("stremio", ignoreCase = true) }
+                .filterNot { StreamContentFilter.isBlockedAddonEndpoint(it.id, it.baseUrl) }
                 .forEach { ep ->
                     if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
                         add(ep)
                     }
                 }
-            if (cachedStremioList.isEmpty() && cachedMovieTvList.none { it.type.equals("stremio", ignoreCase = true) }) {
-                bundledStremio.ifEmpty { DEFAULT_STREMIO_ADDON_ENDPOINTS }.forEach { ep ->
-                    if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
-                        add(ep)
+            if (remoteOrActiveStremio.isEmpty() && cachedMovieTvList.none { it.type.equals("stremio", ignoreCase = true) }) {
+                bundledStremio.ifEmpty { DEFAULT_STREMIO_ADDON_ENDPOINTS }
+                    .filterNot { StreamContentFilter.isBlockedAddonEndpoint(it.id, it.baseUrl) }
+                    .sortedBy { it.priority }
+                    .forEach { ep ->
+                        if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
+                            add(ep)
+                        }
                     }
-                }
             }
         }
 
+        val streamCapableStremio = mergedStremioAddons.filter { it.hasRole("stream") }
         val movieTvEndpoints = buildList {
             if (devMoviesTv != null) {
-                add(ResolvedProviderEndpoint(id = "custom_server", type = "media_hls", baseUrl = devMoviesTv))
+                add(ResolvedProviderEndpoint(id = "custom_server", type = "media_hls", baseUrl = devMoviesTv, priority = 0))
             }
             cachedMovieBoxList.forEach { ep ->
                 if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
@@ -588,7 +835,7 @@ class RemoteProviderConfigRepository(
                     add(ep)
                 }
             }
-            mergedStremioAddons.forEach { ep ->
+            streamCapableStremio.forEach { ep ->
                 if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
                     add(ep)
                 }
@@ -604,15 +851,32 @@ class RemoteProviderConfigRepository(
         }
 
         val cachedSubtitles = parseCachedEndpoints(prefs[KEY_SUBTITLE_PROVIDERS_JSON], defaultType = "subtitles")
-        val subtitleEndpoints = cachedSubtitles.ifEmpty { bundledSubtitles }
+        val subtitleRoleAddons = mergedStremioAddons.filter { ep ->
+            ep.roles.any { it.equals("subtitles", ignoreCase = true) }
+        }
+        val subtitleEndpoints = buildList<ResolvedProviderEndpoint> {
+            (cachedSubtitles.ifEmpty { bundledSubtitles } + subtitleRoleAddons).forEach { ep ->
+                if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
+                    add(ep)
+                }
+            }
+        }
+
+        val diagnosticStremioAddons = buildConfiguredStremioDiagnostics(
+            activeDto = activeDto,
+            userStremioUrls = rawUserStremioUrls,
+        )
+        val diagnosticExtractors = buildConfiguredExtractorDiagnostics(activeDto, bundled)
 
         val hasOverride = devAnivexa != null ||
             devMiruro != null ||
             devTmdbProxy != null ||
             devMoviesTv != null ||
             devEnrichment != null ||
-            userStremioUrls.isNotEmpty()
-        val hasRemote = cachedPrimary != null ||
+            devConfigUrlOverride != null ||
+            allowedUserStremioUrls.isNotEmpty()
+        val hasRemote = cachedRemoteDto != null ||
+            cachedPrimary != null ||
             cachedFallback != null ||
             cachedTmdbProxy != null ||
             cachedMoviesTv != null ||
@@ -632,6 +896,10 @@ class RemoteProviderConfigRepository(
             else -> ProviderConfigSource.COMPILED_DEFAULT
         }
 
+        val activeConfigUrl = devConfigUrlOverride
+            ?: prefs[KEY_REMOTE_CONFIG_URL_USED]?.takeIf { it.isNotBlank() }
+            ?: configUrl
+
         return ResolvedProviderConfig(
             primaryType = cachedPrimaryType,
             primaryBaseUrl = effectivePrimary,
@@ -649,11 +917,341 @@ class RemoteProviderConfigRepository(
             hindiMovieDomains = effectiveHindiMovies,
             hindiAnimeDomains = effectiveHindiAnime,
             animeMirrorDomains = effectiveAnimeMirrors,
-            blacklistedHosts = effectiveBlacklist,
+            blacklistedHosts = effectiveFilters.blockedHostKeywords,
             headerRules = effectiveHeaderRules,
             source = source,
+            schemaVersion = activeDto?.schemaVersion ?: bundled?.schemaVersion ?: 1,
+            updatedAt = activeDto?.updatedAt ?: bundled?.updatedAt.orEmpty(),
+            fetchedAtMs = prefs[KEY_FETCHED_AT_MS] ?: 0L,
+            activeConfigUrl = activeConfigUrl,
+            defaults = effectiveDefaults,
+            dnsPresets = effectiveDnsPresets,
+            metadata = effectiveMetadata,
+            filters = effectiveFilters,
+            allConfiguredStremioAddons = diagnosticStremioAddons,
+            allConfiguredExtractors = diagnosticExtractors,
         )
     }
+
+    private fun applyFiltersToRuntime(
+        filters: ResolvedFilterRules,
+        defaults: ResolvedProviderDefaults,
+    ) {
+        StreamContentFilter.updateDynamicFilters(
+            blockedAddonIds = filters.blockedAddonIds,
+            blockedHostKeywords = filters.blockedHostKeywords,
+            blockedTitleKeywords = filters.blockedTitleKeywords,
+            minEpisodeDurationSec = defaults.minEpisodeDurationSec,
+            minMovieDurationSec = defaults.minMovieDurationSec,
+            probeTimeoutMs = defaults.probeTimeoutMs,
+        )
+    }
+
+    private fun resolveDefaults(dto: RemoteDefaultsDto?): ResolvedProviderDefaults {
+        val base = ResolvedProviderDefaults()
+        if (dto == null) return base
+        return ResolvedProviderDefaults(
+            preferredAudioLanguages = dto.preferredAudioLanguages
+                ?.mapNotNull { it.trim().lowercase().takeIf { l -> l.isNotEmpty() } }
+                ?.takeIf { it.isNotEmpty() }
+                ?: base.preferredAudioLanguages,
+            preferredSubtitleLanguages = dto.preferredSubtitleLanguages
+                ?.mapNotNull { it.trim().lowercase().takeIf { l -> l.isNotEmpty() } }
+                ?.takeIf { it.isNotEmpty() }
+                ?: base.preferredSubtitleLanguages,
+            probeTimeoutMs = dto.probeTimeoutMs?.coerceIn(1_500L, 20_000L) ?: base.probeTimeoutMs,
+            minEpisodeDurationSec = dto.minEpisodeDurationSec?.coerceIn(30L, 1_800L) ?: base.minEpisodeDurationSec,
+            minMovieDurationSec = dto.minMovieDurationSec?.coerceIn(60L, 3_600L) ?: base.minMovieDurationSec,
+            dohPreset = dto.dohPreset?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: base.dohPreset,
+        )
+    }
+
+    private fun resolveDnsPresets(raw: Map<String, RemoteDnsPresetDto>?): Map<String, ResolvedDnsPreset> {
+        if (raw.isNullOrEmpty()) return DEFAULT_DNS_PRESETS
+        val parsed = buildMap {
+            raw.forEach { (key, dto) ->
+                val cleanKey = key.trim().lowercase()
+                val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(dto.url) ?: return@forEach
+                if (cleanKey.isNotEmpty()) {
+                    put(
+                        cleanKey,
+                        ResolvedDnsPreset(
+                            id = cleanKey,
+                            url = safeUrl,
+                            bootstrapIps = dto.bootstrapIps.orEmpty().map { it.trim() }.filter { it.isNotEmpty() },
+                        ),
+                    )
+                }
+            }
+        }
+        return parsed.ifEmpty { DEFAULT_DNS_PRESETS }
+    }
+
+    private fun resolveMetadataEndpoints(dto: RemoteMetadataConfigDto?): ResolvedMetadataEndpoints {
+        val base = ResolvedMetadataEndpoints()
+        if (dto == null) return base
+        return ResolvedMetadataEndpoints(
+            cinemetaManifest = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(dto.cinemetaManifest) ?: base.cinemetaManifest,
+            animeKitsuManifest = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(dto.animeKitsuManifest) ?: base.animeKitsuManifest,
+            animeIdMapUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(dto.animeIdMapUrl) ?: base.animeIdMapUrl,
+            aniListGraphQl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(dto.aniListGraphQl) ?: base.aniListGraphQl,
+        )
+    }
+
+    private fun resolveFilterRules(
+        dto: RemoteProviderConfigDto?,
+        extraBlacklistedHosts: List<String>,
+    ): ResolvedFilterRules {
+        val defaults = ResolvedFilterRules()
+        val rawIds = dto?.filters?.blockedAddonIds.orEmpty()
+            .mapNotNull { it.trim().lowercase().takeIf { s -> s.isNotEmpty() } }
+        val rawHosts = (dto?.filters?.blockedHostKeywords.orEmpty() + dto?.blacklistedHosts.orEmpty() + extraBlacklistedHosts)
+            .mapNotNull { it.trim().lowercase().takeIf { s -> s.isNotEmpty() } }
+        val rawTitles = dto?.filters?.blockedTitleKeywords.orEmpty()
+            .mapNotNull { it.trim().lowercase().takeIf { s -> s.isNotEmpty() } }
+        return ResolvedFilterRules(
+            blockedAddonIds = (defaults.blockedAddonIds + rawIds).distinct(),
+            blockedHostKeywords = (defaults.blockedHostKeywords + rawHosts).distinct(),
+            blockedTitleKeywords = (defaults.blockedTitleKeywords + rawTitles).distinct(),
+        )
+    }
+
+    private data class ExtractedV1Buckets(
+        val hindiAnime: List<ResolvedProviderEndpoint> = emptyList(),
+        val hindiMovies: List<ResolvedProviderEndpoint> = emptyList(),
+        val animeMirrors: List<ResolvedProviderEndpoint> = emptyList(),
+    )
+
+    private fun extractActiveEndpointsFromV1(extractors: List<RemoteOnDeviceExtractorDto>?): ExtractedV1Buckets {
+        if (extractors.isNullOrEmpty()) return ExtractedV1Buckets()
+        val hindiAnime = mutableListOf<ResolvedProviderEndpoint>()
+        val hindiMovies = mutableListOf<ResolvedProviderEndpoint>()
+        val animeMirrors = mutableListOf<ResolvedProviderEndpoint>()
+
+        extractors
+            .sortedBy { it.priority ?: 100 }
+            .forEachIndexed { idx, dto ->
+                if (dto.enabled == false) return@forEachIndexed
+                val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(dto.baseUrl)?.trimEnd('/')
+                    ?: return@forEachIndexed
+                val cleanId = dto.id?.trim()?.takeIf { it.isNotEmpty() } ?: "extractor_${idx + 1}"
+                if (StreamContentFilter.isBlockedAddonEndpoint(cleanId, safeUrl)) return@forEachIndexed
+                val adapter = dto.adapter?.trim()?.lowercase().orEmpty()
+                val cleanHeaders = dto.headers.orEmpty()
+                    .filterKeys { it.isNotBlank() }
+                    .mapValues { it.value.trim() }
+                    .filterValues { it.isNotEmpty() }
+                val cleanTypes = dto.types.orEmpty().mapNotNull { it.trim().lowercase().takeIf { t -> t.isNotEmpty() } }
+                val cleanLangs = dto.languages.orEmpty().mapNotNull { it.trim().lowercase().takeIf { l -> l.isNotEmpty() } }
+                val priority = dto.priority ?: (idx + 1)
+
+                val targetType = when (adapter) {
+                    "hindi_anime_embed" -> "hindi_anime"
+                    "hindi_multi_host" -> "hindi_movie"
+                    "hianime_hls" -> "anime_mirror"
+                    else -> when {
+                        "anime" in cleanTypes && "hi" in cleanLangs -> "hindi_anime"
+                        "anime" in cleanTypes -> "anime_mirror"
+                        else -> "hindi_movie"
+                    }
+                }
+
+                val ep = ResolvedProviderEndpoint(
+                    id = cleanId,
+                    type = targetType,
+                    baseUrl = safeUrl,
+                    name = dto.name?.trim()?.takeIf { it.isNotEmpty() } ?: cleanId,
+                    searchPath = dto.searchPath?.trim()?.takeIf { it.isNotEmpty() },
+                    languages = cleanLangs,
+                    types = cleanTypes,
+                    priority = priority,
+                    adapter = adapter.ifEmpty { null },
+                    headers = cleanHeaders,
+                )
+
+                when (targetType) {
+                    "hindi_anime" -> hindiAnime += ep
+                    "hindi_movie" -> hindiMovies += ep
+                    else -> animeMirrors += ep
+                }
+            }
+
+        return ExtractedV1Buckets(
+            hindiAnime = hindiAnime,
+            hindiMovies = hindiMovies,
+            animeMirrors = animeMirrors,
+        )
+    }
+
+    private fun extractorHeaderRules(extractors: List<RemoteOnDeviceExtractorDto>?): List<ProviderHeaderRule> =
+        extractors.orEmpty().mapNotNull { dto ->
+            if (dto.enabled == false) return@mapNotNull null
+            val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(dto.baseUrl) ?: return@mapNotNull null
+            val host = runCatching { URI(safeUrl).host?.lowercase()?.trimEnd('.') }.getOrNull() ?: return@mapNotNull null
+            val headers = dto.headers ?: return@mapNotNull null
+            val referer = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            val origin = headers.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
+            val userAgent = headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            val cookie = headers.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+            if (referer.isNullOrBlank() && origin.isNullOrBlank() && userAgent.isNullOrBlank() && cookie.isNullOrBlank()) {
+                return@mapNotNull null
+            }
+            ProviderHeaderRule(
+                hostPattern = host,
+                referer = referer,
+                origin = origin,
+                userAgent = userAgent,
+                cookie = cookie,
+            )
+        }
+
+    private fun mergeHeaderRules(
+        primary: List<ProviderHeaderRule>,
+        extractorRules: List<ProviderHeaderRule>,
+    ): List<ProviderHeaderRule> = buildList {
+        (extractorRules + primary + DEFAULT_HEADER_RULES).forEach { rule ->
+            if (none { it.hostPattern.equals(rule.hostPattern, ignoreCase = true) }) {
+                add(rule)
+            }
+        }
+    }
+
+    private fun buildConfiguredStremioDiagnostics(
+        activeDto: RemoteProviderConfigDto?,
+        userStremioUrls: List<String>,
+    ): List<ConfiguredProviderDiagnosticEntry> = buildList {
+        userStremioUrls.forEachIndexed { idx, url ->
+            val id = "stremio_user_${idx + 1}"
+            add(
+                ConfiguredProviderDiagnosticEntry(
+                    id = id,
+                    name = "User Addon #${idx + 1}",
+                    category = "stremio_addon",
+                    url = url,
+                    enabled = true,
+                    priority = idx,
+                    roles = listOf("catalog", "meta", "stream", "subtitles"),
+                    isPlaceholder = UrlSecurity.isPlaceholderProviderUrl(url),
+                    isBlocked = StreamContentFilter.isBlockedAddonEndpoint(id, url),
+                    isUserAdded = true,
+                ),
+            )
+        }
+        val rawAddons = activeDto?.stremioAddons.orEmpty()
+        if (rawAddons.isEmpty()) {
+            DEFAULT_STREMIO_ADDON_ENDPOINTS.forEachIndexed { idx, ep ->
+                if (none { it.url.equals(ep.baseUrl, ignoreCase = true) }) {
+                    add(
+                        ConfiguredProviderDiagnosticEntry(
+                            id = ep.id,
+                            name = ep.name ?: ep.id,
+                            category = "stremio_addon",
+                            url = ep.baseUrl,
+                            enabled = true,
+                            priority = ep.priority.takeIf { it < 100 } ?: (idx + 1),
+                            roles = ep.roles,
+                            types = ep.types,
+                            languages = ep.languages,
+                            isPlaceholder = UrlSecurity.isPlaceholderProviderUrl(ep.baseUrl),
+                            isBlocked = StreamContentFilter.isBlockedAddonEndpoint(ep.id, ep.baseUrl),
+                        ),
+                    )
+                }
+            }
+        } else {
+            rawAddons.forEachIndexed { idx, raw ->
+                val entry = parseDiagnosticStremioEntry(raw, idx) ?: return@forEachIndexed
+                if (none { it.id.equals(entry.id, ignoreCase = true) && it.url.equals(entry.url, ignoreCase = true) }) {
+                    add(entry)
+                }
+            }
+        }
+    }.sortedBy { it.priority }
+
+    private fun parseDiagnosticStremioEntry(raw: Any, idx: Int): ConfiguredProviderDiagnosticEntry? {
+        return when (raw) {
+            is String -> {
+                val url = raw.trim()
+                val id = "stremio_${idx + 1}"
+                ConfiguredProviderDiagnosticEntry(
+                    id = id,
+                    name = id,
+                    category = "stremio_addon",
+                    url = url,
+                    enabled = true,
+                    priority = idx + 1,
+                    isPlaceholder = UrlSecurity.isPlaceholderProviderUrl(url),
+                    isBlocked = StreamContentFilter.isBlockedAddonEndpoint(id, url),
+                )
+            }
+            is RemoteProviderEndpointDto -> {
+                val url = (raw.manifestUrl ?: raw.baseUrl ?: raw.url).orEmpty().trim()
+                val id = raw.id?.trim()?.takeIf { it.isNotEmpty() } ?: "stremio_${idx + 1}"
+                ConfiguredProviderDiagnosticEntry(
+                    id = id,
+                    name = raw.name?.trim()?.takeIf { it.isNotEmpty() } ?: id,
+                    category = "stremio_addon",
+                    url = url,
+                    enabled = raw.enabled ?: true,
+                    priority = raw.priority ?: (idx + 1),
+                    roles = raw.roles.orEmpty().map { it.trim().lowercase() }.filter { it.isNotEmpty() },
+                    types = raw.types.orEmpty().map { it.trim().lowercase() }.filter { it.isNotEmpty() },
+                    languages = raw.languages.orEmpty().map { it.trim().lowercase() }.filter { it.isNotEmpty() },
+                    isPlaceholder = UrlSecurity.isPlaceholderProviderUrl(url),
+                    isBlocked = StreamContentFilter.isBlockedAddonEndpoint(id, url),
+                )
+            }
+            is Map<*, *> -> {
+                val url = ((raw["manifestUrl"] as? String)
+                    ?: (raw["baseUrl"] as? String)
+                    ?: (raw["url"] as? String)).orEmpty().trim()
+                val id = (raw["id"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: "stremio_${idx + 1}"
+                val name = (raw["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: id
+                val enabled = (raw["enabled"] as? Boolean) ?: true
+                val priority = (raw["priority"] as? Number)?.toInt() ?: (idx + 1)
+                val roles = (raw["roles"] as? List<*>)?.mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf { r -> r.isNotEmpty() } }.orEmpty()
+                val types = (raw["types"] as? List<*>)?.mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf { t -> t.isNotEmpty() } }.orEmpty()
+                val languages = (raw["languages"] as? List<*>)?.mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf { l -> l.isNotEmpty() } }.orEmpty()
+                ConfiguredProviderDiagnosticEntry(
+                    id = id,
+                    name = name,
+                    category = "stremio_addon",
+                    url = url,
+                    enabled = enabled,
+                    priority = priority,
+                    roles = roles,
+                    types = types,
+                    languages = languages,
+                    isPlaceholder = UrlSecurity.isPlaceholderProviderUrl(url),
+                    isBlocked = StreamContentFilter.isBlockedAddonEndpoint(id, url),
+                )
+            }
+            else -> null
+        }
+    }
+
+    private fun buildConfiguredExtractorDiagnostics(
+        activeDto: RemoteProviderConfigDto?,
+        bundledDto: RemoteProviderConfigDto? = null,
+    ): List<ConfiguredProviderDiagnosticEntry> =
+        (activeDto?.onDeviceExtractors ?: bundledDto?.onDeviceExtractors).orEmpty().mapIndexed { idx, dto ->
+            val id = dto.id?.trim()?.takeIf { it.isNotEmpty() } ?: "extractor_${idx + 1}"
+            val url = dto.baseUrl?.trim().orEmpty()
+            ConfiguredProviderDiagnosticEntry(
+                id = id,
+                name = dto.name?.trim()?.takeIf { it.isNotEmpty() } ?: id,
+                category = "on_device_extractor",
+                url = url,
+                enabled = dto.enabled ?: true,
+                priority = dto.priority ?: (idx + 1),
+                types = dto.types.orEmpty().mapNotNull { it.trim().lowercase().takeIf { t -> t.isNotEmpty() } },
+                languages = dto.languages.orEmpty().mapNotNull { it.trim().lowercase().takeIf { l -> l.isNotEmpty() } },
+                adapter = dto.adapter?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+                headers = dto.headers.orEmpty(),
+                isPlaceholder = UrlSecurity.isPlaceholderProviderUrl(url),
+                isBlocked = StreamContentFilter.isBlockedAddonEndpoint(id, url),
+            )
+        }.sortedBy { it.priority }
 
     private fun resolveEndpointsFromDto(
         raw: List<Any>?,
@@ -667,8 +1265,13 @@ class RemoteProviderConfigRepository(
             name = dto.name,
             searchPath = dto.searchPath,
             languages = dto.languages.orEmpty(),
+            roles = dto.roles.orEmpty(),
+            types = dto.types.orEmpty(),
+            priority = dto.priority ?: 100,
+            adapter = dto.adapter,
+            headers = dto.headers.orEmpty(),
         )
-    }
+    }.sortedBy { it.priority }
 
     private fun sanitizeFlexibleEndpoints(
         raw: List<Any>?,
@@ -682,10 +1285,12 @@ class RemoteProviderConfigRepository(
                     id = "${defaultType}_${idx + 1}",
                     type = defaultType,
                     baseUrl = safeUrl,
+                    priority = idx + 1,
                 )
             }
 
             is RemoteProviderEndpointDto -> {
+                if (entry.enabled == false) return@mapIndexedNotNull null
                 val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
                     entry.manifestUrl ?: entry.baseUrl ?: entry.url,
                 )?.trimEnd('/') ?: return@mapIndexedNotNull null
@@ -698,10 +1303,18 @@ class RemoteProviderConfigRepository(
                     baseUrl = safeUrl,
                     searchPath = entry.searchPath?.trim()?.takeIf { it.isNotEmpty() },
                     languages = entry.languages?.mapNotNull { it.trim().lowercase().takeIf { l -> l.isNotEmpty() } },
+                    enabled = true,
+                    priority = entry.priority ?: (idx + 1),
+                    roles = entry.roles?.mapNotNull { it.trim().lowercase().takeIf { r -> r.isNotEmpty() } },
+                    types = entry.types?.mapNotNull { it.trim().lowercase().takeIf { t -> t.isNotEmpty() } },
+                    adapter = entry.adapter?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+                    headers = entry.headers,
                 )
             }
 
             is Map<*, *> -> {
+                val enabled = (entry["enabled"] as? Boolean) ?: true
+                if (!enabled) return@mapIndexedNotNull null
                 val rawUrl = (entry["manifestUrl"] as? String)
                     ?: (entry["baseUrl"] as? String)
                     ?: (entry["url"] as? String)
@@ -715,6 +1328,19 @@ class RemoteProviderConfigRepository(
                 val cleanSearchPath = (entry["searchPath"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
                 val cleanLangs = (entry["languages"] as? List<*>)
                     ?.mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf { l -> l.isNotEmpty() } }
+                val cleanRoles = (entry["roles"] as? List<*>)
+                    ?.mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf { r -> r.isNotEmpty() } }
+                val cleanTypes = (entry["types"] as? List<*>)
+                    ?.mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf { t -> t.isNotEmpty() } }
+                val cleanPriority = (entry["priority"] as? Number)?.toInt() ?: (idx + 1)
+                val cleanAdapter = (entry["adapter"] as? String)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                @Suppress("UNCHECKED_CAST")
+                val cleanHeaders = (entry["headers"] as? Map<*, *>)
+                    ?.mapNotNull { (k, v) ->
+                        val ks = (k as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                        val vs = (v as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                        ks to vs
+                    }?.toMap()
                 RemoteProviderEndpointDto(
                     id = cleanId,
                     type = cleanType,
@@ -722,6 +1348,12 @@ class RemoteProviderConfigRepository(
                     baseUrl = safeUrl,
                     searchPath = cleanSearchPath,
                     languages = cleanLangs,
+                    enabled = true,
+                    priority = cleanPriority,
+                    roles = cleanRoles,
+                    types = cleanTypes,
+                    adapter = cleanAdapter,
+                    headers = cleanHeaders,
                 )
             }
 
@@ -729,6 +1361,7 @@ class RemoteProviderConfigRepository(
         }
     }.distinctBy { it.baseUrl?.lowercase() }
         .filterNot { StreamContentFilter.isBlockedAddonEndpoint(it.id, it.baseUrl) }
+        .sortedBy { it.priority ?: 100 }
 
     private fun parseCachedEndpoints(
         rawJson: String?,
@@ -737,6 +1370,7 @@ class RemoteProviderConfigRepository(
         if (rawJson.isNullOrBlank()) return emptyList()
         return runCatching {
             endpointListAdapter.fromJson(rawJson).orEmpty().mapIndexedNotNull { idx, dto ->
+                if (dto.enabled == false) return@mapIndexedNotNull null
                 val safeUrl = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
                     dto.manifestUrl ?: dto.baseUrl ?: dto.url,
                 )?.trimEnd('/') ?: return@mapIndexedNotNull null
@@ -752,10 +1386,30 @@ class RemoteProviderConfigRepository(
                     name = dto.name,
                     searchPath = dto.searchPath,
                     languages = dto.languages.orEmpty(),
+                    roles = dto.roles.orEmpty(),
+                    types = dto.types.orEmpty(),
+                    priority = dto.priority ?: (idx + 1),
+                    adapter = dto.adapter,
+                    headers = dto.headers.orEmpty(),
                 )
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList()).sortedBy { it.priority }
     }
+
+    private fun ResolvedProviderEndpoint.toDto(): RemoteProviderEndpointDto = RemoteProviderEndpointDto(
+        id = id,
+        type = type,
+        name = name,
+        baseUrl = baseUrl,
+        searchPath = searchPath,
+        languages = languages,
+        enabled = true,
+        priority = priority,
+        roles = roles,
+        types = types,
+        adapter = adapter,
+        headers = headers.takeIf { it.isNotEmpty() },
+    )
 
     private fun parseStringList(rawJson: String?): List<String> {
         if (rawJson.isNullOrBlank()) return emptyList()
@@ -785,8 +1439,8 @@ class RemoteProviderConfigRepository(
         }.getOrDefault(emptyList())
     }
 
-    private fun fetchRemoteConfigFromNetwork(): RemoteProviderConfigDto? {
-        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(configUrl) ?: return null
+    private fun fetchRemoteConfigFromNetwork(targetUrl: String): Pair<RemoteProviderConfigDto, String>? {
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(targetUrl) ?: return null
         return try {
             val request = Request.Builder()
                 .url(safeUrl)
@@ -795,11 +1449,12 @@ class RemoteProviderConfigRepository(
                 .build()
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    AppLogger.w("RemoteProviderConfig", "Remote config HTTP ${response.code}")
+                    AppLogger.w("RemoteProviderConfig", "Remote config HTTP ${response.code} from $safeUrl")
                     return null
                 }
                 val body = response.body?.string() ?: return null
-                configAdapter.fromJson(body)
+                val parsed = configAdapter.fromJson(body) ?: return null
+                parsed to body
             }
         } catch (e: Exception) {
             AppLogger.w("RemoteProviderConfig", "Remote config fetch skipped; using bundled/cached config", e)
@@ -817,27 +1472,77 @@ class RemoteProviderConfigRepository(
             return lower.contains("onrender.com") || lower.contains("anivexa-api-wd1r")
         }
 
+        val DEFAULT_DNS_PRESETS: Map<String, ResolvedDnsPreset> = mapOf(
+            "cloudflare" to ResolvedDnsPreset(
+                id = "cloudflare",
+                url = "https://cloudflare-dns.com/dns-query",
+                bootstrapIps = listOf("1.1.1.1", "1.0.0.1"),
+            ),
+            "google" to ResolvedDnsPreset(
+                id = "google",
+                url = "https://dns.google/dns-query",
+                bootstrapIps = listOf("8.8.8.8", "8.8.4.4"),
+            ),
+            "adguard" to ResolvedDnsPreset(
+                id = "adguard",
+                url = "https://dns.adguard-dns.com/dns-query",
+                bootstrapIps = listOf("94.140.14.14", "94.140.15.15"),
+            ),
+        )
+
+        val DEFAULT_HEADER_RULES: List<ProviderHeaderRule> = listOf(
+            ProviderHeaderRule(
+                hostPattern = "megacloud",
+                referer = "https://megacloud.blog/",
+                origin = "https://megacloud.blog",
+            ),
+            ProviderHeaderRule(
+                hostPattern = "vidcloud",
+                referer = "https://vidcloud.co/",
+                origin = "https://vidcloud.co",
+            ),
+            ProviderHeaderRule(
+                hostPattern = "filemoon",
+                referer = "https://filemoon.sx/",
+                origin = "https://filemoon.sx",
+            ),
+            ProviderHeaderRule(
+                hostPattern = "streamwish",
+                referer = "https://streamwish.to/",
+                origin = "https://streamwish.to",
+            ),
+        )
+
         val DEFAULT_STREMIO_ADDON_ENDPOINTS: List<ResolvedProviderEndpoint> = listOf(
             ResolvedProviderEndpoint(
-                id = "stremio_indiastreams",
+                id = "india_streams",
                 type = "stremio",
                 baseUrl = "https://indiastreams.stremio-addons.net/manifest.json",
                 name = "IndiaStreams",
                 languages = listOf("hi", "en", "ta", "te"),
+                roles = listOf("catalog"),
+                types = listOf("movie", "series"),
+                priority = 1,
             ),
             ResolvedProviderEndpoint(
-                id = "stremio_desiflix",
+                id = "desiflix",
                 type = "stremio",
                 baseUrl = "https://desiflix.stremio-addons.net/manifest.json",
                 name = "DesiFlix",
                 languages = listOf("hi", "en"),
+                roles = listOf("catalog", "meta", "stream"),
+                types = listOf("movie", "series"),
+                priority = 2,
             ),
             ResolvedProviderEndpoint(
-                id = "stremio_webstreamr",
+                id = "opensubtitles_v3",
                 type = "stremio",
-                baseUrl = "https://webstreamr.hayd.uk/manifest.json",
-                name = "WebStreamr",
+                baseUrl = "https://opensubtitles-v3.strem.io/manifest.json",
+                name = "OpenSubtitles v3",
                 languages = listOf("en", "hi"),
+                roles = listOf("subtitles"),
+                types = listOf("movie", "series"),
+                priority = 1,
             ),
         )
 
@@ -862,6 +1567,8 @@ class RemoteProviderConfigRepository(
             ResolvedProviderEndpoint("consumet_ondevice", "consumet_anime", "https://api.consumet.org", "Consumet Mirror", languages = listOf("ja", "en")),
         )
 
+        private val KEY_RAW_REMOTE_CONFIG_JSON = stringPreferencesKey("remote_provider_raw_config_json")
+        private val KEY_REMOTE_CONFIG_URL_USED = stringPreferencesKey("remote_provider_config_url_used")
         private val KEY_PRIMARY_URL = stringPreferencesKey("remote_primary_base_url")
         private val KEY_PRIMARY_TYPE = stringPreferencesKey("remote_primary_type")
         private val KEY_FALLBACK_URL = stringPreferencesKey("remote_fallback_base_url")
