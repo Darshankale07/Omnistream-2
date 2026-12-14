@@ -539,6 +539,57 @@ class SecureSettingsStore(
         dataStore.edit { prefs -> prefs[KEY_AUTO_SKIP_INTROS_RECAPS] = enabled }
     }
 
+    // --- Mobile Data Saver Preferences ---
+
+    val mobileDataSaverEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_MOBILE_DATA_SAVER_ENABLED] ?: false
+    }
+
+    suspend fun getMobileDataSaverEnabled(): Boolean = withContext(Dispatchers.IO) {
+        mobileDataSaverEnabled.first()
+    }
+
+    suspend fun setMobileDataSaverEnabled(enabled: Boolean) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs -> prefs[KEY_MOBILE_DATA_SAVER_ENABLED] = enabled }
+    }
+
+    val mobileDataSaverMaxQuality: Flow<Int> = dataStore.data.map { prefs ->
+        val raw = prefs[KEY_MOBILE_DATA_SAVER_MAX_QUALITY]?.toIntOrNull()
+            ?: MobileDataSaverPolicy.DEFAULT_CAP_HEIGHT
+        MobileDataSaverPolicy.sanitizeCapHeight(raw)
+    }
+
+    suspend fun getMobileDataSaverMaxQuality(): Int = withContext(Dispatchers.IO) {
+        mobileDataSaverMaxQuality.first()
+    }
+
+    suspend fun setMobileDataSaverMaxQuality(maxHeight: Int) = withContext(Dispatchers.IO) {
+        val safe = MobileDataSaverPolicy.sanitizeCapHeight(maxHeight)
+        dataStore.edit { prefs -> prefs[KEY_MOBILE_DATA_SAVER_MAX_QUALITY] = safe.toString() }
+    }
+
+    // --- In-App GitHub Releases Updater Throttle & Dismiss State ---
+
+    suspend fun getLastUpdateCheckMs(): Long = withContext(Dispatchers.IO) {
+        dataStore.data.first()[KEY_LAST_UPDATE_CHECK_MS]?.toLongOrNull() ?: 0L
+    }
+
+    suspend fun saveLastUpdateCheckMs(timestampMs: Long) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs -> prefs[KEY_LAST_UPDATE_CHECK_MS] = timestampMs.toString() }
+    }
+
+    suspend fun getDismissedUpdateTag(): String? = withContext(Dispatchers.IO) {
+        dataStore.data.first()[KEY_DISMISSED_UPDATE_TAG]?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    suspend fun saveDismissedUpdateTag(tag: String?) = withContext(Dispatchers.IO) {
+        val clean = tag?.trim().orEmpty()
+        dataStore.edit { prefs ->
+            if (clean.isEmpty()) prefs.remove(KEY_DISMISSED_UPDATE_TAG)
+            else prefs[KEY_DISMISSED_UPDATE_TAG] = clean
+        }
+    }
+
     val parentalLockEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[KEY_PARENTAL_LOCK_ENABLED] ?: false
     }
@@ -735,5 +786,9 @@ class SecureSettingsStore(
         private val KEY_MOVIES_SERIES_AUDIO_LANG = stringPreferencesKey("movies_series_audio_language")
         private val KEY_ANIME_AUDIO_MODE = stringPreferencesKey("anime_audio_mode")
         private val KEY_PROVIDERS_CONFIG_URL = stringPreferencesKey("providers_config_override_url")
+        private val KEY_MOBILE_DATA_SAVER_ENABLED = booleanPreferencesKey("mobile_data_saver_enabled")
+        private val KEY_MOBILE_DATA_SAVER_MAX_QUALITY = stringPreferencesKey("mobile_data_saver_max_quality")
+        private val KEY_LAST_UPDATE_CHECK_MS = stringPreferencesKey("github_updater_last_check_ms")
+        private val KEY_DISMISSED_UPDATE_TAG = stringPreferencesKey("github_updater_dismissed_tag")
     }
 }

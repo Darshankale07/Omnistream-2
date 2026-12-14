@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -77,7 +78,9 @@ import com.example.domain.model.IptvLanguageFilter
 import com.example.domain.model.LanguageFilterOption
 import com.example.domain.model.MediaCollectionEntry
 import com.example.domain.model.MediaItem
+import com.example.core.AppUpdateUiState
 import com.example.ui.components.FriendlyErrorBanner
+import com.example.ui.components.HomeAppUpdateBanner
 import com.example.ui.components.LiveChannelCard
 import com.example.ui.components.MidnightFloatingHeader
 import com.example.ui.components.MidnightGlassSurface
@@ -122,6 +125,7 @@ fun HomeScreen(
     onOpenLiveTv: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     var activeChip by rememberSaveable { mutableStateOf(HomeFeedFilterChip.ALL) }
     var showFilterSheet by rememberSaveable { mutableStateOf(false) }
@@ -183,6 +187,27 @@ fun HomeScreen(
                 contentPadding = PaddingValues(bottom = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
+                val showUpdateBanner = when (val u = updateState) {
+                    is AppUpdateUiState.Available -> !u.isDismissedOnHome
+                    is AppUpdateUiState.Downloading -> true
+                    is AppUpdateUiState.ReadyToInstall -> true
+                    is AppUpdateUiState.Error -> u.update != null
+                    else -> false
+                }
+                if (showUpdateBanner) {
+                    item(key = "home_app_update_banner") {
+                        HomeAppUpdateBanner(
+                            updateState = updateState,
+                            onUpdateNow = viewModel::startAppUpdateDownload,
+                            onInstallApk = viewModel::installDownloadedUpdate,
+                            onDismiss = viewModel::dismissUpdateBanner,
+                            modifier = Modifier
+                                .statusBarsPadding()
+                                .padding(top = 64.dp, start = 16.dp, end = 16.dp),
+                        )
+                    }
+                }
+
                 // Full-bleed Hero Featured Billboard
                 item(key = "home_hero_carousel") {
                     HomeHeroBannerCarousel(

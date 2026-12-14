@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
+import com.example.core.AppUpdateUiState
 import com.example.data.download.formatBytes
 import com.example.ui.components.MidnightCircularGlassButton
 import com.example.ui.components.MidnightGlassSurface
@@ -169,6 +170,20 @@ fun SettingsScreen(
                     onToggleAutoplayNext = viewModel::setAutoplayNextEpisode,
                     onToggleSkipIntro = viewModel::setSkipIntroEnabled,
                     onToggleAutoSkipIntrosAndRecaps = viewModel::setAutoSkipIntrosAndRecaps,
+                    onToggleMobileDataSaver = { enabled ->
+                        viewModel.setMobileDataSaverEnabled(enabled)
+                        showToast(
+                            if (enabled) {
+                                "Mobile Data Saver enabled (${state.mobileDataSaverMaxQuality}p on cellular)"
+                            } else {
+                                "Mobile Data Saver disabled"
+                            },
+                        )
+                    },
+                    onSelectMobileDataSaverCap = { capHeight ->
+                        viewModel.setMobileDataSaverMaxQuality(capHeight)
+                        showToast("Mobile data cap set to ${capHeight}p")
+                    },
                 )
 
                 MoreSubView.LANGUAGE_REGION -> LanguageRegionSubScreen(
@@ -215,6 +230,12 @@ fun SettingsScreen(
                         onClearHistory = {
                             viewModel.clearHistory { showToast("Watch history cleared") }
                         },
+                        onExportBackupUri = { uri ->
+                            viewModel.exportBackupToUri(uri, showToast)
+                        },
+                        onImportBackupUri = { uri ->
+                            viewModel.importBackupFromUri(uri, showToast)
+                        },
                     )
                 }
 
@@ -248,7 +269,12 @@ fun SettingsScreen(
                     onToast = showToast,
                 )
 
-                MoreSubView.ABOUT -> AboutOmniStreamSubScreen()
+                MoreSubView.ABOUT -> AboutOmniStreamSubScreen(
+                    updateState = state.appUpdateState,
+                    onCheckForUpdates = { viewModel.checkForAppUpdates(showToast) },
+                    onUpdateNow = { info -> viewModel.downloadAppUpdate(info, showToast) },
+                    onInstallApk = { apk -> viewModel.installAppUpdate(apk, showToast) },
+                )
             }
         }
     }
@@ -502,7 +528,11 @@ private fun MoreHubLevel1(
                 MoreGroupRow(
                     icon = OmniIcons.InfoCircle,
                     title = stringResource(R.string.more_row_about),
-                    trailingBadge = "v${BuildConfig.VERSION_NAME}",
+                    trailingBadge = when (val u = state.appUpdateState) {
+                        is AppUpdateUiState.Available -> "Update ${u.update.tagName}"
+                        is AppUpdateUiState.ReadyToInstall -> "Install Ready"
+                        else -> "v${BuildConfig.VERSION_NAME}"
+                    },
                     testTag = "settings_row_about",
                     onClick = { onSelectSubView(MoreSubView.ABOUT) },
                 )

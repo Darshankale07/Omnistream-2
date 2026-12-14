@@ -57,6 +57,9 @@ interface WatchlistDao {
     @Query("SELECT EXISTS(SELECT 1 FROM watchlist WHERE mediaKey = :mediaKey)")
     fun observeIsSaved(mediaKey: String): Flow<Boolean>
 
+    @Query("SELECT * FROM watchlist ORDER BY addedAt DESC")
+    suspend fun getAllSnapshot(): List<WatchlistEntity>
+
     @Query("SELECT * FROM watchlist WHERE mediaKey = :mediaKey LIMIT 1")
     suspend fun getByMediaKey(mediaKey: String): WatchlistEntity?
 
@@ -92,6 +95,9 @@ interface PlaybackHistoryDao {
 
     @Query("SELECT * FROM playback_history ORDER BY lastWatchedAt DESC")
     fun observeHistory(): Flow<List<PlaybackHistoryEntity>>
+
+    @Query("SELECT * FROM playback_history ORDER BY lastWatchedAt DESC")
+    suspend fun getAllSnapshot(): List<PlaybackHistoryEntity>
 
     @Query("SELECT * FROM playback_history WHERE mediaKey = :mediaKey LIMIT 1")
     suspend fun getByMediaKey(mediaKey: String): PlaybackHistoryEntity?
@@ -171,6 +177,9 @@ interface EpisodeProgressDao {
         """,
     )
     fun observeForSeason(mediaKey: String, seasonNumber: Int): Flow<List<EpisodeProgressEntity>>
+
+    @Query("SELECT * FROM episode_progress ORDER BY updatedAt DESC")
+    suspend fun getAllSnapshot(): List<EpisodeProgressEntity>
 
     @Query("SELECT * FROM episode_progress WHERE episodeKey = :episodeKey LIMIT 1")
     suspend fun getEpisode(episodeKey: String): EpisodeProgressEntity?

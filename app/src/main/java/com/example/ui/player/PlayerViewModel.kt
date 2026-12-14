@@ -81,6 +81,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
@@ -235,6 +236,7 @@ class PlayerViewModel(
     private val recommendationRepository: RecommendationRepository? = null,
     private val mirrorHealthScorer: MirrorHealthScorer? = null,
     private val hostHeaderRulesProvider: ((String) -> Map<String, String>)? = null,
+    private val pipActionController: PipActionController? = null,
 ) : ViewModel() {
 
     private val source: MediaSource = request.source
@@ -285,6 +287,7 @@ class PlayerViewModel(
     private var undoToastJob: Job? = null
     private var autoSkipIntrosAndRecapsEnabled: Boolean = false
     private var autoplayNextEpisodeEnabled: Boolean = true
+    private var activeMobileDataSaverCapHeight: Int? = null
     internal val nextEpisodePreloadCache: NextEpisodePreloadCache = NextEpisodePreloadCache()
     private var nextEpisodePreResolveJob: Job? = null
     private var inFlightPreResolveKey: String? = null
@@ -604,6 +607,50 @@ class PlayerViewModel(
             viewModelScope.launch {
                 settingsStore.autoplayNextEpisode.collect { enabled ->
                     autoplayNextEpisodeEnabled = enabled
+                }
+            }
+            viewModelScope.launch {
+                combine(
+                    settingsStore.mobileDataSaverEnabled,
+                    settingsStore.mobileDataSaverMaxQuality,
+                    com.example.core.MobileDataSaverPolicy.observeMeteredState(appContext),
+                ) { saverEnabled, capHeight, isMetered ->
+                    com.example.core.MobileDataSaverPolicy.resolveMaxVideoHeight(
+                        dataSaverEnabled = saverEnabled,
+                        configuredCapHeight = capHeight,
+                        isMeteredOrCellular = isMetered,
+                    )
+                }.collect { effectiveCap ->
+                    val changed = activeMobileDataSaverCapHeight != effectiveCap
+                    activeMobileDataSaverCapHeight = effectiveCap
+                    if (changed && !explicitVideoTrackSelected) {
+                        _playerFlow.value?.let { player ->
+                            applyQualityParameters(player, _uiState.value.selectedQuality)
+                        }
+                        _uiState.update { current ->
+                            if (current.selectedQuality == VideoQualityOption.AUTO) {
+                                current.copy(
+                                    selectedQualityLabel = if (effectiveCap != null) {
+                                        "Auto (${effectiveCap}p)"
+                                    } else {
+                                        "Auto"
+                                    },
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pipActionController?.let { pipBus ->
+            viewModelScope.launch {
+                pipBus.commands.collect { cmd ->
+                    when (cmd) {
+                        PipRemoteCommand.TOGGLE_PLAY_PAUSE -> togglePlayPause()
+                        PipRemoteCommand.FORWARD_10S -> seekBy(10_000L)
+                    }
                 }
             }
         }
@@ -1846,18 +1893,16 @@ class PlayerViewModel(
      */
     fun selectAutoQuality() {
         explicitVideoTrackSelected = false
+        val cap = activeMobileDataSaverCapHeight
         _uiState.update {
             it.copy(
                 selectedQuality = VideoQualityOption.AUTO,
-                selectedQualityLabel = "Auto",
+                selectedQualityLabel = if (cap != null) "Auto (${cap}p)" else "Auto",
                 activeProviderQualityUrl = null,
             )
         }
         val player = _playerFlow.value ?: return
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-            .clearVideoSizeConstraints()
-            .build()
+        applyQualityParameters(player, VideoQualityOption.AUTO)
     }
 
     /**
@@ -2824,14 +2869,11 @@ class PlayerViewModel(
     }
 
     private fun applyQualityParameters(player: ExoPlayer, option: VideoQualityOption) {
-        val builder = player.trackSelectionParameters.buildUpon()
-            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-        if (option.maxHeight == null) {
-            builder.clearVideoSizeConstraints()
-        } else {
-            builder.setMaxVideoSize(option.maxWidth ?: Int.MAX_VALUE, option.maxHeight)
-        }
-        player.trackSelectionParameters = builder.build()
+        player.trackSelectionParameters = buildQualityTrackSelectionParameters(
+            current = player.trackSelectionParameters,
+            option = option,
+            mobileDataSaverCapHeight = if (explicitVideoTrackSelected) null else activeMobileDataSaverCapHeight,
+        )
     }
 
     /**
@@ -3954,6 +3996,7 @@ class PlayerViewModel(
         private val recommendationRepository: RecommendationRepository? = null,
         private val mirrorHealthScorer: MirrorHealthScorer? = null,
         private val hostHeaderRulesProvider: ((String) -> Map<String, String>)? = null,
+        private val pipActionController: PipActionController? = null,
         private val moshi: Moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build(),
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -3975,7 +4018,41 @@ class PlayerViewModel(
             recommendationRepository = recommendationRepository,
             mirrorHealthScorer = mirrorHealthScorer,
             hostHeaderRulesProvider = hostHeaderRulesProvider,
+            pipActionController = pipActionController,
             moshi = moshi,
         ) as T
     }
+}
+
+/**
+ * Pure helper computing Media3 [androidx.media3.common.TrackSelectionParameters] for an active
+ * [VideoQualityOption] combined with any Mobile Data Saver cellular cap.
+ */
+internal fun buildQualityTrackSelectionParameters(
+    current: androidx.media3.common.TrackSelectionParameters,
+    option: VideoQualityOption,
+    mobileDataSaverCapHeight: Int?,
+): androidx.media3.common.TrackSelectionParameters {
+    val builder = current.buildUpon()
+        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+
+    val effectiveHeight = when {
+        option.maxHeight != null && mobileDataSaverCapHeight != null ->
+            minOf(option.maxHeight, mobileDataSaverCapHeight)
+        option.maxHeight != null -> option.maxHeight
+        mobileDataSaverCapHeight != null -> mobileDataSaverCapHeight
+        else -> null
+    }
+
+    if (effectiveHeight == null) {
+        builder.clearVideoSizeConstraints()
+    } else {
+        val effectiveWidth = when {
+            option.maxHeight != null && effectiveHeight == option.maxHeight && option.maxWidth != null ->
+                option.maxWidth
+            else -> com.example.core.MobileDataSaverPolicy.maxWidthForHeightCap(effectiveHeight)
+        }
+        builder.setMaxVideoSize(effectiveWidth, effectiveHeight)
+    }
+    return builder.build()
 }

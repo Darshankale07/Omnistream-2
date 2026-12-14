@@ -179,6 +179,7 @@ class StreamOrchestrator(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val streamVerifier: StreamCandidateVerifier? = null,
     private val perProviderTimeoutMs: Long = DEFAULT_PER_PROVIDER_TIMEOUT_MS,
+    private val maxVideoHeightCapProvider: suspend () -> Int? = { null },
 ) {
     private val subtitleListType = Types.newParameterizedType(List::class.java, CachedSubtitleDto::class.java)
     private val subtitleListAdapter = moshi.adapter<List<CachedSubtitleDto>>(subtitleListType)
@@ -259,17 +260,22 @@ class StreamOrchestrator(
             .distinctBy { it.providerId }
         val serverIds = configuredProviders.map { it.providerId }
 
+        val activeMaxHeightCap = runCatching { maxVideoHeightCapProvider() }.getOrNull()
+
         if (!forceRefresh && preferredProviderId == null && excludeProviderIds.isEmpty()) {
             val cached = streamCacheDao.getByKey(cacheKey)
             if (cached != null && cached.expiresAt > now && !circuitBreaker.isCircuitOpen(cached.providerId)) {
                 val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(cached.streamUrl)
                 if (safeUrl != null && !StreamContentFilter.isBlockedAddonEndpoint(cached.providerId, safeUrl)) {
-                    val restored = restoreFromCache(
-                        cached = cached,
-                        source = source,
-                        exactId = cleanId,
-                        preferredAudioLanguage = preferredAudioLanguage,
-                        serverIds = serverIds,
+                    val restored = applyHeightCapToPlayback(
+                        playback = restoreFromCache(
+                            cached = cached,
+                            source = source,
+                            exactId = cleanId,
+                            preferredAudioLanguage = preferredAudioLanguage,
+                            serverIds = serverIds,
+                        ),
+                        maxHeightCap = activeMaxHeightCap,
                     )
                     val cacheStillValid = if (streamVerifier != null) {
                         when (
@@ -327,15 +333,17 @@ class StreamOrchestrator(
                         preferredAudioLanguage = preferredAudioLanguage,
                         expectedDurationSeconds = expectedDurationSeconds,
                         nowMs = now,
+                        maxHeightCap = activeMaxHeightCap,
                     )
                 ) {
                     is ParallelProbeOutcome.VerifiedPool -> {
                         val winner = chosenOutcome.rankedWinners.first()
+                        val cappedWinnerPlayback = applyHeightCapToPlayback(winner.playback, activeMaxHeightCap)
                         val adapted = finalizeWinningPlayback(
                             provider = winner.provider,
-                            playback = winner.playback,
+                            playback = cappedWinnerPlayback,
                             verifiedBackups = buildVerifiedBackupList(
-                                primaryUrl = winner.playback.streamUrl,
+                                primaryUrl = cappedWinnerPlayback.streamUrl,
                                 winners = chosenOutcome.rankedWinners,
                             ),
                             preferredAudioLanguage = preferredAudioLanguage,
@@ -346,6 +354,7 @@ class StreamOrchestrator(
                             seasonNumber = safeSeason,
                             episodeNumber = safeEpisode,
                             now = now,
+                            maxHeightCap = activeMaxHeightCap,
                         )
                         return@withContext PlaybackResolutionResult.Success(adapted)
                     }
@@ -390,17 +399,19 @@ class StreamOrchestrator(
                     preferredAudioLanguage = preferredAudioLanguage,
                     expectedDurationSeconds = expectedDurationSeconds,
                     nowMs = now,
+                    maxHeightCap = activeMaxHeightCap,
                 )
             ) {
                 is ParallelProbeOutcome.VerifiedPool -> {
                     val winner = outcome.rankedWinners.first()
+                    val cappedWinnerPlayback = applyHeightCapToPlayback(winner.playback, activeMaxHeightCap)
                     val backups = buildVerifiedBackupList(
-                        primaryUrl = winner.playback.streamUrl,
+                        primaryUrl = cappedWinnerPlayback.streamUrl,
                         winners = outcome.rankedWinners,
                     )
                     val adapted = finalizeWinningPlayback(
                         provider = winner.provider,
-                        playback = winner.playback,
+                        playback = cappedWinnerPlayback,
                         verifiedBackups = backups,
                         preferredAudioLanguage = preferredAudioLanguage,
                         serverIds = serverIds,
@@ -410,6 +421,7 @@ class StreamOrchestrator(
                         seasonNumber = safeSeason,
                         episodeNumber = safeEpisode,
                         now = now,
+                        maxHeightCap = activeMaxHeightCap,
                     )
                     return@withContext PlaybackResolutionResult.Success(adapted)
                 }
@@ -451,6 +463,7 @@ class StreamOrchestrator(
         preferredAudioLanguage: AudioLanguagePreference,
         expectedDurationSeconds: Long?,
         nowMs: Long,
+        maxHeightCap: Int? = null,
     ): ParallelProbeOutcome {
         if (candidates.isEmpty()) {
             return ParallelProbeOutcome.AllFailed(PlaybackErrorReason.NO_PLAYABLE_STREAM)
@@ -514,7 +527,7 @@ class StreamOrchestrator(
                     }.thenByDescending {
                         if (it.ewmaScore >= 0.45) 1 else 0
                     }.thenByDescending {
-                        resolutionScoreForPlayback(it.playback)
+                        resolutionScoreForPlayback(it.playback, maxHeightCap)
                     }.thenBy {
                         val ewmaBonusMs = ((it.ewmaScore - 0.5) * 400.0).toLong()
                         (it.totalLatencyMs - ewmaBonusMs).coerceAtLeast(1L)
@@ -580,14 +593,57 @@ class StreamOrchestrator(
         return 0
     }
 
-    private fun resolutionScoreForPlayback(playback: ResolvedPlayback): Int {
-        val maxHeight = playback.availableQualities.mapNotNull { it.resolutionHeight }.maxOrNull() ?: 0
+    private fun resolutionScoreForPlayback(
+        playback: ResolvedPlayback,
+        maxHeightCap: Int? = null,
+    ): Int {
+        val heights = playback.availableQualities.mapNotNull { it.resolutionHeight }
+        if (maxHeightCap != null && maxHeightCap > 0) {
+            val withinCap = heights.filter { it <= maxHeightCap }.maxOrNull()
+            if (withinCap != null) {
+                // Strongly prefer streams that offer an explicit variant at or below the Mobile Data Saver cap
+                return 100 + withinCap
+            }
+            val minAvailable = heights.minOrNull() ?: return 50
+            // Penalize candidates whose lowest resolution exceeds the cap
+            return (50 - (minAvailable - maxHeightCap).coerceAtMost(49)).coerceAtLeast(1)
+        }
+        val maxHeight = heights.maxOrNull() ?: 0
         return when {
             maxHeight >= 1080 -> 3
             maxHeight >= 720 -> 2
             maxHeight >= 480 -> 1
             else -> 0
         }
+    }
+
+    internal fun applyHeightCapToPlayback(
+        playback: ResolvedPlayback,
+        maxHeightCap: Int?,
+    ): ResolvedPlayback {
+        if (maxHeightCap == null || maxHeightCap <= 0) return playback
+        val cappedOption = playback.availableQualities
+            .filter { (it.resolutionHeight ?: Int.MAX_VALUE) <= maxHeightCap }
+            .maxByOrNull { it.resolutionHeight ?: 0 }
+            ?: return playback
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(cappedOption.streamUrl) ?: return playback
+        if (safeUrl == playback.streamUrl) return playback
+        val effectiveHeaders = if (cappedOption.effectiveHeadersMap().isNotEmpty()) {
+            cappedOption.headers
+        } else {
+            playback.headers
+        }
+        val effectiveMap = if (cappedOption.effectiveHeadersMap().isNotEmpty()) {
+            cappedOption.effectiveHeadersMap()
+        } else {
+            playback.effectiveHeadersMap()
+        }
+        return playback.copy(
+            streamUrl = safeUrl,
+            mimeType = cappedOption.mimeType.ifBlank { playback.mimeType },
+            headers = effectiveHeaders,
+            requestHeaders = effectiveMap,
+        )
     }
 
     private suspend fun invokeAndVerifyProvider(
@@ -854,6 +910,7 @@ class StreamOrchestrator(
         seasonNumber: Int,
         episodeNumber: Int,
         now: Long,
+        maxHeightCap: Int? = null,
     ): ResolvedPlayback {
         val resolvedProviderId = playback.providerId ?: provider.providerId
         val rankedQualities = mirrorHealthScorer.orderQualityMirrors(
@@ -861,7 +918,18 @@ class StreamOrchestrator(
             fallbackProviderId = resolvedProviderId,
             nowMs = now,
         )
-        val bestQuality = if (streamVerifier == null) rankedQualities.firstOrNull() else null
+        val bestQuality = if (streamVerifier == null) {
+            if (maxHeightCap != null && maxHeightCap > 0) {
+                rankedQualities
+                    .filter { (it.resolutionHeight ?: Int.MAX_VALUE) <= maxHeightCap }
+                    .maxByOrNull { it.resolutionHeight ?: 0 }
+                    ?: rankedQualities.firstOrNull()
+            } else {
+                rankedQualities.firstOrNull()
+            }
+        } else {
+            null
+        }
         val withBestMirror = if (bestQuality != null && bestQuality.streamUrl != playback.streamUrl) {
             val bestHeaders = if (bestQuality.effectiveHeadersMap().isNotEmpty()) bestQuality.headers else playback.headers
             val bestHeadersMap = if (bestQuality.effectiveHeadersMap().isNotEmpty()) {
@@ -887,9 +955,12 @@ class StreamOrchestrator(
                 verifiedBackups = verifiedBackups.filterNot { it.streamUrl == playback.streamUrl },
             )
         }
-        val adapted = applyPreferredAudioVariant(
-            playback = withBestMirror,
-            preferredAudioLanguage = preferredAudioLanguage,
+        val adapted = applyHeightCapToPlayback(
+            playback = applyPreferredAudioVariant(
+                playback = withBestMirror,
+                preferredAudioLanguage = preferredAudioLanguage,
+            ),
+            maxHeightCap = maxHeightCap,
         )
         cacheResolvedPlayback(
             cacheKey = cacheKey,

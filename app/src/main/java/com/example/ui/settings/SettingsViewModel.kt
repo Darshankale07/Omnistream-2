@@ -8,8 +8,12 @@ import com.example.anime.data.remote.config.ProviderConfigSource
 import com.example.anime.data.remote.provider.AnivexaStreamProvider
 import com.example.anime.data.remote.provider.MiruroStreamProvider
 import com.example.anime.domain.model.ProviderHealthResult
+import com.example.core.ApkInstallLaunchResult
 import com.example.core.AppContainer
+import com.example.core.AppUpdateInfo
+import com.example.core.AppUpdateUiState
 import com.example.core.DebridServiceType
+import com.example.core.MobileDataSaverPolicy
 import com.example.core.SecureSettingsStore
 import com.example.core.TraktDeviceCodeSession
 import com.example.core.TraktTokenPollResult
@@ -75,6 +79,9 @@ data class SettingsUiState(
     val autoplayNextEpisode: Boolean = true,
     val skipIntroEnabled: Boolean = true,
     val autoSkipIntrosAndRecaps: Boolean = false,
+    val mobileDataSaverEnabled: Boolean = false,
+    val mobileDataSaverMaxQuality: Int = MobileDataSaverPolicy.DEFAULT_CAP_HEIGHT,
+    val appUpdateState: AppUpdateUiState = AppUpdateUiState.Idle,
     val watchRegion: String = SecureSettingsStore.DEFAULT_WATCH_REGION,
     val defaultVideoQuality: String = "Auto",
     val amoledPureBlack: Boolean = false,
@@ -192,8 +199,21 @@ class SettingsViewModel(
         container.settingsStore.autoplayNextEpisode,
         container.settingsStore.skipIntroEnabled,
         container.settingsStore.autoSkipIntrosAndRecaps,
-    ) { subStyle, autoplayNext, skipIntro, autoSkip ->
-        PlaybackSubPrefsSnapshot(subStyle, autoplayNext, skipIntro, autoSkip)
+        combine(
+            container.settingsStore.mobileDataSaverEnabled,
+            container.settingsStore.mobileDataSaverMaxQuality,
+            container.appUpdateRepository.state,
+        ) { saverEnabled, saverCap, updateState -> Triple(saverEnabled, saverCap, updateState) },
+    ) { subStyle, autoplayNext, skipIntro, autoSkip, (saverEnabled, saverCap, updateState) ->
+        PlaybackSubPrefsSnapshot(
+            subtitleStyle = subStyle,
+            autoplayNext = autoplayNext,
+            skipIntro = skipIntro,
+            autoSkipIntrosAndRecaps = autoSkip,
+            mobileDataSaverEnabled = saverEnabled,
+            mobileDataSaverMaxQuality = saverCap,
+            appUpdateState = updateState,
+        )
     }
 
     private val consumerPrefsFlow = combine(
@@ -242,6 +262,9 @@ class SettingsViewModel(
             autoplayNextEpisode = playbackSub.autoplayNext,
             skipIntroEnabled = playbackSub.skipIntro,
             autoSkipIntrosAndRecaps = playbackSub.autoSkipIntrosAndRecaps,
+            mobileDataSaverEnabled = playbackSub.mobileDataSaverEnabled,
+            mobileDataSaverMaxQuality = playbackSub.mobileDataSaverMaxQuality,
+            appUpdateState = playbackSub.appUpdateState,
             watchRegion = prefs.region,
             defaultVideoQuality = consumer.quality,
             amoledPureBlack = consumer.amoled,
@@ -294,6 +317,44 @@ class SettingsViewModel(
 
     fun setAutoSkipIntrosAndRecaps(enabled: Boolean) {
         viewModelScope.launch { container.settingsStore.setAutoSkipIntrosAndRecaps(enabled) }
+    }
+
+    fun setMobileDataSaverEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.settingsStore.setMobileDataSaverEnabled(enabled) }
+    }
+
+    fun setMobileDataSaverMaxQuality(maxHeight: Int) {
+        viewModelScope.launch { container.settingsStore.setMobileDataSaverMaxQuality(maxHeight) }
+    }
+
+    fun checkForAppUpdates(onMessage: (String) -> Unit) {
+        viewModelScope.launch {
+            when (val res = container.appUpdateRepository.checkForUpdate(force = true)) {
+                is AppUpdateUiState.Available -> onMessage("Update available: ${res.update.tagName}")
+                is AppUpdateUiState.UpToDate -> onMessage("You are on the latest version (v${res.currentVersion}).")
+                is AppUpdateUiState.Error -> onMessage(res.message)
+                else -> Unit
+            }
+        }
+    }
+
+    fun downloadAppUpdate(info: AppUpdateInfo, onMessage: (String) -> Unit) {
+        viewModelScope.launch {
+            when (val res = container.appUpdateRepository.downloadUpdateApk(info)) {
+                is AppUpdateUiState.ReadyToInstall -> installAppUpdate(res.apkFile, onMessage)
+                is AppUpdateUiState.Error -> onMessage(res.message)
+                else -> Unit
+            }
+        }
+    }
+
+    fun installAppUpdate(apkFile: java.io.File, onMessage: (String) -> Unit) {
+        when (val res = container.appUpdateRepository.installDownloadedApk(apkFile)) {
+            ApkInstallLaunchResult.InstallerLaunched -> onMessage("Opening Android installer…")
+            ApkInstallLaunchResult.NeedsUnknownSourcesPermission ->
+                onMessage("Allow \"Install unknown apps\" for OmniStream, then tap Install APK.")
+            is ApkInstallLaunchResult.Failed -> onMessage(res.reason)
+        }
     }
 
     fun setSubtitleSize(size: SubtitleSizeOption) {
@@ -508,7 +569,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             container.settingsBackupManager.importFromUri(uri)
                 .onSuccess { summary ->
-                    onMessage("Restored ${summary.restoredWatchlistCount} watchlist titles and preferences.")
+                    onMessage(summary.toUserMessage())
                 }
                 .onFailure { err -> onMessage(err.message ?: "Backup restore failed.") }
         }
@@ -779,6 +840,9 @@ class SettingsViewModel(
         val autoplayNext: Boolean,
         val skipIntro: Boolean,
         val autoSkipIntrosAndRecaps: Boolean,
+        val mobileDataSaverEnabled: Boolean,
+        val mobileDataSaverMaxQuality: Int,
+        val appUpdateState: AppUpdateUiState,
     )
 
     private data class ExtendedAdvancedSnapshot(

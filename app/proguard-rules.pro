@@ -154,3 +154,25 @@
 -keep class com.example.ui.player.NextEpisodePreloadCache { *; }
 -keep class com.example.ui.player.PreResolvedEpisodeEntry { *; }
 
+# Keep GitHub Releases In-App Updater DTOs, Backup/Restore models, Mobile Data Saver, and PiP Action bus
+-keep class com.example.core.GitHubReleaseDto { *; }
+-keep class com.example.core.GitHubReleaseAssetDto { *; }
+-keep class com.example.core.AppUpdateInfo { *; }
+-keep class com.example.core.AppUpdateUiState { *; }
+-keep class com.example.core.AppUpdateUiState$** { *; }
+-keep class com.example.core.AppUpdateRepository { *; }
+-keep class com.example.core.SemverComparator { *; }
+-keep class com.example.core.ApkInstallerHelper { *; }
+-keep class com.example.core.ApkInstallLaunchResult { *; }
+-keep class com.example.core.ApkInstallLaunchResult$** { *; }
+-keep class com.example.core.SettingsBackupManager { *; }
+-keep class com.example.core.BackupRestoreSummary { *; }
+-keep class com.example.core.MobileDataSaverPolicy { *; }
+-keep class com.example.core.NetworkMeteredSnapshot { *; }
+-keep class com.example.ui.player.PipActionController { *; }
+-keepclassmembers enum com.example.ui.player.PipRemoteCommand {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+

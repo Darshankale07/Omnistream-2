@@ -65,7 +65,10 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
 import com.example.anime.domain.model.ProviderHealthStatus
+import com.example.core.AppUpdateInfo
+import com.example.core.AppUpdateUiState
 import com.example.core.DebridServiceType
+import com.example.core.MobileDataSaverPolicy
 import com.example.data.download.formatBytes
 import com.example.data.remote.DohProviderOption
 import com.example.domain.model.AudioLanguagePreference
@@ -73,6 +76,7 @@ import com.example.domain.model.SubtitleLanguagePreference
 import com.example.ui.components.MidnightGlassSurface
 import com.example.ui.components.MidnightGradientProgressBar
 import com.example.ui.components.OmniStreamLogoMark
+import com.example.ui.components.SettingsAppUpdateCard
 import com.example.ui.player.SubtitleBgOpacityOption
 import com.example.ui.player.SubtitleColorOption
 import com.example.ui.player.SubtitleSizeOption
@@ -101,6 +105,8 @@ internal fun PlaybackAndSubtitlesSubScreen(
     onToggleAutoplayNext: (Boolean) -> Unit,
     onToggleSkipIntro: (Boolean) -> Unit,
     onToggleAutoSkipIntrosAndRecaps: (Boolean) -> Unit = {},
+    onToggleMobileDataSaver: (Boolean) -> Unit = {},
+    onSelectMobileDataSaverCap: (Int) -> Unit = {},
 ) {
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -121,6 +127,41 @@ internal fun PlaybackAndSubtitlesSubScreen(
                             selected = state.defaultVideoQuality == option,
                             onClick = { onSelectQuality(option) },
                         )
+                    }
+                }
+            }
+        }
+
+        item(key = "playback_mobile_data_saver") {
+            SettingsGlassCard(title = "Mobile Data Saver") {
+                SettingsToggleRow(
+                    title = stringResource(R.string.settings_mobile_data_saver),
+                    subtitle = stringResource(R.string.settings_mobile_data_saver_desc),
+                    checked = state.mobileDataSaverEnabled,
+                    onCheckedChange = onToggleMobileDataSaver,
+                    switchTestTag = "settings_mobile_data_saver_switch",
+                )
+                if (state.mobileDataSaverEnabled) {
+                    HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+                    Text(
+                        text = stringResource(R.string.settings_mobile_data_saver_cap_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            MobileDataSaverPolicy.CAP_480P to "480p (Default)",
+                            MobileDataSaverPolicy.CAP_720P to "720p HD",
+                        ).forEach { (heightCap, label) ->
+                            MidnightFilterChip(
+                                label = label,
+                                selected = state.mobileDataSaverMaxQuality == heightCap,
+                                onClick = { onSelectMobileDataSaverCap(heightCap) },
+                            )
+                        }
                     }
                 }
             }
@@ -556,10 +597,24 @@ internal fun ContentPrivacySubScreen(
     onDisableWithPin: (String) -> Unit,
     onResetRecommendations: () -> Unit,
     onClearHistory: () -> Unit,
+    onExportBackupUri: (android.net.Uri) -> Unit = {},
+    onImportBackupUri: (android.net.Uri) -> Unit = {},
 ) {
     var pinInput by remember { mutableStateOf("") }
     var confirmClearHistory by remember { mutableStateOf(false) }
     var confirmResetRecommendations by remember { mutableStateOf(false) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri != null) onExportBackupUri(uri)
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) onImportBackupUri(uri)
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -568,6 +623,45 @@ internal fun ContentPrivacySubScreen(
             .fillMaxSize()
             .testTag("settings_sub_privacy"),
     ) {
+        item(key = "backup_restore_json") {
+            SettingsGlassCard(title = stringResource(R.string.settings_backup_restore_title)) {
+                Text(
+                    text = stringResource(R.string.settings_backup_restore_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+                Button(
+                    onClick = { exportBackupLauncher.launch("omnistream-backup.json") },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF6C5CE7),
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_export_backup_button"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_export_backup_btn),
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { importBackupLauncher.launch(arrayOf("application/json", "text/plain")) },
+                    border = BorderStroke(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.7f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_import_backup_button"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_import_backup_btn),
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
         item(key = "parental_pin") {
             SettingsGlassCard(
                 title = if (state.parentalLockEnabled) "Parental PIN Lock Active" else "Safe Content & Parental PIN",
@@ -740,7 +834,12 @@ internal fun ContentPrivacySubScreen(
 }
 
 @Composable
-internal fun AboutOmniStreamSubScreen() {
+internal fun AboutOmniStreamSubScreen(
+    updateState: AppUpdateUiState = AppUpdateUiState.Idle,
+    onCheckForUpdates: () -> Unit = {},
+    onUpdateNow: (AppUpdateInfo) -> Unit = {},
+    onInstallApk: (java.io.File) -> Unit = {},
+) {
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -779,6 +878,15 @@ internal fun AboutOmniStreamSubScreen() {
                     )
                 }
             }
+        }
+
+        item(key = "about_check_updates") {
+            SettingsAppUpdateCard(
+                updateState = updateState,
+                onCheckForUpdates = onCheckForUpdates,
+                onUpdateNow = onUpdateNow,
+                onInstallApk = onInstallApk,
+            )
         }
 
         item(key = "about_privacy") {

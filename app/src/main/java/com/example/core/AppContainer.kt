@@ -49,6 +49,7 @@ import com.example.data.repository.RecommendationRepository
 import com.example.domain.resolver.PlaybackResolver
 import com.example.ui.clips.ClipsRepository
 import com.example.ui.livetv.RadioBrowserRepository
+import com.example.ui.player.PipActionController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -269,6 +270,16 @@ class AppContainer(context: Context) {
         circuitBreaker = providerCircuitBreaker,
         mirrorHealthScorer = mirrorHealthScorer,
         streamVerifier = streamProbeVerifier,
+        maxVideoHeightCapProvider = {
+            val enabled = settingsStore.getMobileDataSaverEnabled()
+            val capHeight = settingsStore.getMobileDataSaverMaxQuality()
+            val isMetered = MobileDataSaverPolicy.inspectCurrentNetwork(appContext).isMeteredOrCellular
+            MobileDataSaverPolicy.resolveMaxVideoHeight(
+                dataSaverEnabled = enabled,
+                configuredCapHeight = capHeight,
+                isMeteredOrCellular = isMetered,
+            )
+        },
     )
 
     val playbackResolver: PlaybackResolver = PlaybackResolver(
@@ -478,10 +489,26 @@ class AppContainer(context: Context) {
         httpClient = networkModule.mediaHttpClient,
     )
 
+    val pipActionController: PipActionController = PipActionController()
+
+    val appUpdateRepository: AppUpdateRepository = AppUpdateRepository(
+        context = appContext,
+        httpClient = networkModule.mediaHttpClient,
+        moshi = networkModule.moshi,
+        settingsStore = settingsStore,
+    ).also { updater ->
+        appScope.launch {
+            runCatching { updater.checkForUpdate(force = false) }
+        }
+    }
+
     val settingsBackupManager: SettingsBackupManager = SettingsBackupManager(
         context = appContext,
         settingsStore = settingsStore,
         libraryRepository = libraryRepository,
+        playbackHistoryDao = database.playbackHistoryDao(),
+        episodeProgressDao = database.episodeProgressDao(),
+        contentReactionDao = database.contentReactionDao(),
     )
 
     val imageLoader: ImageLoader = ImageLoader.Builder(appContext)

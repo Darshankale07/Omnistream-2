@@ -497,4 +497,29 @@
     <string name="settings_custom_providers_url_label">Custom Providers URL (HTTPS)</string>
     <string name="settings_reset_to_default">Reset to Default</string>
     <string name="settings_refresh_providers">Refresh Providers</string>
+
+    <!-- In-App GitHub Releases Updater -->
+    <string name="update_banner_title">Update available • %1$s</string>
+    <string name="update_banner_action_now">Update Now</string>
+    <string name="update_banner_action_install">Install APK</string>
+    <string name="update_banner_action_permission">Allow Install</string>
+    <string name="update_banner_downloading">Downloading update… %1$d%%</string>
+    <string name="update_banner_dismiss_cd">Dismiss update banner</string>
+    <string name="settings_check_for_updates">Check for Updates</string>
+    <string name="settings_checking_updates">Checking GitHub Releases…</string>
+    <string name="settings_up_to_date">You are on the latest version (v%1$s)</string>
+
+    <!-- Backup & Restore (SAF JSON) -->
+    <string name="settings_backup_restore_title">Backup &amp; Restore</string>
+    <string name="settings_backup_restore_desc">Export or restore your Watch History, My List, episode progress, reactions, and playback/DoH preferences as a local JSON file. API keys, tokens, and PINs are never exported.</string>
+    <string name="settings_export_backup_btn">Export Backup (.json)</string>
+    <string name="settings_import_backup_btn">Import Backup (.json)</string>
+
+    <!-- Mobile Data Saver & Picture-in-Picture -->
+    <string name="settings_mobile_data_saver">Data Saver on Mobile Data</string>
+    <string name="settings_mobile_data_saver_desc">Cap streaming resolution on cellular/metered networks and automatically restore 1080p on Wi-Fi.</string>
+    <string name="settings_mobile_data_saver_cap_label">Mobile Data Resolution Cap</string>
+    <string name="pip_action_play">Play</string>
+    <string name="pip_action_pause">Pause</string>
+    <string name="pip_action_forward_10s">Forward 10s</string>
 </resources>

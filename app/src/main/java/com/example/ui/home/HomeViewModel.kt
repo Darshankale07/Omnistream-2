@@ -7,6 +7,10 @@ import com.example.anime.data.repository.AnimeRepository
 import com.example.anime.domain.model.AnimeCollectionEntry
 import com.example.anime.domain.model.AnimeFeedSection
 import com.example.anime.domain.model.AnimeItem
+import com.example.core.AppUpdateInfo
+import com.example.core.AppUpdateRepository
+import com.example.core.AppUpdateUiState
+import com.example.core.ApkInstallLaunchResult
 import com.example.core.FriendlyError
 import com.example.core.SecureSettingsStore
 import com.example.data.repository.CatalogRepository
@@ -139,7 +143,11 @@ class HomeViewModel(
     private val animeRepository: AnimeRepository,
     private val settingsStore: SecureSettingsStore,
     private val recommendationRepository: RecommendationRepository? = null,
+    private val appUpdateRepository: AppUpdateRepository? = null,
 ) : ViewModel() {
+
+    val updateState: StateFlow<AppUpdateUiState> =
+        appUpdateRepository?.state ?: MutableStateFlow(AppUpdateUiState.Idle)
 
     private val sectionStatus = MutableStateFlow(
         HomeSection.entries.associateWith { SectionNetworkStatus(isLoading = true) },
@@ -441,6 +449,26 @@ class HomeViewModel(
     fun onMediaItemOpened(item: MediaItem) {
         viewModelScope.launch {
             recommendationRepository?.recordCardDwell(item, dwellMs = 3_000L)
+        }
+    }
+
+    fun startAppUpdateDownload(info: AppUpdateInfo) {
+        val repo = appUpdateRepository ?: return
+        viewModelScope.launch {
+            val result = repo.downloadUpdateApk(info)
+            if (result is AppUpdateUiState.ReadyToInstall) {
+                repo.installDownloadedApk(result.apkFile)
+            }
+        }
+    }
+
+    fun installDownloadedUpdate(apkFile: java.io.File): ApkInstallLaunchResult? {
+        return appUpdateRepository?.installDownloadedApk(apkFile)
+    }
+
+    fun dismissUpdateBanner() {
+        viewModelScope.launch {
+            appUpdateRepository?.dismissBannerForCurrentUpdate()
         }
     }
 
@@ -763,6 +791,7 @@ class HomeViewModel(
         private val animeRepository: AnimeRepository,
         private val settingsStore: SecureSettingsStore,
         private val recommendationRepository: RecommendationRepository? = null,
+        private val appUpdateRepository: AppUpdateRepository? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -772,6 +801,7 @@ class HomeViewModel(
                 animeRepository = animeRepository,
                 settingsStore = settingsStore,
                 recommendationRepository = recommendationRepository,
+                appUpdateRepository = appUpdateRepository,
             ) as T
     }
 

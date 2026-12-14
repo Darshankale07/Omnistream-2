@@ -485,6 +485,7 @@ private fun OmniMainAppShell(
                             animeRepository = container.animeRepository,
                             settingsStore = container.settingsStore,
                             recommendationRepository = container.recommendationRepository,
+                            appUpdateRepository = container.appUpdateRepository,
                         ),
                     )
                     HomeScreen(
@@ -805,6 +806,7 @@ private fun OmniMainAppShell(
                             hostHeaderRulesProvider = { host ->
                                 container.remoteProviderConfigRepository.resolveHeaderRulesForHost(host)
                             },
+                            pipActionController = container.pipActionController,
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -905,6 +907,7 @@ private fun OmniMainAppShell(
                             hostHeaderRulesProvider = { host ->
                                 container.remoteProviderConfigRepository.resolveHeaderRulesForHost(host)
                             },
+                            pipActionController = container.pipActionController,
                             moshi = container.networkModule.moshi,
                         ),
                     )
@@ -958,6 +961,7 @@ private fun OmniMainAppShell(
                             hostHeaderRulesProvider = { host ->
                                 container.remoteProviderConfigRepository.resolveHeaderRulesForHost(host)
                             },
+                            pipActionController = container.pipActionController,
                             moshi = container.networkModule.moshi,
                         ),
                     )
