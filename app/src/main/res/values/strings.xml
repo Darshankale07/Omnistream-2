@@ -489,4 +489,7 @@
     <string name="provider_health_probing_title">Probing Streaming Providers…</string>
     <string name="provider_health_probing_subtitle">Testing Encrypted DNS, metadata catalogs, Stremio addons, and extractors.</string>
     <string name="provider_health_blocklist_title">Active Blocklist &amp; Stream Filters</string>
+    <string name="settings_custom_providers_url_label">Custom Providers URL (HTTPS)</string>
+    <string name="settings_reset_to_default">Reset to Default</string>
+    <string name="settings_refresh_providers">Refresh Providers</string>
 </resources>

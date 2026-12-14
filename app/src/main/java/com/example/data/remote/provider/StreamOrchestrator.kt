@@ -255,7 +255,7 @@ class StreamOrchestrator(
         val cacheKey = buildCacheKey(source, cleanId, safeSeason, safeEpisode)
 
         val configuredProviders = providersSupplier()
-            .filter { it.isConfigured() && !StreamContentFilter.isBlockedAddonHost(it.providerId) }
+            .filter { it.isConfigured() && !StreamContentFilter.isBlockedAddonEndpoint(it.providerId, null) }
             .distinctBy { it.providerId }
         val serverIds = configuredProviders.map { it.providerId }
 
@@ -263,7 +263,7 @@ class StreamOrchestrator(
             val cached = streamCacheDao.getByKey(cacheKey)
             if (cached != null && cached.expiresAt > now && !circuitBreaker.isCircuitOpen(cached.providerId)) {
                 val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(cached.streamUrl)
-                if (safeUrl != null && !StreamContentFilter.isBlockedAddonHost(safeUrl)) {
+                if (safeUrl != null && !StreamContentFilter.isBlockedAddonEndpoint(cached.providerId, safeUrl)) {
                     val restored = restoreFromCache(
                         cached = cached,
                         source = source,
@@ -456,10 +456,16 @@ class StreamOrchestrator(
             return ParallelProbeOutcome.AllFailed(PlaybackErrorReason.NO_PLAYABLE_STREAM)
         }
 
+        val effectiveTimeoutMs = if (perProviderTimeoutMs == DEFAULT_PER_PROVIDER_TIMEOUT_MS) {
+            StreamContentFilter.activeProbeTimeoutMs()
+        } else {
+            perProviderTimeoutMs
+        }
+
         return coroutineScope {
             val deferredResults = candidates.map { provider ->
                 async(Dispatchers.IO) {
-                    val timedOutcome = withTimeoutOrNull(perProviderTimeoutMs) {
+                    val timedOutcome = withTimeoutOrNull(effectiveTimeoutMs) {
                         invokeAndVerifyProvider(
                             provider = provider,
                             source = source,
@@ -524,7 +530,23 @@ class StreamOrchestrator(
         providerId: String,
         preferredAudioLanguage: AudioLanguagePreference,
     ): Int {
-        if (preferredAudioLanguage == AudioLanguagePreference.AUTO) return 0
+        if (preferredAudioLanguage == AudioLanguagePreference.AUTO) {
+            val dynamicLangs = StreamContentFilter.activePreferredAudioLanguages()
+            val allAudioTags = (
+                playback.audioLanguages +
+                    listOfNotNull(playback.standaloneAudioLanguage) +
+                    playback.availableAudioVariants.flatMap { listOfNotNull(it.languageCode, it.label, it.id) }
+                ).map { it.trim().lowercase() }
+            if (allAudioTags.isNotEmpty() && dynamicLangs.isNotEmpty()) {
+                val bestRank = dynamicLangs.indexOfFirst { pref ->
+                    allAudioTags.any { tag -> tag == pref || tag.contains(pref) }
+                }
+                if (bestRank >= 0) {
+                    return (dynamicLangs.size - bestRank).coerceAtLeast(1)
+                }
+            }
+            return 0
+        }
         if (playback.audioLanguages.any { lang ->
                 preferredAudioLanguage.matchesLanguage(lang) ||
                     (preferredAudioLanguage == AudioLanguagePreference.HINDI &&
@@ -608,23 +630,35 @@ class StreamOrchestrator(
         val safePrimaryUrl = UrlSecurity.sanitizeHttpsUrlOrNull(playback.streamUrl)
             ?: return provider to (null to PlaybackErrorReason.NON_HTTPS_STREAM)
 
-        if (StreamContentFilter.isBlockedAddonHost(safePrimaryUrl) ||
-            StreamContentFilter.hasBlockedStreamMetadata(playback.title, null, null) ||
+        val primaryQualityLabel = playback.availableQualities
+            .firstOrNull { it.streamUrl == safePrimaryUrl }
+            ?.label
+        if (StreamContentFilter.isBlockedAddonEndpoint(provider.providerId, safePrimaryUrl) ||
+            StreamContentFilter.isBlockedAddonEndpoint(playback.providerId, safePrimaryUrl) ||
+            StreamContentFilter.hasBlockedStreamMetadata(playback.title, primaryQualityLabel, playback.providerId) ||
             StreamContentFilter.isPlaceholderDuration(
                 actualDurationSeconds = playback.durationSeconds,
                 expectedDurationSeconds = expectedDurationSeconds,
                 isLive = playback.isLive,
+                isMovie = !isSeries,
             )
         ) {
             return provider to (null to PlaybackErrorReason.NO_PLAYABLE_STREAM)
         }
 
+        val filteredAudioVariants = playback.availableAudioVariants.filterNot { variant ->
+            StreamContentFilter.isBlockedAddonHost(variant.streamUrl) ||
+                StreamContentFilter.hasBlockedStreamMetadata(variant.label, variant.id, null)
+        }
+        val filteredQualities = playback.availableQualities.filterNot { q ->
+            StreamContentFilter.isBlockedAddonHost(q.streamUrl) ||
+                StreamContentFilter.hasBlockedStreamMetadata(q.label, null, null)
+        }
+
         val verifier = streamVerifier
         if (verifier == null) {
             val elapsed = ((System.nanoTime() - startNano) / 1_000_000L).coerceAtLeast(1L)
-            val cleanedQualities = playback.availableQualities
-                .filterNot { StreamContentFilter.isBlockedAddonHost(it.streamUrl) }
-            val backups = cleanedQualities
+            val backups = filteredQualities
                 .filter { it.streamUrl != safePrimaryUrl }
                 .take(MAX_VERIFIED_BACKUPS)
                 .map { q ->
@@ -642,7 +676,11 @@ class StreamOrchestrator(
             return provider to (
                 VerifiedProviderCandidate(
                     provider = provider,
-                    playback = playback.copy(streamUrl = safePrimaryUrl, availableQualities = cleanedQualities),
+                    playback = playback.copy(
+                        streamUrl = safePrimaryUrl,
+                        availableQualities = filteredQualities,
+                        availableAudioVariants = filteredAudioVariants,
+                    ),
                     totalLatencyMs = elapsed,
                     ewmaScore = mirrorHealthScorer.effectiveHealthScore(provider.providerId, nowMs),
                     backupCandidates = backups,
@@ -666,13 +704,14 @@ class StreamOrchestrator(
                     mimeType = playback.mimeType,
                     headers = playback.headers,
                     headersMap = playback.effectiveHeadersMap(),
-                    label = playback.availableQualities.firstOrNull { it.streamUrl == safePrimaryUrl }?.label ?: "Auto",
+                    label = primaryQualityLabel ?: "Auto",
                 ),
             )
-            playback.availableQualities.forEach { q ->
+            filteredQualities.forEach { q ->
                 val qSafe = UrlSecurity.sanitizeHttpsUrlOrNull(q.streamUrl) ?: return@forEach
                 if (qSafe != safePrimaryUrl &&
                     !StreamContentFilter.isBlockedAddonHost(qSafe) &&
+                    !StreamContentFilter.hasBlockedStreamMetadata(q.label, null, null) &&
                     none { it.url == qSafe } &&
                     size < 3
                 ) {

@@ -842,6 +842,26 @@ internal fun AdvancedDeveloperSubScreen(
             .fillMaxSize()
             .testTag("settings_advanced_screen"),
     ) {
+        item(key = "adv_remote_providers_health") {
+            AdvancedRemoteProvidersAndHealthCard(
+                state = state,
+                onRefreshProviders = {
+                    viewModel.refreshRemoteProviderConfig { msg -> onToast(msg) }
+                },
+                onRunHealthPing = {
+                    viewModel.runProviderHealthCheck(forceRefreshConfig = false) { msg -> onToast(msg) }
+                },
+                onSaveCustomUrl = { rawUrl ->
+                    viewModel.saveProvidersConfigUrl(rawUrl) { _, msg -> onToast(msg) }
+                },
+                onResetToDefaultUrl = {
+                    viewModel.resetProvidersConfigUrl {
+                        onToast("Reset to default GitHub providers.json")
+                    }
+                },
+            )
+        }
+
         item(key = "adv_addons_m3u") {
             SettingsGlassCard(title = "Stremio Addons & M3U8 Playlists") {
                 OutlinedTextField(
@@ -1172,8 +1192,9 @@ internal fun AdvancedDeveloperSubScreen(
                         onClick = { viewModel.testAnivexaConnection(anivexaInput) },
                         modifier = Modifier.weight(1f),
                     ) {
-                        val label = when (state.anivexaTest.result?.statusReason) {
-                            ProviderHealthStatus.CONNECTED -> "Anivexa OK (${state.anivexaTest.result?.latencyMs}ms)"
+                        val result = state.anivexaTest.result
+                        val label = when (result?.statusReason) {
+                            ProviderHealthStatus.CONNECTED -> "Anivexa OK (${result.latencyMs}ms)"
                             null -> if (state.anivexaTest.isTesting) "Testing…" else "Test Anivexa"
                             else -> "Anivexa Offline"
                         }
@@ -1183,8 +1204,9 @@ internal fun AdvancedDeveloperSubScreen(
                         onClick = { viewModel.testMiruroConnection(miruroInput) },
                         modifier = Modifier.weight(1f),
                     ) {
-                        val label = when (state.miruroTest.result?.statusReason) {
-                            ProviderHealthStatus.CONNECTED -> "Miruro OK (${state.miruroTest.result?.latencyMs}ms)"
+                        val result = state.miruroTest.result
+                        val label = when (result?.statusReason) {
+                            ProviderHealthStatus.CONNECTED -> "Miruro OK (${result.latencyMs}ms)"
                             null -> if (state.miruroTest.isTesting) "Testing…" else "Test Miruro"
                             else -> "Miruro Offline"
                         }

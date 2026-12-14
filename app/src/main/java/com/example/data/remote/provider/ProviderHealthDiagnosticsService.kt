@@ -52,7 +52,23 @@ data class ProviderHealthCheckItem(
     val adapter: String? = null,
     val healthScore: Double? = null,
     val isUserAdded: Boolean = false,
-)
+    val isTimeout: Boolean = false,
+) {
+    val compactStatusBadge: String
+        get() = when (status) {
+            ProviderHealthItemStatus.HEALTHY,
+            ProviderHealthItemStatus.DEGRADED,
+            -> "OK"
+            ProviderHealthItemStatus.OFFLINE -> when {
+                isTimeout || detail.contains("Timed out", ignoreCase = true) -> "Timeout"
+                httpStatus != null -> httpStatus.toString()
+                else -> "Error"
+            }
+            ProviderHealthItemStatus.DISABLED -> "Disabled"
+            ProviderHealthItemStatus.NEEDS_DOMAIN -> "Needs Domain"
+            ProviderHealthItemStatus.BLOCKED -> "Blocked"
+        }
+}
 
 data class ProviderHealthReport(
     val configSource: ProviderConfigSource,
@@ -77,6 +93,12 @@ data class ProviderHealthReport(
 
     val blockedCount: Int
         get() = items.count { it.status == ProviderHealthItemStatus.BLOCKED }
+
+    val providerItems: List<ProviderHealthCheckItem>
+        get() = items.filter {
+            it.category == ProviderHealthCategory.STREMIO_ADDON ||
+                it.category == ProviderHealthCategory.ON_DEVICE_EXTRACTOR
+        }
 }
 
 /**
@@ -463,19 +485,21 @@ class ProviderHealthDiagnosticsService(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                val timedOut = e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException
                 ProviderHealthCheckItem(
                     id = id,
                     name = name,
                     category = category,
                     status = ProviderHealthItemStatus.OFFLINE,
                     url = url,
-                    detail = e.message?.take(80) ?: "Unreachable",
+                    detail = if (timedOut) "Timed out after ${timeoutMs}ms" else e.message?.take(80) ?: "Unreachable",
                     roles = roles,
                     types = types,
                     languages = languages,
                     priority = priority,
                     adapter = adapter,
                     healthScore = score,
+                    isTimeout = timedOut,
                 )
             }
         } ?: ProviderHealthCheckItem(
@@ -491,6 +515,7 @@ class ProviderHealthDiagnosticsService(
             priority = priority,
             adapter = adapter,
             healthScore = score,
+            isTimeout = true,
         )
     }
 
@@ -656,19 +681,21 @@ class ProviderHealthDiagnosticsService(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
+                val timedOut = e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException
                 ProviderHealthCheckItem(
                     id = id,
                     name = name,
                     category = category,
                     status = ProviderHealthItemStatus.OFFLINE,
                     url = url,
-                    detail = e.message?.take(80) ?: "Unreachable",
+                    detail = if (timedOut) "Timed out after ${timeoutMs}ms" else e.message?.take(80) ?: "Unreachable",
                     roles = roles,
                     types = types,
                     languages = languages,
                     priority = priority,
                     healthScore = score,
                     isUserAdded = isUserAdded,
+                    isTimeout = timedOut,
                 )
             }
         } ?: ProviderHealthCheckItem(
@@ -684,6 +711,7 @@ class ProviderHealthDiagnosticsService(
             priority = priority,
             healthScore = score,
             isUserAdded = isUserAdded,
+            isTimeout = true,
         )
     }
 

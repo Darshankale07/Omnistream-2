@@ -617,3 +617,202 @@ private fun formatSyncTimestamp(epochMs: Long): String {
         SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date(epochMs))
     }.getOrDefault("Synced")
 }
+
+@Composable
+internal fun AdvancedRemoteProvidersAndHealthCard(
+    state: SettingsUiState,
+    onRefreshProviders: () -> Unit,
+    onRunHealthPing: () -> Unit,
+    onSaveCustomUrl: (String) -> Unit,
+    onResetToDefaultUrl: () -> Unit,
+) {
+    val health = state.providerHealth
+    var customUrlInput by remember(health.providersConfigUrlOverride) {
+        mutableStateOf(health.providersConfigUrlOverride)
+    }
+
+    SettingsGlassCard(title = stringResource(R.string.provider_health_remote_config_title)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Last sync: ${formatSyncTimestamp(health.lastSyncedAtMs)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+                modifier = Modifier.weight(1f),
+            )
+            ConfigSourcePill(source = health.configSource)
+        }
+
+        if (health.activeProvidersConfigUrl.isNotBlank()) {
+            Text(
+                text = health.activeProvidersConfigUrl,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        OutlinedTextField(
+            value = customUrlInput,
+            onValueChange = { customUrlInput = it },
+            label = { Text(stringResource(R.string.settings_custom_providers_url_label)) },
+            placeholder = { Text("https://raw.githubusercontent.com/Darshankale07/Omnistream-2/main/providers.json") },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("advanced_custom_providers_url_input"),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = { onSaveCustomUrl(customUrlInput) },
+                enabled = !health.isRefreshingConfig,
+                colors = ButtonDefaults.buttonColors(containerColor = BrandElectricBlue, contentColor = Color.White),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("advanced_save_providers_url_button"),
+            ) {
+                Text(stringResource(R.string.provider_health_save_url), fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+                onClick = {
+                    customUrlInput = ""
+                    onResetToDefaultUrl()
+                },
+                enabled = !health.isRefreshingConfig,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("advanced_reset_providers_url_button"),
+            ) {
+                Text(stringResource(R.string.settings_reset_to_default), color = TextSecondary)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onRefreshProviders,
+                enabled = !health.isRefreshingConfig && !health.isRunningCheck,
+                colors = ButtonDefaults.buttonColors(containerColor = BrandVividViolet, contentColor = Color.White),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("advanced_refresh_providers_button"),
+            ) {
+                if (health.isRefreshingConfig) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.provider_health_syncing))
+                } else {
+                    Text(stringResource(R.string.settings_refresh_providers), fontWeight = FontWeight.Bold)
+                }
+            }
+            OutlinedButton(
+                onClick = onRunHealthPing,
+                enabled = !health.isRunningCheck,
+                border = BorderStroke(1.dp, BrandElectricBlue.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("advanced_ping_providers_button"),
+            ) {
+                if (health.isRunningCheck) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BrandElectricBlue)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.provider_health_checking), color = TextPrimary)
+                } else {
+                    Text(stringResource(R.string.more_row_provider_health), color = TextPrimary)
+                }
+            }
+        }
+
+        val providerItems = health.report?.providerItems.orEmpty()
+        if (providerItems.isNotEmpty()) {
+            HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+            Text(
+                text = stringResource(R.string.more_row_provider_health),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+            )
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("advanced_provider_health_list"),
+            ) {
+                providerItems.forEach { item ->
+                    CompactProviderHealthRow(item = item)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactProviderHealthRow(item: ProviderHealthCheckItem) {
+    val badgeColor = when (item.status) {
+        ProviderHealthItemStatus.HEALTHY -> StatusHealthyColor
+        ProviderHealthItemStatus.DEGRADED -> StatusDegradedColor
+        ProviderHealthItemStatus.OFFLINE -> StatusOfflineColor
+        ProviderHealthItemStatus.NEEDS_DOMAIN -> StatusNeedsDomainColor
+        ProviderHealthItemStatus.DISABLED -> StatusDisabledColor
+        ProviderHealthItemStatus.BLOCKED -> StatusBlockedColor
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("compact_health_row_${item.id}"),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val latencyText = item.latencyMs?.let { "${it}ms" } ?: item.detail
+            Text(
+                text = latencyText,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = badgeColor.copy(alpha = 0.16f),
+            border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
+        ) {
+            val badgeLabel = if (item.compactStatusBadge == "OK" && item.latencyMs != null) {
+                "OK • ${item.latencyMs}ms"
+            } else {
+                item.compactStatusBadge
+            }
+            Text(
+                text = badgeLabel,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = badgeColor,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+    }
+}
+

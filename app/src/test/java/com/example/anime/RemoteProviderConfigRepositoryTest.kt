@@ -30,7 +30,7 @@ class RemoteProviderConfigRepositoryTest {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
 
     @Test
-    fun `fetches remote JSON config caches for 6 hours in DataStore and refreshes after TTL`() = runTest {
+    fun `fetches remote JSON config caches for 15 minutes in memory and DataStore and refreshes after TTL`() = runTest {
         var nowMs = 10_000_000L
         var fetchCount = 0
         var activeRemoteAnivexa = "https://remote-v1.anivexa.example"
@@ -69,21 +69,21 @@ class RemoteProviderConfigRepositoryTest {
             clock = { nowMs },
         )
 
-        // 1. Initial refresh fetches from network and populates DataStore
+        // 1. Initial refresh fetches from network and populates memory + DataStore
         val first = repo.refreshIfStale()
         assertEquals(ProviderConfigSource.REMOTE_CONFIG, first.source)
         assertEquals("https://remote-v1.anivexa.example", first.primaryBaseUrl)
         assertEquals("https://remote-v1.miruro.example", first.fallbackBaseUrl)
         assertEquals(1, fetchCount)
 
-        // 2. Call 2 hours later returns cached DataStore URLs with zero network hits
-        nowMs += 2L * 60L * 60L * 1000L
+        // 2. Call 10 minutes later returns cached URLs with zero network hits
+        nowMs += 10L * 60L * 1000L
         assertEquals("https://remote-v1.anivexa.example", repo.getPrimaryAnivexaBaseUrl())
         assertEquals("https://remote-v1.miruro.example", repo.getFallbackMiruroBaseUrl())
         assertEquals(1, fetchCount)
 
-        // 3. After 6-hour TTL expires, silently refreshes from remote manifest
-        nowMs += 5L * 60L * 60L * 1000L
+        // 3. After 15-minute TTL expires, silently refreshes from remote manifest
+        nowMs += 6L * 60L * 1000L
         activeRemoteAnivexa = "https://remote-v2.anivexa.example"
         val refreshed = repo.refreshIfStale()
         assertEquals("https://remote-v2.anivexa.example", refreshed.primaryBaseUrl)

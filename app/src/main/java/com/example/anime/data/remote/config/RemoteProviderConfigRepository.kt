@@ -50,13 +50,13 @@ data class ResolvedDnsPreset(
 data class ResolvedMetadataEndpoints(
     val cinemetaManifest: String = "https://v3-cinemeta.strem.io/manifest.json",
     val animeKitsuManifest: String = "https://anime-kitsu.strem.fun/manifest.json",
-    val animeIdMapUrl: String = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json",
+    val animeIdMapUrl: String = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json",
     val aniListGraphQl: String = "https://graphql.anilist.co",
 )
 
 data class ResolvedFilterRules(
     val blockedAddonIds: List<String> = listOf("penguplay", "notorrent"),
-    val blockedHostKeywords: List<String> = listOf("pengu.uk", "penguplay", "notorrent", "notorrent2.workers.dev"),
+    val blockedHostKeywords: List<String> = listOf("pengu.uk", "penguplay", "notorrent"),
     val blockedTitleKeywords: List<String> = listOf(
         "sign in",
         "login required",
@@ -250,6 +250,8 @@ data class RemoteProviderConfigDto(
     val enrichmentProxy: RemoteProviderEndpointDto? = null,
 )
 
+typealias ProviderConfigRepository = RemoteProviderConfigRepository
+
 /**
  * On-device remote `providers.json` configuration manager.
  *
@@ -259,7 +261,8 @@ data class RemoteProviderConfigDto(
  *
  * Resolution priority:
  * 1. Optional Developer Overrides configured under Settings -> Advanced / Provider Health
- * 2. Remote HTTPS `providers.json` fetched from GitHub (or custom URL override) and cached in DataStore (6h TTL)
+ * 2. Remote HTTPS `providers.json` fetched from GitHub (or custom URL override) using `ETag` /
+ *    `If-None-Match` (`304 Not Modified`) with a 15-minute in-memory + DataStore cache
  * 3. Bundled offline `app/src/main/assets/providers.json` fallback
  * 4. Compiled HTTPS fallback defaults (zero Render backend dependency)
  */
@@ -326,7 +329,28 @@ class RemoteProviderConfigRepository(
         runCatching { configAdapter.fromJson(raw) }.getOrNull()
     }
 
+    private data class MemoryCachedConfig(
+        val config: ResolvedProviderConfig,
+        val cachedAtMs: Long,
+        val effectiveUrl: String,
+    )
+
+    private sealed interface RemoteFetchResult {
+        data class Updated(
+            val dto: RemoteProviderConfigDto,
+            val rawJson: String,
+            val etag: String?,
+        ) : RemoteFetchResult
+
+        data class NotModified(
+            val etag: String?,
+        ) : RemoteFetchResult
+
+        data object Failed : RemoteFetchResult
+    }
+
     private val latestHeaderRulesRef = AtomicReference<List<ProviderHeaderRule>>(DEFAULT_HEADER_RULES)
+    private val inMemoryCacheRef = AtomicReference<MemoryCachedConfig?>(null)
 
     init {
         // Hydrate blocklist, filter rules, and header rules from bundled assets immediately at startup.
@@ -358,27 +382,71 @@ class RemoteProviderConfigRepository(
     suspend fun refreshIfStale(forceRefresh: Boolean = false): ResolvedProviderConfig =
         withContext(Dispatchers.IO) {
             val now = clock()
+            val effectiveUrl = getActiveConfigUrl()
+
+            // 1. Check 15-minute in-memory cache first when not force-refreshing (only when no live dev override changed)
+            if (!forceRefresh) {
+                val mem = inMemoryCacheRef.get()
+                if (mem != null &&
+                    mem.effectiveUrl == effectiveUrl &&
+                    (now - mem.cachedAtMs) in 0 until cacheTtlMs &&
+                    !hasAnyDeveloperOverride()
+                ) {
+                    return@withContext mem.config
+                }
+            }
+
             val prefs = dataStore.data.first()
             val fetchedAt = prefs[KEY_FETCHED_AT_MS] ?: 0L
-            val hasFreshCache = hasAnyCachedValue(prefs) && (now - fetchedAt) in 0 until cacheTtlMs
+            val cachedUrl = prefs[KEY_REMOTE_CONFIG_URL_USED]
+            val sameUrl = cachedUrl.isNullOrBlank() || cachedUrl.equals(effectiveUrl, ignoreCase = true)
+            val hasFreshDiskCache = hasAnyCachedValue(prefs) && sameUrl && (now - fetchedAt) in 0 until cacheTtlMs
 
-            if (!forceRefresh && hasFreshCache) {
-                return@withContext resolveEffectiveConfig(prefs)
+            if (!forceRefresh && hasFreshDiskCache) {
+                val resolved = resolveEffectiveConfig(prefs)
+                inMemoryCacheRef.set(MemoryCachedConfig(resolved, fetchedAt, effectiveUrl))
+                return@withContext resolved
             }
 
-            val effectiveUrl = getActiveConfigUrl()
-            val fetchedPair = fetchRemoteConfigFromNetwork(effectiveUrl)
-            if (fetchedPair != null) {
-                persistRemoteConfig(fetchedPair.first, fetchedPair.second, effectiveUrl, now)
+            val savedEtag = if (sameUrl) prefs[KEY_REMOTE_CONFIG_ETAG]?.takeIf { it.isNotBlank() } else null
+            when (val fetchResult = fetchRemoteConfigFromNetwork(effectiveUrl, savedEtag)) {
+                is RemoteFetchResult.Updated -> {
+                    persistRemoteConfig(
+                        fetched = fetchResult.dto,
+                        rawJson = fetchResult.rawJson,
+                        fetchedFromUrl = effectiveUrl,
+                        etag = fetchResult.etag,
+                        now = now,
+                    )
+                }
+                is RemoteFetchResult.NotModified -> {
+                    dataStore.edit { mutable ->
+                        mutable[KEY_FETCHED_AT_MS] = now
+                        fetchResult.etag?.takeIf { it.isNotBlank() }?.let { mutable[KEY_REMOTE_CONFIG_ETAG] = it }
+                    }
+                }
+                RemoteFetchResult.Failed -> {
+                    // Keep existing DataStore cache or fall back to bundled assets/providers.json
+                }
             }
 
-            resolveEffectiveConfig(dataStore.data.first())
+            val resolved = resolveEffectiveConfig(dataStore.data.first())
+            inMemoryCacheRef.set(MemoryCachedConfig(resolved, now, effectiveUrl))
+            resolved
         }
 
     suspend fun getResolvedConfig(): ResolvedProviderConfig = withContext(Dispatchers.IO) {
         val prefs = dataStore.data.first()
         resolveEffectiveConfig(prefs)
     }
+
+    private suspend fun hasAnyDeveloperOverride(): Boolean =
+        UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerAnivexaOverride()) != null ||
+            UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerMiruroOverride()) != null ||
+            UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerTmdbProxyOverride()) != null ||
+            UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerMoviesAndTvOverride()) != null ||
+            UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerEnrichmentProxyOverride()) != null ||
+            developerStremioAddonsProvider().isNotEmpty()
 
     suspend fun getPrimaryAnivexaBaseUrl(): String {
         val devOverride = UrlSecurity.sanitizeHttpsUrlOrNull(developerAnivexaOverride())?.trimEnd('/')
@@ -453,9 +521,11 @@ class RemoteProviderConfigRepository(
     }
 
     suspend fun clearCachedRemoteConfig() = withContext(Dispatchers.IO) {
+        inMemoryCacheRef.set(null)
         dataStore.edit { prefs ->
             prefs.remove(KEY_RAW_REMOTE_CONFIG_JSON)
             prefs.remove(KEY_REMOTE_CONFIG_URL_USED)
+            prefs.remove(KEY_REMOTE_CONFIG_ETAG)
             prefs.remove(KEY_PRIMARY_URL)
             prefs.remove(KEY_PRIMARY_TYPE)
             prefs.remove(KEY_FALLBACK_URL)
@@ -497,6 +567,7 @@ class RemoteProviderConfigRepository(
         fetched: RemoteProviderConfigDto,
         rawJson: String,
         fetchedFromUrl: String,
+        etag: String?,
         now: Long,
     ) {
         val filters = resolveFilterRules(fetched, extraBlacklistedHosts = emptyList())
@@ -582,6 +653,11 @@ class RemoteProviderConfigRepository(
         dataStore.edit { mutable ->
             mutable[KEY_RAW_REMOTE_CONFIG_JSON] = rawJson
             mutable[KEY_REMOTE_CONFIG_URL_USED] = fetchedFromUrl
+            if (!etag.isNullOrBlank()) {
+                mutable[KEY_REMOTE_CONFIG_ETAG] = etag
+            } else {
+                mutable.remove(KEY_REMOTE_CONFIG_ETAG)
+            }
             if (safePrimary != null) {
                 mutable[KEY_PRIMARY_URL] = safePrimary
                 mutable[KEY_PRIMARY_TYPE] = (fetched.primary?.type ?: sanitizedAnimeList.firstOrNull()?.type)
@@ -944,6 +1020,7 @@ class RemoteProviderConfigRepository(
             minEpisodeDurationSec = defaults.minEpisodeDurationSec,
             minMovieDurationSec = defaults.minMovieDurationSec,
             probeTimeoutMs = defaults.probeTimeoutMs,
+            preferredAudioLanguages = defaults.preferredAudioLanguages,
         )
     }
 
@@ -1439,32 +1516,43 @@ class RemoteProviderConfigRepository(
         }.getOrDefault(emptyList())
     }
 
-    private fun fetchRemoteConfigFromNetwork(targetUrl: String): Pair<RemoteProviderConfigDto, String>? {
-        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(targetUrl) ?: return null
+    private fun fetchRemoteConfigFromNetwork(
+        targetUrl: String,
+        ifNoneMatchEtag: String?,
+    ): RemoteFetchResult {
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(targetUrl) ?: return RemoteFetchResult.Failed
         return try {
-            val request = Request.Builder()
+            val requestBuilder = Request.Builder()
                 .url(safeUrl)
                 .header("Accept", "application/json")
                 .get()
-                .build()
-            httpClient.newCall(request).execute().use { response ->
+            if (!ifNoneMatchEtag.isNullOrBlank()) {
+                requestBuilder.header("If-None-Match", ifNoneMatchEtag)
+            }
+            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                if (response.code == 304) {
+                    return RemoteFetchResult.NotModified(
+                        etag = response.header("ETag")?.trim()?.takeIf { it.isNotEmpty() } ?: ifNoneMatchEtag,
+                    )
+                }
                 if (!response.isSuccessful) {
                     AppLogger.w("RemoteProviderConfig", "Remote config HTTP ${response.code} from $safeUrl")
-                    return null
+                    return RemoteFetchResult.Failed
                 }
-                val body = response.body?.string() ?: return null
-                val parsed = configAdapter.fromJson(body) ?: return null
-                parsed to body
+                val body = response.body?.string() ?: return RemoteFetchResult.Failed
+                val parsed = configAdapter.fromJson(body) ?: return RemoteFetchResult.Failed
+                val responseEtag = response.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+                RemoteFetchResult.Updated(dto = parsed, rawJson = body, etag = responseEtag)
             }
         } catch (e: Exception) {
             AppLogger.w("RemoteProviderConfig", "Remote config fetch skipped; using bundled/cached config", e)
-            null
+            RemoteFetchResult.Failed
         }
     }
 
     companion object {
         const val BUNDLED_ASSET_FILENAME: String = "providers.json"
-        const val DEFAULT_CACHE_TTL_MS: Long = 6L * 60L * 60L * 1000L
+        const val DEFAULT_CACHE_TTL_MS: Long = 15L * 60L * 1000L
         const val DEFAULT_ANIVEXA_BASE_URL: String = ""
 
         fun isLegacyRenderHost(url: String?): Boolean {
@@ -1517,7 +1605,7 @@ class RemoteProviderConfigRepository(
             ResolvedProviderEndpoint(
                 id = "india_streams",
                 type = "stremio",
-                baseUrl = "https://indiastreams.stremio-addons.net/manifest.json",
+                baseUrl = "https://indiastreams.rdata.in/manifest.json",
                 name = "IndiaStreams",
                 languages = listOf("hi", "en", "ta", "te"),
                 roles = listOf("catalog"),
@@ -1527,7 +1615,7 @@ class RemoteProviderConfigRepository(
             ResolvedProviderEndpoint(
                 id = "desiflix",
                 type = "stremio",
-                baseUrl = "https://desiflix.stremio-addons.net/manifest.json",
+                baseUrl = "https://manifest.desitvhub.eu.org/manifest.json",
                 name = "DesiFlix",
                 languages = listOf("hi", "en"),
                 roles = listOf("catalog", "meta", "stream"),
@@ -1541,7 +1629,7 @@ class RemoteProviderConfigRepository(
                 name = "OpenSubtitles v3",
                 languages = listOf("en", "hi"),
                 roles = listOf("subtitles"),
-                types = listOf("movie", "series"),
+                types = listOf("movie", "series", "anime"),
                 priority = 1,
             ),
         )
@@ -1569,6 +1657,7 @@ class RemoteProviderConfigRepository(
 
         private val KEY_RAW_REMOTE_CONFIG_JSON = stringPreferencesKey("remote_provider_raw_config_json")
         private val KEY_REMOTE_CONFIG_URL_USED = stringPreferencesKey("remote_provider_config_url_used")
+        private val KEY_REMOTE_CONFIG_ETAG = stringPreferencesKey("remote_provider_config_etag")
         private val KEY_PRIMARY_URL = stringPreferencesKey("remote_primary_base_url")
         private val KEY_PRIMARY_TYPE = stringPreferencesKey("remote_primary_type")
         private val KEY_FALLBACK_URL = stringPreferencesKey("remote_fallback_base_url")

@@ -60,7 +60,7 @@
     },
     {
       "id": "custom_http_stream_addon",
-      "name": "HTTP Stream Addon (e.g., WebStreamr self-hosted or active mirror)",
+      "name": "HTTP Stream Addon",
       "manifestUrl": "https://YOUR-ACTIVE-HTTP-ADDON-DOMAIN/manifest.json",
       "roles": ["stream"],
       "types": ["movie", "series", "anime"],

@@ -25,12 +25,12 @@ android {
     buildConfigField(
       "String",
       "PROVIDERS_CONFIG_URL",
-      "\"https://raw.githubusercontent.com/Darshankale07/omnistream-config/main/providers.json\"",
+      "\"https://raw.githubusercontent.com/Darshankale07/Omnistream-2/main/providers.json\"",
     )
     buildConfigField(
       "String",
       "ANIME_CONFIG_URL",
-      "\"https://raw.githubusercontent.com/Darshankale07/omnistream-config/main/providers.json\"",
+      "\"https://raw.githubusercontent.com/Darshankale07/Omnistream-2/main/providers.json\"",
     )
     buildConfigField(
       "String",

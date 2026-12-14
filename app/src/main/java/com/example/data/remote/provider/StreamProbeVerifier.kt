@@ -65,6 +65,9 @@ object StreamContentFilter {
     @Volatile
     private var dynamicProbeTimeoutMs: Long = DEFAULT_CONFIG_PROBE_TIMEOUT_MS
 
+    @Volatile
+    private var dynamicPreferredAudioLanguages: List<String> = listOf("hi", "hin", "hindi", "en", "eng", "ja", "jpn")
+
     fun updateDynamicBlacklist(hosts: Collection<String>) {
         dynamicBlockedHostTokens = hosts
             .mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
@@ -78,6 +81,7 @@ object StreamContentFilter {
         minEpisodeDurationSec: Long? = null,
         minMovieDurationSec: Long? = null,
         probeTimeoutMs: Long? = null,
+        preferredAudioLanguages: Collection<String>? = null,
     ) {
         dynamicBlockedAddonIds = blockedAddonIds
             .mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
@@ -91,9 +95,19 @@ object StreamContentFilter {
         minEpisodeDurationSec?.takeIf { it in 30L..1800L }?.let { dynamicMinEpisodeDurationSec = it }
         minMovieDurationSec?.takeIf { it in 60L..3600L }?.let { dynamicMinMovieDurationSec = it }
         probeTimeoutMs?.takeIf { it in 1500L..20000L }?.let { dynamicProbeTimeoutMs = it }
+        preferredAudioLanguages
+            ?.mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { dynamicPreferredAudioLanguages = it }
     }
 
     fun activeProbeTimeoutMs(): Long = dynamicProbeTimeoutMs
+
+    fun activeMinEpisodeDurationSec(): Long = dynamicMinEpisodeDurationSec
+
+    fun activeMinMovieDurationSec(): Long = dynamicMinMovieDurationSec
+
+    fun activePreferredAudioLanguages(): List<String> = dynamicPreferredAudioLanguages
 
     fun activeFilterSnapshot(): ActiveFilterRulesSnapshot = ActiveFilterRulesSnapshot(
         blockedAddonIds = (DEFAULT_BLOCKED_ADDON_IDS + dynamicBlockedAddonIds).sorted(),
