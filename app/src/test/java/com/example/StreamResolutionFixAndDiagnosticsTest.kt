@@ -9,6 +9,7 @@ import com.example.anime.data.remote.config.RemoteProviderConfigRepository
 import com.example.anime.data.remote.config.ResolvedProviderEndpoint
 import com.example.data.local.OmniDatabase
 import com.example.data.remote.provider.AllAnimeExtractor
+import com.example.data.remote.provider.DirectEmbedMovieSeriesExtractor
 import com.example.data.remote.provider.EmbedStreamExtractorRegistry
 import com.example.data.remote.provider.HttpStreamProbeVerifier
 import com.example.data.remote.provider.JsPackerUnpacker
@@ -444,5 +445,123 @@ class StreamResolutionFixAndDiagnosticsTest {
         assertEquals(0, deadRow.verifiedPlayableCount)
         assertNotNull(deadRow.failureReason)
         assertTrue(deadRow.failureReason!!.contains("403"))
+        assertTrue(deadRow.latencyMs >= 1L)
+    }
+
+    @Test
+    fun directEmbedMovieSeriesExtractor_resolvesImdbMovieAndTmdbSeries_unpackingPackedJsAndJsonTracks_withHeaders() =
+        runBlocking {
+            val capturedReferers = mutableListOf<String>()
+            val packedEmbedScript =
+                "eval(function(p,a,c,k,e,d){return p}('0={1:\"2://3.4/5/6.7\"};',8,8,'src|file|https|streamwish|example|hls|1080p|m3u8'.split('|'),0,{}))"
+
+            val mockClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val url = req.url.toString()
+                    req.header("Referer")?.let { capturedReferers += it }
+                    when {
+                        url == "https://vidsrc.cc/v2/embed/movie/tt0133093" -> makeResponse(
+                            req,
+                            200,
+                            """
+                            <html><body>
+                            <iframe src="https://streamwish.example/e/matrix1080"></iframe>
+                            </body></html>
+                            """.trimIndent(),
+                            contentType = "text/html",
+                        )
+                        url == "https://streamwish.example/e/matrix1080" -> makeResponse(
+                            req,
+                            200,
+                            """<html><script>$packedEmbedScript</script></html>""",
+                            contentType = "text/html",
+                        )
+                        url == "https://vidsrc.cc/v2/embed/tv/1399/1/1" -> makeResponse(
+                            req,
+                            200,
+                            """
+                            {
+                              "sources": [
+                                {"file": "https://cdn.example.net/got/s1e1_1080p.m3u8", "label": "1080p Hindi Dual Audio"}
+                              ],
+                              "tracks": [
+                                {"file": "https://cdn.example.net/got/en.vtt", "label": "English", "kind": "captions", "srclang": "en"}
+                              ]
+                            }
+                            """.trimIndent(),
+                            contentType = "application/json",
+                        )
+                        else -> makeResponse(req, 404, "", "text/plain")
+                    }
+                }
+                .build()
+
+            val extractor = DirectEmbedMovieSeriesExtractor(
+                endpoint = com.example.anime.data.remote.config.ResolvedProviderEndpoint(
+                    id = "direct_embed_primary",
+                    type = "direct_embed",
+                    baseUrl = "https://vidsrc.cc",
+                    name = "Direct Embed (VidSrc CC)",
+                    languages = listOf("en", "hi"),
+                    adapter = "direct_embed_id",
+                ),
+                httpClient = mockClient,
+            )
+
+            // 1. Movie resolved via IMDb ID -> nested Streamwish iframe -> unpacked JS .m3u8 with headers
+            val movieStreams = extractor.resolveStreams(
+                StreamQuery(
+                    exactId = "tt0133093",
+                    source = MediaSource.CINEMETA_MOVIE,
+                    title = "The Matrix",
+                    imdbId = "tt0133093",
+                ),
+            )
+            assertEquals(1, movieStreams.size)
+            assertEquals("https://streamwish.example/hls/1080p.m3u8", movieStreams.first().url)
+            assertEquals("https://streamwish.example/", movieStreams.first().headers["Referer"])
+            assertEquals("https://streamwish.example", movieStreams.first().headers["Origin"])
+            assertTrue(movieStreams.first().headers["User-Agent"]?.isNotBlank() == true)
+
+            // 2. TV Series resolved via TMDB ID -> JSON sources + VTT subtitles
+            val seriesStreams = extractor.resolveStreams(
+                StreamQuery(
+                    exactId = "1399",
+                    source = MediaSource.TMDB_TV,
+                    title = "Game of Thrones",
+                    tmdbId = "1399",
+                    seasonNumber = 1,
+                    episodeNumber = 1,
+                ),
+            )
+            assertEquals(1, seriesStreams.size)
+            assertEquals("https://cdn.example.net/got/s1e1_1080p.m3u8", seriesStreams.first().url)
+            assertEquals(1, seriesStreams.first().subtitles.size)
+            assertEquals("https://cdn.example.net/got/en.vtt", seriesStreams.first().subtitles.first().url)
+            assertTrue(seriesStreams.first().hasHindiAudio)
+            assertTrue(capturedReferers.any { it.contains("vidsrc.cc") })
+        }
+
+    @Test
+    fun allAnimeExtractor_usesAllAnimeToRefererByDefault() = runBlocking {
+        var capturedReferer: String? = null
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                capturedReferer = chain.request().header("Referer")
+                makeResponse(chain.request(), 200, """{"data":{"shows":{"edges":[]}}}""")
+            }
+            .build()
+
+        AllAnimeExtractor.resolveEpisodeStreams(
+            httpClient = client,
+            apiBaseUrl = "https://api.allanime.day/api",
+            title = "Attack on Titan",
+            episodeNumber = 1,
+            isDub = false,
+            providerId = "allanime_sub_dub",
+            displayName = "AllAnime",
+        )
+        assertEquals("https://allanime.to", capturedReferer)
     }
 }

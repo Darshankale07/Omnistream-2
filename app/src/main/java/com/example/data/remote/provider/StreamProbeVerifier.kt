@@ -124,7 +124,7 @@ object StreamContentFilter {
         Regex("""\baccount\s+required\b""", RegexOption.IGNORE_CASE),
         Regex("""\bcreate\s+(?:an?\s+)?account\b""", RegexOption.IGNORE_CASE),
         Regex("""\bsubscription\s+required\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bsubscribe\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bsubscribe\s+to\s+watch\b""", RegexOption.IGNORE_CASE),
         Regex("""\bdebrid\s+required\b""", RegexOption.IGNORE_CASE),
         Regex("""\bconfigure\s+addon\b""", RegexOption.IGNORE_CASE),
         Regex("""\bunavailable\b""", RegexOption.IGNORE_CASE),
@@ -135,7 +135,8 @@ object StreamContentFilter {
         Regex("""\bnotorrent\b""", RegexOption.IGNORE_CASE),
         Regex("""\bdead\s+link\b""", RegexOption.IGNORE_CASE),
         Regex("""\bplaceholder\b""", RegexOption.IGNORE_CASE),
-        Regex("""\berror\b""", RegexOption.IGNORE_CASE),
+        Regex("""\b(?:stream|playback|video|server)\s+error\b""", RegexOption.IGNORE_CASE),
+        Regex("""\berror\s+(?:loading|playing|fetching)\b""", RegexOption.IGNORE_CASE),
     )
 
     private val PLAYABLE_CONTENT_TYPE_PREFIXES = listOf(

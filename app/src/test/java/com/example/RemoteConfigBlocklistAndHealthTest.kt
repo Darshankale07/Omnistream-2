@@ -129,16 +129,17 @@ class RemoteConfigBlocklistAndHealthTest {
         assertEquals("https://opensubtitles-v3.strem.io/manifest.json", config.stremioAddons.first { it.id == "opensubtitles_v3" }.baseUrl)
         assertTrue(config.stremioAddons.none { it.id == "custom_http_stream_addon" })
 
-        // Stream-capable Stremio helper filters out subtitle-only addons (opensubtitles_v3)
+        // Stream-capable Stremio helper filters out catalog-only (india_streams) and subtitle-only (opensubtitles_v3) addons
         val streamCapable = repo.getStreamCapableStremioAddonEndpoints()
-        assertEquals(listOf("nuvio_streams", "webstreamr", "desiflix", "india_streams"), streamCapable.map { it.id })
+        assertEquals(listOf("nuvio_streams", "webstreamr", "desiflix"), streamCapable.map { it.id })
 
-        // Active on-device extractors configured in providers.json (Hindi movies, Hindi anime, AllAnime/HiAnime)
+        // Active on-device extractors configured in providers.json (Direct Embed, Hindi movies, Hindi anime, AllAnime/HiAnime)
+        assertEquals(2, config.directEmbedMovieDomains.size)
         assertEquals(2, config.hindiMovieDomains.size)
         assertEquals(2, config.hindiAnimeDomains.size)
         assertEquals(2, config.animeMirrorDomains.size)
         assertEquals(5, config.allConfiguredStremioAddons.size)
-        assertEquals(6, config.allConfiguredExtractors.size)
+        assertEquals(8, config.allConfiguredExtractors.size)
         assertTrue(config.allConfiguredExtractors.all { it.enabled && !it.isPlaceholder })
 
         assertTrue(UrlSecurity.isPlaceholderProviderUrl("https://YOUR-ACTIVE-HTTP-ADDON-DOMAIN/manifest.json"))

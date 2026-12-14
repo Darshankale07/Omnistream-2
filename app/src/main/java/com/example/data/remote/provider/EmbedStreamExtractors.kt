@@ -265,7 +265,7 @@ object EmbedStreamExtractorRegistry {
  * links or delegating embed iframes to [EmbedStreamExtractorRegistry].
  */
 object AllAnimeExtractor {
-    private const val DEFAULT_REFERER = "https://allmanga.to"
+    private const val DEFAULT_REFERER = "https://allanime.to"
     private const val DEFAULT_CLOCK_HOST = "https://allanime.day"
 
     private const val SEARCH_GQL =

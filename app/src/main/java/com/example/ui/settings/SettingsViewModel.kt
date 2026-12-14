@@ -19,6 +19,7 @@ import com.example.core.TraktDeviceCodeSession
 import com.example.core.TraktTokenPollResult
 import com.example.core.UrlSecurity
 import com.example.data.remote.DohProviderOption
+import com.example.data.remote.provider.DirectEmbedMovieSeriesExtractor
 import com.example.data.remote.provider.HindiAnimeSiteExtractor
 import com.example.data.remote.provider.HindiMovieSiteExtractor
 import com.example.data.remote.provider.OnDeviceAnimeMirrorProvider
@@ -709,6 +710,9 @@ class SettingsViewModel(
             val report = runCatching {
                 val addons = container.getStremioAddonProviders()
                 val extractors = buildList {
+                    container.remoteProviderConfigRepository.getDirectEmbedMovieDomainEndpoints().forEach { ep ->
+                        add(DirectEmbedMovieSeriesExtractor(ep, container.networkModule.mediaHttpClient))
+                    }
                     container.remoteProviderConfigRepository.getHindiMovieDomainEndpoints().forEach { ep ->
                         add(HindiMovieSiteExtractor(ep, container.networkModule.mediaHttpClient))
                     }

@@ -165,7 +165,7 @@ class OnDeviceStreamingArchitectureTest {
         assertTrue(config.stremioAddons.any { it.id == "desiflix" })
         assertTrue(config.stremioAddons.any { it.id == "opensubtitles_v3" })
         assertTrue(config.stremioAddons.none { it.id == "custom_http_stream_addon" })
-        assertEquals(6, config.allConfiguredExtractors.size)
+        assertEquals(8, config.allConfiguredExtractors.size)
         assertTrue(config.allConfiguredExtractors.all { it.enabled && !it.isPlaceholder })
         assertTrue(config.blacklistedHosts.any { it.contains("pengu.uk") })
 

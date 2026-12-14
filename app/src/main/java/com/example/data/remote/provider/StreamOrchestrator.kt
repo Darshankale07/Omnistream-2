@@ -470,7 +470,7 @@ class StreamOrchestrator(
         }
 
         val effectiveTimeoutMs = if (perProviderTimeoutMs == DEFAULT_PER_PROVIDER_TIMEOUT_MS) {
-            StreamContentFilter.activeProbeTimeoutMs()
+            maxOf(StreamContentFilter.activeProbeTimeoutMs() * 2L, 12_000L)
         } else {
             perProviderTimeoutMs
         }

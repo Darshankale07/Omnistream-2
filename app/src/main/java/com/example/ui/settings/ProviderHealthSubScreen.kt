@@ -947,11 +947,17 @@ private fun StreamResolutionProviderRow(row: ProviderStreamResolutionRow) {
         }
         if (row.queriedTargets.isNotEmpty()) {
             Text(
-                text = "Queried: ${row.queriedTargets.joinToString(", ")} (${row.latencyMs}ms)",
+                text = "Queried: ${row.queriedTargets.joinToString(", ")} • ${row.latencyMs}ms",
                 style = MaterialTheme.typography.labelSmall,
                 color = BrandElectricBlue.copy(alpha = 0.85f),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Text(
+                text = "Latency: ${row.latencyMs}ms",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
             )
         }
         row.sampleStreamSummary?.let { summary ->

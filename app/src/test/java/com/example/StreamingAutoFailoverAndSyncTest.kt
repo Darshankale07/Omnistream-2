@@ -430,6 +430,7 @@ class StreamingAutoFailoverAndSyncTest {
                     exactId = "tt0137523",
                     title = "Fight Club",
                     expectedDurationSec = 8_340L,
+                    streamUrl = "https://primary.example.org/broken_zero_dur.m3u8",
                 ),
                 settingsStore = SecureSettingsStore(context),
                 moshi = moshi,

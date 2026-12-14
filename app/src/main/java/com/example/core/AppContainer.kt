@@ -7,9 +7,7 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.anime.data.remote.anilist.AniListService
 import com.example.anime.data.remote.config.RemoteProviderConfigRepository
-import com.example.anime.data.remote.provider.AnivexaStreamProvider
 import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
-import com.example.anime.data.remote.provider.MiruroStreamProvider
 import com.example.anime.data.repository.AnimeRepository
 import com.example.data.download.DownloadTrackInspector
 import com.example.data.download.OfflineDownloadRepository
@@ -19,6 +17,7 @@ import com.example.data.remote.NetworkModule
 import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.data.remote.enrichment.EnrichmentProxyClient
 import com.example.data.remote.provider.DebridUnrestrictor
+import com.example.data.remote.provider.DirectEmbedMovieSeriesExtractor
 import com.example.data.remote.provider.HindiAnimeSiteExtractor
 import com.example.data.remote.provider.HindiMovieSiteExtractor
 import com.example.data.remote.provider.HttpMediaStreamProvider
@@ -176,6 +175,14 @@ class AppContainer(context: Context) {
         providersSupplier = {
             buildList {
                 add(stremioAddonEngine)
+                remoteProviderConfigRepository.getDirectEmbedMovieDomainEndpoints().forEach { ep ->
+                    add(
+                        DirectEmbedMovieSeriesExtractor(
+                            endpoint = ep,
+                            httpClient = networkModule.mediaHttpClient,
+                        ),
+                    )
+                }
                 remoteProviderConfigRepository.getHindiMovieDomainEndpoints().forEach { ep ->
                     add(
                         HindiMovieSiteExtractor(
@@ -232,6 +239,12 @@ class AppContainer(context: Context) {
             val endpoints = remoteProviderConfigRepository.getMovieTvProviderEndpoints()
             endpoints.map { ep ->
                 when {
+                    ep.type.equals("direct_embed", ignoreCase = true) -> {
+                        DirectEmbedMovieSeriesExtractor(
+                            endpoint = ep,
+                            httpClient = networkModule.mediaHttpClient,
+                        )
+                    }
                     ep.type.equals("hindi_movie", ignoreCase = true) -> {
                         HindiMovieSiteExtractor(
                             endpoint = ep,
@@ -396,37 +409,13 @@ class AppContainer(context: Context) {
                         ),
                     )
                 }
-                // 3. Active Stremio stream addons (Nuvio Streams, WebStreamr, DesiFlix, India Streams, user addons)
+                // 3. Active Stremio stream addons (Nuvio Streams, WebStreamr, DesiFlix, user addons)
                 //    querying tt{imdb}:{s}:{e}, kitsu:{kitsuId}:{e}, and mal:{malId}:{e} per manifest idPrefixes
                 getStremioAddonProviders().forEach { addon ->
                     add(
                         StremioAnimeStreamProviderAdapter(
                             stremioProvider = addon,
                             titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
-                        ),
-                    )
-                }
-                // 3. Optional developer-configured self-hosted overrides only (zero Render backend in default path)
-                val anivexaOverride = remoteProviderConfigRepository.getPrimaryAnivexaBaseUrl()
-                if (anivexaOverride.isNotBlank()) {
-                    add(
-                        AnivexaStreamProvider(
-                            httpClient = networkModule.anivexaHttpClient,
-                            moshi = networkModule.moshi,
-                            baseUrlProvider = { anivexaOverride },
-                            providerId = AnivexaStreamProvider.PROVIDER_ID,
-                            preferredUpstreamIndex = 0,
-                            serverHint = "hd-1",
-                        ),
-                    )
-                }
-                val miruroOverride = remoteProviderConfigRepository.getFallbackMiruroBaseUrl()
-                if (miruroOverride.isNotBlank()) {
-                    add(
-                        MiruroStreamProvider(
-                            httpClient = networkModule.mediaHttpClient,
-                            moshi = networkModule.moshi,
-                            baseUrlProvider = { miruroOverride },
                         ),
                     )
                 }

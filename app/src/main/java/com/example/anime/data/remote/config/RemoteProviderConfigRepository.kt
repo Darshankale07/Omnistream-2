@@ -133,6 +133,7 @@ data class ResolvedProviderConfig(
     val movieBoxProviders: List<ResolvedProviderEndpoint> = emptyList(),
     val stremioAddons: List<ResolvedProviderEndpoint> = emptyList(),
     val subtitleProviders: List<ResolvedProviderEndpoint> = emptyList(),
+    val directEmbedMovieDomains: List<ResolvedProviderEndpoint> = emptyList(),
     val hindiMovieDomains: List<ResolvedProviderEndpoint> = emptyList(),
     val hindiAnimeDomains: List<ResolvedProviderEndpoint> = emptyList(),
     val animeMirrorDomains: List<ResolvedProviderEndpoint> = emptyList(),
@@ -503,6 +504,9 @@ class RemoteProviderConfigRepository(
     suspend fun getAnimeProviderEndpoints(): List<ResolvedProviderEndpoint> =
         refreshIfStale(forceRefresh = false).animeProviders
 
+    suspend fun getDirectEmbedMovieDomainEndpoints(): List<ResolvedProviderEndpoint> =
+        refreshIfStale(forceRefresh = false).directEmbedMovieDomains
+
     suspend fun getHindiMovieDomainEndpoints(): List<ResolvedProviderEndpoint> =
         refreshIfStale(forceRefresh = false).hindiMovieDomains
 
@@ -802,6 +806,10 @@ class RemoteProviderConfigRepository(
         val cachedHindiAnime = parseCachedEndpoints(prefs[KEY_HINDI_ANIME_DOMAINS_JSON], defaultType = "hindi_anime")
         val cachedAnimeMirrors = parseCachedEndpoints(prefs[KEY_ANIME_MIRROR_DOMAINS_JSON], defaultType = "anime_mirror")
 
+        val effectiveDirectEmbeds = when {
+            usesExplicitV1Extractors -> v1Extractors.directEmbeds.distinctBy { it.baseUrl.lowercase() }.sortedBy { it.priority }
+            else -> emptyList()
+        }
         val effectiveHindiMovies = when {
             usesExplicitV1Extractors -> (v1Extractors.hindiMovies + cachedHindiMovies).distinctBy { it.baseUrl.lowercase() }.sortedBy { it.priority }
             cachedHindiMovies.isNotEmpty() -> cachedHindiMovies
@@ -916,6 +924,11 @@ class RemoteProviderConfigRepository(
                     add(ep)
                 }
             }
+            effectiveDirectEmbeds.forEach { ep ->
+                if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
+                    add(ep)
+                }
+            }
             effectiveHindiMovies.forEach { ep ->
                 if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
                     add(ep)
@@ -990,6 +1003,7 @@ class RemoteProviderConfigRepository(
             movieBoxProviders = cachedMovieBoxList,
             stremioAddons = mergedStremioAddons,
             subtitleProviders = subtitleEndpoints,
+            directEmbedMovieDomains = effectiveDirectEmbeds,
             hindiMovieDomains = effectiveHindiMovies,
             hindiAnimeDomains = effectiveHindiAnime,
             animeMirrorDomains = effectiveAnimeMirrors,
@@ -1094,6 +1108,7 @@ class RemoteProviderConfigRepository(
     }
 
     private data class ExtractedV1Buckets(
+        val directEmbeds: List<ResolvedProviderEndpoint> = emptyList(),
         val hindiAnime: List<ResolvedProviderEndpoint> = emptyList(),
         val hindiMovies: List<ResolvedProviderEndpoint> = emptyList(),
         val animeMirrors: List<ResolvedProviderEndpoint> = emptyList(),
@@ -1101,6 +1116,7 @@ class RemoteProviderConfigRepository(
 
     private fun extractActiveEndpointsFromV1(extractors: List<RemoteOnDeviceExtractorDto>?): ExtractedV1Buckets {
         if (extractors.isNullOrEmpty()) return ExtractedV1Buckets()
+        val directEmbeds = mutableListOf<ResolvedProviderEndpoint>()
         val hindiAnime = mutableListOf<ResolvedProviderEndpoint>()
         val hindiMovies = mutableListOf<ResolvedProviderEndpoint>()
         val animeMirrors = mutableListOf<ResolvedProviderEndpoint>()
@@ -1123,6 +1139,7 @@ class RemoteProviderConfigRepository(
                 val priority = dto.priority ?: (idx + 1)
 
                 val targetType = when (adapter) {
+                    "direct_embed_id" -> "direct_embed"
                     "hindi_anime_embed" -> "hindi_anime"
                     "hindi_multi_host" -> "hindi_movie"
                     "hianime_hls", "allanime_graphql", "consumet_anime", "gogo_anime" -> "anime_mirror"
@@ -1147,6 +1164,7 @@ class RemoteProviderConfigRepository(
                 )
 
                 when (targetType) {
+                    "direct_embed" -> directEmbeds += ep
                     "hindi_anime" -> hindiAnime += ep
                     "hindi_movie" -> hindiMovies += ep
                     else -> animeMirrors += ep
@@ -1154,6 +1172,7 @@ class RemoteProviderConfigRepository(
             }
 
         return ExtractedV1Buckets(
+            directEmbeds = directEmbeds,
             hindiAnime = hindiAnime,
             hindiMovies = hindiMovies,
             animeMirrors = animeMirrors,
@@ -1603,11 +1622,21 @@ class RemoteProviderConfigRepository(
 
         val DEFAULT_STREMIO_ADDON_ENDPOINTS: List<ResolvedProviderEndpoint> = listOf(
             ResolvedProviderEndpoint(
+                id = "india_streams",
+                type = "stremio",
+                baseUrl = "https://indiastreams.rdata.in/manifest.json",
+                name = "IndiaStreams",
+                languages = listOf("hi", "en", "ta", "te"),
+                roles = listOf("catalog"),
+                types = listOf("movie", "series"),
+                priority = 1,
+            ),
+            ResolvedProviderEndpoint(
                 id = "nuvio_streams",
                 type = "stremio",
                 baseUrl = "https://nuviostreams.hayd.uk/manifest.json",
                 name = "Nuvio Streams",
-                languages = listOf("en", "hi", "ja"),
+                languages = listOf("hi", "en", "ja"),
                 roles = listOf("stream"),
                 types = listOf("movie", "series", "anime"),
                 priority = 1,
@@ -1617,7 +1646,7 @@ class RemoteProviderConfigRepository(
                 type = "stremio",
                 baseUrl = "https://webstreamr.hayd.uk/manifest.json",
                 name = "WebStreamr",
-                languages = listOf("en", "hi", "ja"),
+                languages = listOf("hi", "en", "ja"),
                 roles = listOf("stream"),
                 types = listOf("movie", "series", "anime"),
                 priority = 2,
@@ -1631,16 +1660,6 @@ class RemoteProviderConfigRepository(
                 roles = listOf("catalog", "meta", "stream"),
                 types = listOf("movie", "series"),
                 priority = 3,
-            ),
-            ResolvedProviderEndpoint(
-                id = "india_streams",
-                type = "stremio",
-                baseUrl = "https://indiastreams.rdata.in/manifest.json",
-                name = "IndiaStreams",
-                languages = listOf("hi", "en", "ta", "te"),
-                roles = listOf("catalog", "stream"),
-                types = listOf("movie", "series"),
-                priority = 4,
             ),
             ResolvedProviderEndpoint(
                 id = "opensubtitles_v3",

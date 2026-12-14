@@ -31,13 +31,23 @@
   },
   "stremioAddons": [
     {
+      "id": "india_streams",
+      "name": "IndiaStreams",
+      "manifestUrl": "https://indiastreams.rdata.in/manifest.json",
+      "enabled": true,
+      "roles": ["catalog"],
+      "types": ["movie", "series"],
+      "languages": ["hi", "en", "ta", "te"],
+      "priority": 1
+    },
+    {
       "id": "nuvio_streams",
       "name": "Nuvio Streams",
       "manifestUrl": "https://nuviostreams.hayd.uk/manifest.json",
       "enabled": true,
       "roles": ["stream"],
       "types": ["movie", "series", "anime"],
-      "languages": ["en", "hi", "ja"],
+      "languages": ["hi", "en", "ja"],
       "priority": 1
     },
     {
@@ -47,7 +57,7 @@
       "enabled": true,
       "roles": ["stream"],
       "types": ["movie", "series", "anime"],
-      "languages": ["en", "hi", "ja"],
+      "languages": ["hi", "en", "ja"],
       "priority": 2
     },
     {
@@ -59,16 +69,6 @@
       "types": ["movie", "series"],
       "languages": ["hi", "en"],
       "priority": 3
-    },
-    {
-      "id": "india_streams",
-      "name": "IndiaStreams",
-      "manifestUrl": "https://indiastreams.rdata.in/manifest.json",
-      "enabled": true,
-      "roles": ["catalog", "stream"],
-      "types": ["movie", "series"],
-      "languages": ["hi", "en", "ta", "te"],
-      "priority": 4
     },
     {
       "id": "opensubtitles_v3",
@@ -83,6 +83,36 @@
   ],
   "onDeviceExtractors": [
     {
+      "id": "direct_embed_primary",
+      "name": "Direct Embed (VidSrc CC)",
+      "enabled": true,
+      "adapter": "direct_embed_id",
+      "baseUrl": "https://vidsrc.cc",
+      "types": ["movie", "series"],
+      "languages": ["en", "hi"],
+      "priority": 1,
+      "headers": {
+        "Referer": "https://vidsrc.cc/",
+        "Origin": "https://vidsrc.cc",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+      }
+    },
+    {
+      "id": "direct_embed_mirror",
+      "name": "Direct Embed (VidSrc Mirror)",
+      "enabled": true,
+      "adapter": "direct_embed_id",
+      "baseUrl": "https://vidsrc.xyz",
+      "types": ["movie", "series"],
+      "languages": ["en", "hi"],
+      "priority": 2,
+      "headers": {
+        "Referer": "https://vidsrc.xyz/",
+        "Origin": "https://vidsrc.xyz",
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+      }
+    },
+    {
       "id": "allanime_sub_dub",
       "name": "AllAnime Sub/Dub",
       "enabled": true,
@@ -92,8 +122,8 @@
       "languages": ["ja", "en"],
       "priority": 1,
       "headers": {
-        "Referer": "https://allmanga.to",
-        "Origin": "https://allmanga.to",
+        "Referer": "https://allanime.to",
+        "Origin": "https://allanime.to",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
       }
     },

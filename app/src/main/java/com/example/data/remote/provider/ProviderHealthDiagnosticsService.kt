@@ -830,7 +830,7 @@ class ProviderHealthDiagnosticsService(
         testQueries: List<StreamQuery> = DEFAULT_STREAM_TEST_QUERIES,
     ): StreamResolutionDiagnosticReport = withContext(Dispatchers.IO) {
         val config = runCatching { remoteProviderConfigRepository.getResolvedConfig() }.getOrNull()
-        val perProviderTimeoutMs = (config?.defaults?.probeTimeoutMs ?: 6_000L).coerceIn(4_500L, 10_000L)
+        val perProviderTimeoutMs = ((config?.defaults?.probeTimeoutMs ?: 6_000L) * 2L).coerceIn(6_000L, 12_000L)
         val movieQuery = testQueries.firstOrNull { !it.source.isSeries && it.source != MediaSource.ANIME }
             ?: testQueries.first()
         val seriesQuery = testQueries.firstOrNull { it.source.isSeries && it.source != MediaSource.ANIME }
