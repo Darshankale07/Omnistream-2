@@ -527,6 +527,43 @@ fun PlayerScreen(
                         )
                     }
 
+                    val portraitSkipPill = resolveActiveFloatingSkipPill(state)
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = portraitSkipPill != null && state.error == null && !state.isPlayingTrailer && !state.isResolving,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 12.dp, bottom = if (controlsVisible) 52.dp else 14.dp),
+                    ) {
+                        portraitSkipPill?.let { action ->
+                            FloatingSmartSkipPill(
+                                action = action,
+                                onSkipSegment = viewModel::skipSegment,
+                                onSkipIntroFallback = {
+                                    if (!viewModel.skipIntro()) seekFeedbackText = "+85s"
+                                },
+                                onNextEpisode = viewModel::playNextEpisode,
+                            )
+                        }
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.autoSkipUndoToast != null,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 12.dp, bottom = if (controlsVisible) 52.dp else 14.dp),
+                    ) {
+                        state.autoSkipUndoToast?.let { toast ->
+                            OttAutoSkipUndoToast(
+                                segmentLabel = toast.segmentLabel,
+                                onUndo = viewModel::undoLastAutoSkip,
+                            )
+                        }
+                    }
+
                     if (seekFeedbackText != null) {
                         Surface(
                             color = Color(0xBB090B10),
@@ -720,9 +757,11 @@ fun PlayerScreen(
                             },
                             onSeekTo = viewModel::seekTo,
                             onSkipIntro = {
-                                viewModel.skipIntro()
-                                seekFeedbackText = "+85s"
+                                if (!viewModel.skipIntro()) {
+                                    seekFeedbackText = "+85s"
+                                }
                             },
+                            onSkipSegment = viewModel::skipSegment,
                             onNextEpisode = viewModel::playNextEpisode,
                             onOpenSwitchServer = {},
                             onOpenEpisodesDrawer = { showFullscreenSideDrawer = true },
@@ -776,6 +815,36 @@ fun PlayerScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                // Floating timestamp-gated Skip Pill visible in bottom-right even while main controls are auto-hidden
+                val ambientSkipPill = resolveActiveFloatingSkipPill(state)
+                AnimatedVisibility(
+                    visible = ambientSkipPill != null &&
+                        !controlsVisible &&
+                        !isScreenLocked &&
+                        !isInPipMode &&
+                        !showNextEpCountdown &&
+                        state.error == null &&
+                        !state.isResolving &&
+                        !state.isPlayingTrailer,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .safeDrawingPadding()
+                        .padding(end = 20.dp, bottom = 24.dp),
+                ) {
+                    ambientSkipPill?.let { action ->
+                        FloatingSmartSkipPill(
+                            action = action,
+                            onSkipSegment = viewModel::skipSegment,
+                            onSkipIntroFallback = {
+                                if (!viewModel.skipIntro()) seekFeedbackText = "+85s"
+                            },
+                            onNextEpisode = viewModel::playNextEpisode,
+                        )
                     }
                 }
 

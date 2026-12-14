@@ -531,6 +531,14 @@ class SecureSettingsStore(
         dataStore.edit { prefs -> prefs[KEY_SKIP_INTRO_ENABLED] = enabled }
     }
 
+    val autoSkipIntrosAndRecaps: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_AUTO_SKIP_INTROS_RECAPS] ?: false
+    }
+
+    suspend fun setAutoSkipIntrosAndRecaps(enabled: Boolean) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs -> prefs[KEY_AUTO_SKIP_INTROS_RECAPS] = enabled }
+    }
+
     val parentalLockEnabled: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[KEY_PARENTAL_LOCK_ENABLED] ?: false
     }
@@ -722,6 +730,7 @@ class SecureSettingsStore(
         private val KEY_CUSTOM_M3U_URLS = stringPreferencesKey("custom_m3u_playlist_urls")
         private val KEY_AUTOPLAY_NEXT_EPISODE = booleanPreferencesKey("autoplay_next_episode")
         private val KEY_SKIP_INTRO_ENABLED = booleanPreferencesKey("skip_intro_enabled")
+        private val KEY_AUTO_SKIP_INTROS_RECAPS = booleanPreferencesKey("auto_skip_intros_recaps")
         private val KEY_AUDIO_SYNC_OFFSET_MS = stringPreferencesKey("player_audio_sync_offset_ms")
         private val KEY_MOVIES_SERIES_AUDIO_LANG = stringPreferencesKey("movies_series_audio_language")
         private val KEY_ANIME_AUDIO_MODE = stringPreferencesKey("anime_audio_mode")

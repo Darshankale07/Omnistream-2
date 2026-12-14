@@ -74,6 +74,7 @@ data class SettingsUiState(
     val subtitleStyle: SubtitleStylePreferences = SubtitleStylePreferences(),
     val autoplayNextEpisode: Boolean = true,
     val skipIntroEnabled: Boolean = true,
+    val autoSkipIntrosAndRecaps: Boolean = false,
     val watchRegion: String = SecureSettingsStore.DEFAULT_WATCH_REGION,
     val defaultVideoQuality: String = "Auto",
     val amoledPureBlack: Boolean = false,
@@ -190,8 +191,9 @@ class SettingsViewModel(
         container.settingsStore.subtitleStyle,
         container.settingsStore.autoplayNextEpisode,
         container.settingsStore.skipIntroEnabled,
-    ) { subStyle, autoplayNext, skipIntro ->
-        PlaybackSubPrefsSnapshot(subStyle, autoplayNext, skipIntro)
+        container.settingsStore.autoSkipIntrosAndRecaps,
+    ) { subStyle, autoplayNext, skipIntro, autoSkip ->
+        PlaybackSubPrefsSnapshot(subStyle, autoplayNext, skipIntro, autoSkip)
     }
 
     private val consumerPrefsFlow = combine(
@@ -239,6 +241,7 @@ class SettingsViewModel(
             subtitleStyle = playbackSub.subtitleStyle,
             autoplayNextEpisode = playbackSub.autoplayNext,
             skipIntroEnabled = playbackSub.skipIntro,
+            autoSkipIntrosAndRecaps = playbackSub.autoSkipIntrosAndRecaps,
             watchRegion = prefs.region,
             defaultVideoQuality = consumer.quality,
             amoledPureBlack = consumer.amoled,
@@ -287,6 +290,10 @@ class SettingsViewModel(
 
     fun setSkipIntroEnabled(enabled: Boolean) {
         viewModelScope.launch { container.settingsStore.setSkipIntroEnabled(enabled) }
+    }
+
+    fun setAutoSkipIntrosAndRecaps(enabled: Boolean) {
+        viewModelScope.launch { container.settingsStore.setAutoSkipIntrosAndRecaps(enabled) }
     }
 
     fun setSubtitleSize(size: SubtitleSizeOption) {
@@ -771,6 +778,7 @@ class SettingsViewModel(
         val subtitleStyle: SubtitleStylePreferences,
         val autoplayNext: Boolean,
         val skipIntro: Boolean,
+        val autoSkipIntrosAndRecaps: Boolean,
     )
 
     private data class ExtendedAdvancedSnapshot(

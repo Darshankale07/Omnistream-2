@@ -130,6 +130,8 @@ class AppContainer(context: Context) {
     val skipSegmentsRepository: SkipSegmentsRepository = SkipSegmentsRepository(
         httpClient = networkModule.mediaHttpClient,
         moshi = networkModule.moshi,
+        responseCacheDao = database.networkResponseCacheDao(),
+        animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
     )
 
     val debridUnrestrictor: DebridUnrestrictor = DebridUnrestrictor(
@@ -506,6 +508,7 @@ class AppContainer(context: Context) {
         mediaStreamCoordinator.clearCache()
         streamOrchestrator.clearCache()
         animeRepository.clearCaches()
+        skipSegmentsRepository.clearCache()
         remoteProviderConfigRepository.clearCachedRemoteConfig()
         imageLoader.memoryCache?.clear()
         imageLoader.diskCache?.clear()

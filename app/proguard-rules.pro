@@ -137,3 +137,20 @@
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
+
+# Keep AniSkip, IntroDB skip-segment DTOs, Room cache DTOs, and Next-Episode pre-resolution models
+-keep class com.example.data.remote.subtitles.AniSkipResponseDto { *; }
+-keep class com.example.data.remote.subtitles.AniSkipResultItemDto { *; }
+-keep class com.example.data.remote.subtitles.AniSkipIntervalDto { *; }
+-keep class com.example.data.remote.subtitles.IntroDbSegmentsResponseDto { *; }
+-keep class com.example.data.remote.subtitles.IntroDbSegmentDto { *; }
+-keep class com.example.data.remote.subtitles.CachedSkipSegmentDto { *; }
+-keep class com.example.data.remote.subtitles.SkipSegment { *; }
+-keep class com.example.data.remote.subtitles.SkipSegmentsRepository { *; }
+-keepclassmembers enum com.example.data.remote.subtitles.SkipSegmentType {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keep class com.example.ui.player.NextEpisodePreloadCache { *; }
+-keep class com.example.ui.player.PreResolvedEpisodeEntry { *; }
+

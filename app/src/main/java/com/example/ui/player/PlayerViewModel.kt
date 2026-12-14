@@ -56,6 +56,7 @@ import com.example.data.remote.subtitles.SkipSegmentType
 import com.example.data.remote.subtitles.SkipSegmentsRepository
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.Dispatchers
 import com.example.data.repository.CatalogRepository
 import com.example.data.repository.LibraryRepository
 import com.example.data.repository.RecommendationRepository
@@ -138,6 +139,8 @@ data class PlayerUiState(
     val embedWebUrl: String? = null,
     val isOfflineError: Boolean = false,
     val skipSegments: List<SkipSegment> = emptyList(),
+    val skipIntroButtonEnabled: Boolean = true,
+    val autoSkipIntrosAndRecaps: Boolean = false,
     val autoSkipUndoToast: SkipUndoToastState? = null,
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
@@ -148,6 +151,7 @@ data class PlayerUiState(
     val hasNextEpisode: Boolean = false,
     val nextEpisodeNumber: Int? = null,
     val nextEpisodeLabel: String? = null,
+    val nextEpisodePreResolved: Boolean = false,
     val error: FriendlyError? = null,
     val embeddedAudioTracks: List<EmbeddedAudioOption> = emptyList(),
     val audioVariants: List<StreamAudioVariant> = emptyList(),
@@ -277,7 +281,13 @@ class PlayerViewModel(
 
     private val autoSkippedSegmentIds = mutableSetOf<String>()
     private var skipSegmentsJob: Job? = null
+    private var skipSegmentsLoadedWithDuration: Boolean = false
     private var undoToastJob: Job? = null
+    private var autoSkipIntrosAndRecapsEnabled: Boolean = false
+    private var autoplayNextEpisodeEnabled: Boolean = true
+    internal val nextEpisodePreloadCache: NextEpisodePreloadCache = NextEpisodePreloadCache()
+    private var nextEpisodePreResolveJob: Job? = null
+    private var inFlightPreResolveKey: String? = null
     private val effectiveSkipSegmentsRepo: SkipSegmentsRepository
         get() = skipSegmentsRepository ?: SkipSegmentsRepository(mediaHttpClient, moshi)
 
@@ -397,6 +407,13 @@ class PlayerViewModel(
                         )
                     }
                 }
+                if (source.isAnime &&
+                    duration > 0L &&
+                    !skipSegmentsLoadedWithDuration &&
+                    _uiState.value.skipSegments.isEmpty()
+                ) {
+                    loadSkipSegmentsForActiveEpisode(knownDurationSec = duration / 1_000L)
+                }
             } else if (playbackState == Player.STATE_BUFFERING) {
                 if (reachedFirstFrameForAttempt) {
                     midPlaybackRebufferCount += 1
@@ -434,6 +451,8 @@ class PlayerViewModel(
                             snackbarMessage = "Sleep timer paused playback",
                         )
                     }
+                } else if (autoplayNextEpisodeEnabled && !_uiState.value.isLive && _uiState.value.hasNextEpisode) {
+                    playNextEpisode()
                 }
             }
         }
@@ -569,6 +588,22 @@ class PlayerViewModel(
                 settingsStore.audioSyncOffsetMs.collect { offsetMs ->
                     val clamped = AudioSyncOffsetHelper.clampOffsetMs(offsetMs)
                     _uiState.update { it.copy(audioSyncOffsetMs = clamped) }
+                }
+            }
+            viewModelScope.launch {
+                settingsStore.skipIntroEnabled.collect { enabled ->
+                    _uiState.update { it.copy(skipIntroButtonEnabled = enabled) }
+                }
+            }
+            viewModelScope.launch {
+                settingsStore.autoSkipIntrosAndRecaps.collect { enabled ->
+                    autoSkipIntrosAndRecapsEnabled = enabled
+                    _uiState.update { it.copy(autoSkipIntrosAndRecaps = enabled) }
+                }
+            }
+            viewModelScope.launch {
+                settingsStore.autoplayNextEpisode.collect { enabled ->
+                    autoplayNextEpisodeEnabled = enabled
                 }
             }
         }
@@ -1345,7 +1380,10 @@ class PlayerViewModel(
         }
 
         skipSegmentsJob?.cancel()
+        skipSegmentsLoadedWithDuration = false
         autoSkippedSegmentIds.clear()
+        nextEpisodePreResolveJob?.cancel()
+        inFlightPreResolveKey = null
 
         // Completely reset duration, buffered timeline, subtitle cues, and selected subtitle state
         // before attaching the new stream so stale values (e.g. 18:05 / 00:00) never bleed over.
@@ -1387,6 +1425,7 @@ class PlayerViewModel(
                 embedWebUrl = null,
                 skipSegments = emptyList(),
                 autoSkipUndoToast = null,
+                nextEpisodePreResolved = false,
                 isOfflineError = false,
                 currentPositionMs = startPositionMs,
                 bufferedPositionMs = 0L,
@@ -1402,7 +1441,12 @@ class PlayerViewModel(
         } else if (source.isSeries) {
             updateNextEpisodeState()
         }
-        loadSkipSegmentsForActiveEpisode()
+        loadSkipSegmentsForActiveEpisode(
+            knownDurationSec = playback.durationSeconds
+                ?: expectedDurationSec
+                ?: (lastKnownDurationMs / 1_000L).takeIf { it > 0L }
+                ?: 0L,
+        )
     }
 
     /**
@@ -2790,18 +2834,37 @@ class PlayerViewModel(
         player.trackSelectionParameters = builder.build()
     }
 
-    fun skipIntro() {
+    /**
+     * Skips a specific detected Intro, Recap, or Outro segment cleanly and displays an Undo toast.
+     */
+    fun skipSegment(segment: SkipSegment) {
         if (_uiState.value.isLive) return
         val currentPos = _playerFlow.value?.currentPosition ?: _uiState.value.currentPositionMs
+        autoSkippedSegmentIds.add(segment.id)
+        seekTo(segment.endMs)
+        showAutoSkipUndoToast(segment, previousPositionMs = currentPos)
+    }
+
+    /**
+     * Skips the active Intro/Recap segment if one is known from AniSkip/IntroDB; otherwise falls
+     * back cleanly to the +85s jump. Returns `true` when an exact segment was skipped, `false` when
+     * the +85s fallback was used.
+     */
+    fun skipIntro(): Boolean {
+        if (_uiState.value.isLive) return false
+        val currentPos = _playerFlow.value?.currentPosition ?: _uiState.value.currentPositionMs
         val activeSegment = _uiState.value.skipSegments.firstOrNull { seg ->
+            (seg.type == SkipSegmentType.INTRO || seg.type == SkipSegmentType.RECAP) &&
+                currentPos in seg.startMs until seg.endMs
+        } ?: _uiState.value.skipSegments.firstOrNull { seg ->
             seg.type == SkipSegmentType.INTRO && currentPos < seg.endMs
         }
-        if (activeSegment != null) {
-            autoSkippedSegmentIds.add(activeSegment.id)
-            seekTo(activeSegment.endMs)
-            showAutoSkipUndoToast(activeSegment, previousPositionMs = currentPos)
+        return if (activeSegment != null) {
+            skipSegment(activeSegment)
+            true
         } else {
             seekBy(SKIP_INTRO_DELTA_MS)
+            false
         }
     }
 
@@ -2813,31 +2876,55 @@ class PlayerViewModel(
         seekTo(toast.previousPositionMs)
     }
 
-    private fun loadSkipSegmentsForActiveEpisode() {
+    private fun loadSkipSegmentsForActiveEpisode(knownDurationSec: Long = 0L) {
         skipSegmentsJob?.cancel()
         if (_uiState.value.isLive) return
-        val epNum = currentEpisodeNumber ?: return
+        val effectiveDurationSec = knownDurationSec.coerceAtLeast(0L)
+        if (effectiveDurationSec > 0L) {
+            skipSegmentsLoadedWithDuration = true
+        }
         skipSegmentsJob = viewModelScope.launch {
             val segments = when {
                 source.isAnime -> {
-                    val malId = animeItemForCollection.malId
-                        ?: animeRepository?.getAnimeDetails(anilistId)?.let { res ->
-                            (res as? AnimeServiceResult.Success)?.data?.malId
-                        }
+                    val epNum = currentEpisodeNumber ?: return@launch
+                    val malId = effectiveSkipSegmentsRepo.resolveMalIdForAnime(
+                        anilistId = anilistId,
+                        knownMalId = animeItemForCollection.malId,
+                    ) ?: animeRepository?.getAnimeDetails(anilistId)?.let { res ->
+                        (res as? AnimeServiceResult.Success)?.data?.malId
+                    }
                     if (malId != null && malId > 0) {
-                        effectiveSkipSegmentsRepo.getAnimeSkipSegments(malId = malId, episodeNumber = epNum)
+                        effectiveSkipSegmentsRepo.getAnimeSkipSegments(
+                            malId = malId,
+                            episodeNumber = epNum,
+                            episodeLengthSec = effectiveDurationSec,
+                        )
                     } else {
                         emptyList()
                     }
                 }
                 source.isSeries -> {
+                    val epNum = currentEpisodeNumber ?: return@launch
                     val season = currentSeasonNumber ?: 1
-                    if (exactId.startsWith("tt", ignoreCase = true)) {
+                    val imdbId = resolvedImdbId
+                        ?: exactId.takeIf { it.startsWith("tt", ignoreCase = true) }
+                        ?: resolveImdbIdForSubtitles()?.also { resolvedImdbId = it }
+                    if (!imdbId.isNullOrBlank()) {
                         effectiveSkipSegmentsRepo.getSeriesSkipSegments(
-                            imdbId = exactId,
+                            imdbId = imdbId,
                             seasonNumber = season,
                             episodeNumber = epNum,
                         )
+                    } else {
+                        emptyList()
+                    }
+                }
+                source == MediaSource.CINEMETA_MOVIE || source == MediaSource.TMDB_MOVIE -> {
+                    val imdbId = resolvedImdbId
+                        ?: exactId.takeIf { it.startsWith("tt", ignoreCase = true) }
+                        ?: resolveImdbIdForSubtitles()?.also { resolvedImdbId = it }
+                    if (!imdbId.isNullOrBlank()) {
+                        effectiveSkipSegmentsRepo.getMovieSkipSegments(imdbId = imdbId)
                     } else {
                         emptyList()
                     }
@@ -2850,17 +2937,34 @@ class PlayerViewModel(
         }
     }
 
-    internal fun evaluateAutoSkipAtPosition(positionMs: Long) {
+    internal fun setAutoSkipIntrosAndRecapsForTest(enabled: Boolean) {
+        autoSkipIntrosAndRecapsEnabled = enabled
+        _uiState.update { it.copy(autoSkipIntrosAndRecaps = enabled) }
+    }
+
+    internal fun setSkipSegmentsForTest(segments: List<SkipSegment>) {
+        autoSkippedSegmentIds.clear()
+        _uiState.update { it.copy(skipSegments = segments) }
+    }
+
+    /**
+     * Evaluates Auto-Skip Intros & Recaps when enabled in Settings -> Playback & Subtitles.
+     * Never auto-skips Outro segments (those display the floating Skip Credits / Next Episode pill).
+     */
+    internal fun evaluateAutoSkipAtPosition(positionMs: Long): Boolean {
+        if (!autoSkipIntrosAndRecapsEnabled) return false
         val segments = _uiState.value.skipSegments
-        if (segments.isEmpty() || _uiState.value.isLive) return
+        if (segments.isEmpty() || _uiState.value.isLive) return false
         val match = segments.firstOrNull { seg ->
-            seg.id !in autoSkippedSegmentIds &&
+            (seg.type == SkipSegmentType.INTRO || seg.type == SkipSegmentType.RECAP) &&
+                seg.id !in autoSkippedSegmentIds &&
                 positionMs in seg.startMs until (seg.endMs - 1_500L)
-        } ?: return
+        } ?: return false
 
         autoSkippedSegmentIds.add(match.id)
         seekTo(match.endMs)
         showAutoSkipUndoToast(match, previousPositionMs = positionMs)
+        return true
     }
 
     private fun showAutoSkipUndoToast(segment: SkipSegment, previousPositionMs: Long) {
@@ -2887,6 +2991,188 @@ class PlayerViewModel(
         }
     }
 
+    /**
+     * Background Next-Episode Pre-Resolution:
+     * Once an Anime or TV Series episode passes 80% completion OR has <= 3 minutes remaining,
+     * pre-resolves episode N + 1 on Dispatchers.IO (checking Offline Downloads first, then
+     * StreamOrchestrator / anime stream coordinator) and caches the winning verified stream +
+     * backup mirror queue in memory for 10 minutes.
+     */
+    internal fun maybePreResolveNextEpisode(positionMs: Long, durationMs: Long) {
+        val state = _uiState.value
+        if (!NextEpisodePreloadCache.shouldTriggerPreResolution(
+                positionMs = positionMs,
+                durationMs = durationMs,
+                hasNextEpisode = state.hasNextEpisode,
+                isLive = state.isLive,
+                isEpisodic = source.isSeries || source.isAnime,
+            )
+        ) {
+            return
+        }
+
+        if (source.isAnime) {
+            val next = findNextAnimeEpisode() ?: return
+            val track = state.animeAudioTrack
+            val key = NextEpisodePreloadCache.buildEpisodeKey(
+                source = MediaSource.ANIME,
+                exactId = anilistId.toString(),
+                seasonNumber = null,
+                episodeNumber = next.number,
+                animeAudioTrack = track,
+            )
+            if (nextEpisodePreloadCache.peekIfValid(key) != null) {
+                if (!state.nextEpisodePreResolved) {
+                    _uiState.update { it.copy(nextEpisodePreResolved = true) }
+                }
+                return
+            }
+            if (inFlightPreResolveKey == key && nextEpisodePreResolveJob?.isActive == true) return
+            inFlightPreResolveKey = key
+            nextEpisodePreResolveJob?.cancel()
+            nextEpisodePreResolveJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    // 1. Check Offline Downloads first for instantaneous resolution
+                    val offline = offlineDownloadRepository?.getCompletedAnimeDownload(
+                        anilistId = anilistId,
+                        episodeId = next.episodeId,
+                        episodeNumber = next.number,
+                    )
+                    if (offline != null) {
+                        val offlinePlayback = ResolvedPlayback(
+                            exactId = anilistId.toString(),
+                            source = MediaSource.ANIME,
+                            title = offline.title.ifBlank { animeItemForCollection.title },
+                            streamUrl = offline.streamUrl,
+                            mimeType = offline.mimeType,
+                            durationSeconds = null,
+                            isLive = false,
+                            externalSubtitles = offline.toExternalSubtitles(),
+                            headers = offline.headers,
+                            requestHeaders = offline.effectiveHeadersMap(),
+                            providerId = "offline_cache",
+                            episodeNumber = next.number,
+                            fromCache = true,
+                            standaloneAudioUrl = offline.effectiveLocalAudioUri(),
+                            standaloneAudioLanguage = offline.audioLanguage,
+                            isOfflinePlayback = true,
+                        )
+                        nextEpisodePreloadCache.put(key, offlinePlayback, isOffline = true)
+                        _uiState.update { it.copy(nextEpisodePreResolved = true) }
+                        return@launch
+                    }
+
+                    // 2. Otherwise pre-resolve via on-device Anime stream coordinator
+                    val repo = animeRepository ?: return@launch
+                    val res = repo.getEpisodeStream(
+                        anilistId = anilistId,
+                        episodeNumber = next.number,
+                        episodeId = next.episodeId,
+                        audioTrack = track,
+                        forceRefresh = false,
+                        preferredProviderId = preferredProviderId,
+                        excludeProviderIds = excludedProvidersForSession.toSet(),
+                    )
+                    if (res is AnimeServiceResult.Success) {
+                        val mapped = mapAnimeStreamToResolvedPlayback(res.data)
+                            .copy(fromCache = res.fromCache)
+                        nextEpisodePreloadCache.put(key, mapped, isOffline = false)
+                        _uiState.update { it.copy(nextEpisodePreResolved = true) }
+                    }
+                } catch (e: Exception) {
+                    AppLogger.w("PlayerViewModel", "Background next-anime pre-resolve skipped", e)
+                } finally {
+                    if (inFlightPreResolveKey == key) inFlightPreResolveKey = null
+                }
+            }
+        } else if (source.isSeries) {
+            val next = findNextEpisodeTarget() ?: return
+            val key = NextEpisodePreloadCache.buildEpisodeKey(
+                source = source,
+                exactId = exactId,
+                seasonNumber = next.seasonNumber,
+                episodeNumber = next.episodeNumber,
+            )
+            if (nextEpisodePreloadCache.peekIfValid(key) != null) {
+                if (!state.nextEpisodePreResolved) {
+                    _uiState.update { it.copy(nextEpisodePreResolved = true) }
+                }
+                return
+            }
+            if (inFlightPreResolveKey == key && nextEpisodePreResolveJob?.isActive == true) return
+            inFlightPreResolveKey = key
+            nextEpisodePreResolveJob?.cancel()
+            nextEpisodePreResolveJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    // 1. Check Offline Downloads first for instantaneous resolution
+                    val offline = offlineDownloadRepository?.getCompletedDownload(
+                        mediaId = exactId,
+                        season = next.seasonNumber,
+                        episode = next.episodeNumber,
+                    )
+                    if (offline != null) {
+                        val offlinePlayback = ResolvedPlayback(
+                            source = source,
+                            exactId = exactId,
+                            title = offline.title.ifBlank { initialTitle },
+                            streamUrl = offline.streamUrl,
+                            mimeType = offline.mimeType,
+                            durationSeconds = next.runtimeMinutes?.toLong()?.times(60L),
+                            isLive = false,
+                            externalSubtitles = offline.toExternalSubtitles(),
+                            headers = offline.headers,
+                            requestHeaders = offline.effectiveHeadersMap(),
+                            providerId = "offline_cache",
+                            seasonNumber = next.seasonNumber,
+                            episodeNumber = next.episodeNumber,
+                            fromCache = true,
+                            standaloneAudioUrl = offline.effectiveLocalAudioUri(),
+                            standaloneAudioLanguage = offline.audioLanguage,
+                            isOfflinePlayback = true,
+                        )
+                        nextEpisodePreloadCache.put(key, offlinePlayback, isOffline = true)
+                        _uiState.update { it.copy(nextEpisodePreResolved = true) }
+                        return@launch
+                    }
+
+                    // 2. Otherwise pre-run StreamOrchestrator via PlaybackResolver
+                    val resolver = playbackResolver ?: return@launch
+                    val streamLookupId = if (source.supportsStreamAdapter && !exactId.startsWith("tt", ignoreCase = true)) {
+                        resolvedImdbId
+                            ?: resolveImdbIdForSubtitles()?.also { resolvedImdbId = it }
+                            ?: exactId
+                    } else {
+                        exactId
+                    }
+                    val res = resolver.resolve(
+                        source = source,
+                        exactId = streamLookupId,
+                        expectedDurationSeconds = next.runtimeMinutes?.toLong()?.times(60L),
+                        seasonNumber = next.seasonNumber,
+                        episodeNumber = next.episodeNumber,
+                        forceRefresh = false,
+                        preferredAudioLanguage = preferredAudioPref,
+                        preferredProviderId = preferredProviderId,
+                        excludeProviderIds = excludedProvidersForSession.toSet(),
+                    )
+                    if (res is PlaybackResolutionResult.Success) {
+                        val normalized = if (res.playback.exactId.equals(streamLookupId, ignoreCase = true)) {
+                            res.playback.copy(exactId = exactId)
+                        } else {
+                            res.playback
+                        }
+                        nextEpisodePreloadCache.put(key, normalized, isOffline = false)
+                        _uiState.update { it.copy(nextEpisodePreResolved = true) }
+                    }
+                } catch (e: Exception) {
+                    AppLogger.w("PlayerViewModel", "Background next-episode pre-resolve skipped", e)
+                } finally {
+                    if (inFlightPreResolveKey == key) inFlightPreResolveKey = null
+                }
+            }
+        }
+    }
+
     fun playNextEpisode() {
         if (source.isAnime) {
             val next = findNextAnimeEpisode() ?: return
@@ -2908,7 +3194,34 @@ class PlayerViewModel(
         lastKnownDurationMs = 0L
         retriedExpiredStream = false
         attemptedFallbackRecovery = false
+        failedStreamUrlsForSession.clear()
         updateNextAnimeEpisodeIndicator()
+
+        val preloadKey = NextEpisodePreloadCache.buildEpisodeKey(
+            source = MediaSource.ANIME,
+            exactId = anilistId.toString(),
+            seasonNumber = null,
+            episodeNumber = episode.number,
+            animeAudioTrack = _uiState.value.animeAudioTrack,
+        )
+        val preResolved = nextEpisodePreloadCache.consumeIfValid(preloadKey)
+        if (preResolved != null) {
+            lastStreamWasFromCache = preResolved.playback.fromCache
+            _uiState.update {
+                it.copy(
+                    seasonNumber = currentSeasonNumber,
+                    episodeNumber = currentEpisodeNumber,
+                    nextEpisodePreResolved = false,
+                )
+            }
+            applyResolvedPlayback(
+                playback = preResolved.playback,
+                startPositionMs = 0L,
+                playWhenReady = true,
+            )
+            refreshServerStatuses()
+            return
+        }
         resolveAndPrepare(forceRefresh = false, explicitStartPosMs = 0L)
     }
 
@@ -2922,10 +3235,37 @@ class PlayerViewModel(
         lastKnownDurationMs = 0L
         retriedExpiredStream = false
         attemptedFallbackRecovery = false
+        failedStreamUrlsForSession.clear()
         if (switchedSeason) {
             loadSeasonEpisodeContext(target.seasonNumber)
         } else {
             updateNextEpisodeState()
+        }
+
+        val preloadKey = NextEpisodePreloadCache.buildEpisodeKey(
+            source = source,
+            exactId = exactId,
+            seasonNumber = target.seasonNumber,
+            episodeNumber = target.episodeNumber,
+        )
+        val preResolved = nextEpisodePreloadCache.consumeIfValid(preloadKey)
+        if (preResolved != null) {
+            lastStreamWasFromCache = preResolved.playback.fromCache
+            _uiState.update {
+                it.copy(
+                    seasonNumber = currentSeasonNumber,
+                    episodeNumber = currentEpisodeNumber,
+                    nextEpisodePreResolved = false,
+                )
+            }
+            applyResolvedPlayback(
+                playback = preResolved.playback,
+                startPositionMs = 0L,
+                playWhenReady = true,
+            )
+            refreshServerStatuses()
+            fetchFallbackSubtitlesIfNeeded(preResolved.playback)
+            return
         }
         resolveAndPrepare(forceRefresh = false, explicitStartPosMs = 0L)
     }
@@ -3333,6 +3673,7 @@ class PlayerViewModel(
                         }
                         if (player.isPlaying) {
                             evaluateAutoSkipAtPosition(pos)
+                            maybePreResolveNextEpisode(positionMs = pos, durationMs = dur)
                             evaluatePostWatchReactionPrompt(posMs = pos, durationMs = dur)
                             // A-B Repeat Loop enforcement
                             val ab = _uiState.value.abRepeat
@@ -3452,6 +3793,8 @@ class PlayerViewModel(
         saveProgressJob?.cancel()
         fallbackSubtitleJob?.cancel()
         skipSegmentsJob?.cancel()
+        nextEpisodePreResolveJob?.cancel()
+        inFlightPreResolveKey = null
         undoToastJob?.cancel()
         bufferingStallWatchdogJob?.cancel()
         audioDspController.release()

@@ -181,10 +181,13 @@
     <string name="details_franchise_badge">COLLECTION</string>
     <string name="player_quality_title">Video Quality</string>
     <string name="player_quality_cd">Video quality</string>
-    <string name="player_next_episode">Next Ep</string>
+    <string name="player_next_episode">Next Episode</string>
     <string name="player_next_episode_cd">Play next episode</string>
     <string name="player_skip_intro">Skip Intro (+85s)</string>
-    <string name="player_skip_intro_cd">Skip intro 85 seconds forward</string>
+    <string name="player_skip_intro_exact">Skip Intro</string>
+    <string name="player_skip_recap">Skip Recap</string>
+    <string name="player_skip_credits">Skip Credits</string>
+    <string name="player_skip_intro_cd">Skip intro</string>
     <string name="player_subtitle_size_label">Subtitle Size</string>
     <string name="player_subtitle_color_label">Subtitle Color</string>
     <string name="player_subtitle_preview">Sample subtitle appearance</string>
@@ -443,7 +446,9 @@
     <string name="settings_autoplay_next">Autoplay Next Episode</string>
     <string name="settings_autoplay_next_desc">Automatically queue the next episode as credits roll.</string>
     <string name="settings_skip_intro_pref">Show Skip Intro Button</string>
-    <string name="settings_skip_intro_pref_desc">Offer one-tap intro skipping during series and anime playback.</string>
+    <string name="settings_skip_intro_pref_desc">Offer one-tap intro, recap, and outro skip pills during playback.</string>
+    <string name="settings_auto_skip_intros_recaps">Auto-Skip Intros &amp; Recaps</string>
+    <string name="settings_auto_skip_intros_recaps_desc">Automatically jump past detected intros and recaps with an Undo option.</string>
 
     <!-- 3-Tier Content Reactions, Personalization & Reset -->
     <string name="reaction_love">Love</string>

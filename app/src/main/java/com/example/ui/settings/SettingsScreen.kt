@@ -168,6 +168,7 @@ fun SettingsScreen(
                     onSelectSubtitleBgOpacity = viewModel::setSubtitleBgOpacity,
                     onToggleAutoplayNext = viewModel::setAutoplayNextEpisode,
                     onToggleSkipIntro = viewModel::setSkipIntroEnabled,
+                    onToggleAutoSkipIntrosAndRecaps = viewModel::setAutoSkipIntrosAndRecaps,
                 )
 
                 MoreSubView.LANGUAGE_REGION -> LanguageRegionSubScreen(

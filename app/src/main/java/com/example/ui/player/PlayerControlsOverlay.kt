@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.anime.domain.model.AnimeEpisode
 import com.example.core.DurationUtils
+import com.example.data.remote.subtitles.SkipSegment
 import com.example.data.remote.subtitles.SkipSegmentType
 import com.example.domain.model.MediaItem
 import com.example.domain.model.TvEpisode
@@ -81,23 +82,81 @@ internal fun formatPlayerHeaderTitle(state: PlayerUiState): String {
     }
 }
 
+internal const val FALLBACK_SKIP_INTRO_WINDOW_MS: Long = 180_000L // First 3 minutes
+
 /**
- * Smart visibility rule for the floating `Skip Intro` pill:
- * Shown ONLY while playback is inside an active INTRO/RECAP segment, or (for episodic titles
- * without external skip timestamps) during the standard intro window (5s..120s).
+ * Timestamp-gated JioHotstar floating pill action shown in the bottom-right corner while playback
+ * is inside a detected Intro, Recap, Outro, or fallback 3-minute intro window.
  */
-internal fun shouldShowSkipIntroPill(state: PlayerUiState): Boolean {
-    if (state.isLive || state.durationMs <= 0L) return false
-    val introOrRecap = state.skipSegments.filter {
-        it.type == SkipSegmentType.INTRO || it.type == SkipSegmentType.RECAP
-    }
-    if (introOrRecap.isNotEmpty()) {
-        return introOrRecap.any { seg ->
-            state.currentPositionMs in seg.startMs..seg.endMs
+internal sealed interface FloatingSkipPillAction {
+    data class SkipRecap(val segment: SkipSegment) : FloatingSkipPillAction
+    data class SkipIntro(val segment: SkipSegment) : FloatingSkipPillAction
+    data object SkipIntroFallback : FloatingSkipPillAction
+    data class SkipCredits(val segment: SkipSegment) : FloatingSkipPillAction
+    data class NextEpisode(val outroSegment: SkipSegment? = null) : FloatingSkipPillAction
+}
+
+internal fun resolveActiveFloatingSkipPill(state: PlayerUiState): FloatingSkipPillAction? {
+    if (state.isLive || state.durationMs <= 0L) return null
+    val pos = state.currentPositionMs
+
+    // 1. Exact Recap segment takes top priority while inside it
+    state.skipSegments.firstOrNull { seg ->
+        seg.type == SkipSegmentType.RECAP && pos in seg.startMs until seg.endMs
+    }?.let { return FloatingSkipPillAction.SkipRecap(it) }
+
+    // 2. Exact Intro segment
+    state.skipSegments.firstOrNull { seg ->
+        seg.type == SkipSegmentType.INTRO && pos in seg.startMs until seg.endMs
+    }?.let { return FloatingSkipPillAction.SkipIntro(it) }
+
+    // 3. Exact Outro segment: Next Episode when episodic has next ep, otherwise Skip Credits
+    state.skipSegments.firstOrNull { seg ->
+        seg.type == SkipSegmentType.OUTRO && pos in seg.startMs..seg.endMs
+    }?.let { outro ->
+        return if (state.hasNextEpisode) {
+            FloatingSkipPillAction.NextEpisode(outroSegment = outro)
+        } else {
+            FloatingSkipPillAction.SkipCredits(segment = outro)
         }
     }
+
+    // 4. Final 90 seconds fallback for Next Episode when no Outro timestamp was provided
+    if (state.hasNextEpisode) {
+        val remainingMs = (state.durationMs - pos).coerceAtLeast(0L)
+        if (remainingMs in 0L..90_000L) {
+            return FloatingSkipPillAction.NextEpisode(outroSegment = null)
+        }
+    }
+
+    // 5. Graceful +85s manual Skip Intro fallback during the first 3 minutes when neither API returned Intro/Recap
+    val hasRealIntroOrRecap = state.skipSegments.any {
+        it.type == SkipSegmentType.INTRO || it.type == SkipSegmentType.RECAP
+    }
     val isEpisodic = state.isSeries || state.isAnime || state.episodeNumber != null
-    return isEpisodic && state.currentPositionMs in 5_000L..120_000L
+    if (!hasRealIntroOrRecap &&
+        state.skipIntroButtonEnabled &&
+        isEpisodic &&
+        pos in 0L..FALLBACK_SKIP_INTRO_WINDOW_MS
+    ) {
+        return FloatingSkipPillAction.SkipIntroFallback
+    }
+    return null
+}
+
+/**
+ * Smart visibility rule for the floating `Skip Intro` / `Skip Recap` pill:
+ * Shown ONLY while playback is inside an active INTRO/RECAP segment, or (for episodic titles
+ * without external skip timestamps) during the first 3 minutes (0s..180s).
+ */
+internal fun shouldShowSkipIntroPill(state: PlayerUiState): Boolean {
+    return when (resolveActiveFloatingSkipPill(state)) {
+        is FloatingSkipPillAction.SkipIntro,
+        is FloatingSkipPillAction.SkipRecap,
+        FloatingSkipPillAction.SkipIntroFallback,
+        -> true
+        else -> false
+    }
 }
 
 /**
@@ -106,13 +165,77 @@ internal fun shouldShowSkipIntroPill(state: PlayerUiState): Boolean {
  * or reached the final 90 seconds of the current episode.
  */
 internal fun shouldShowNextEpisodePill(state: PlayerUiState): Boolean {
-    if (state.isLive || !state.hasNextEpisode || state.durationMs <= 0L) return false
-    val outro = state.skipSegments.firstOrNull { it.type == SkipSegmentType.OUTRO }
-    if (outro != null && state.currentPositionMs >= outro.startMs) {
-        return true
+    return resolveActiveFloatingSkipPill(state) is FloatingSkipPillAction.NextEpisode
+}
+
+@Composable
+internal fun FloatingSmartSkipPill(
+    action: FloatingSkipPillAction,
+    onSkipSegment: (SkipSegment) -> Unit,
+    onSkipIntroFallback: () -> Unit,
+    onNextEpisode: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isPrimaryAccent = action is FloatingSkipPillAction.NextEpisode
+    val (label, testTagName, onClick) = when (action) {
+        is FloatingSkipPillAction.SkipRecap -> Triple(
+            stringResource(R.string.player_skip_recap),
+            "player_skip_recap_button",
+            { onSkipSegment(action.segment) },
+        )
+        is FloatingSkipPillAction.SkipIntro -> Triple(
+            stringResource(R.string.player_skip_intro_exact),
+            "player_skip_intro_button",
+            { onSkipSegment(action.segment) },
+        )
+        FloatingSkipPillAction.SkipIntroFallback -> Triple(
+            stringResource(R.string.player_skip_intro),
+            "player_skip_intro_button",
+            onSkipIntroFallback,
+        )
+        is FloatingSkipPillAction.SkipCredits -> Triple(
+            stringResource(R.string.player_skip_credits),
+            "player_skip_credits_button",
+            { onSkipSegment(action.segment) },
+        )
+        is FloatingSkipPillAction.NextEpisode -> Triple(
+            if (action.outroSegment != null) {
+                "${stringResource(R.string.player_skip_credits)} • ${stringResource(R.string.player_next_episode)}"
+            } else {
+                stringResource(R.string.player_next_episode)
+            },
+            "player_next_episode_button",
+            onNextEpisode,
+        )
     }
-    val remainingMs = (state.durationMs - state.currentPositionMs).coerceAtLeast(0L)
-    return remainingMs in 0L..90_000L
+
+    Surface(
+        onClick = onClick,
+        color = if (isPrimaryAccent) Color(0xFF6C5CE7) else Color(0xD90E0E1A),
+        shape = RoundedCornerShape(999.dp),
+        border = if (isPrimaryAccent) {
+            BorderStroke(1.dp, Color(0xFF8B5CF6))
+        } else {
+            BorderStroke(1.dp, Color.White.copy(alpha = 0.35f))
+        },
+        modifier = modifier
+            .height(44.dp)
+            .testTag(testTagName),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 16.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (isPrimaryAccent) FontWeight.Bold else FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 1,
+            )
+        }
+    }
 }
 
 @Composable
@@ -137,12 +260,12 @@ internal fun PlayerControlsOverlay(
     onToggleFullscreen: () -> Unit,
     onOpenCast: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    onSkipSegment: (SkipSegment) -> Unit = { onSkipIntro() },
 ) {
     val headerTitle = remember(state.baseTitle, state.title, state.isSeries, state.isAnime, state.seasonNumber, state.episodeNumber) {
         formatPlayerHeaderTitle(state)
     }
-    val showSkipIntro = shouldShowSkipIntroPill(state)
-    val showNextEpisode = shouldShowNextEpisodePill(state)
+    val activeSkipPill = resolveActiveFloatingSkipPill(state)
     val remainingMs = if (state.durationMs > 0L) (state.durationMs - state.currentPositionMs).coerceAtLeast(0L) else 0L
 
     Box(
@@ -320,7 +443,7 @@ internal fun PlayerControlsOverlay(
                 .align(Alignment.BottomCenter),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (showSkipIntro || showNextEpisode) {
+            if (activeSkipPill != null) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -328,52 +451,12 @@ internal fun PlayerControlsOverlay(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (showSkipIntro) {
-                        Surface(
-                            onClick = onSkipIntro,
-                            color = Color(0xCC0E0E1A),
-                            shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
-                            modifier = Modifier
-                                .height(40.dp)
-                                .testTag("player_skip_intro_button"),
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.player_skip_intro),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color.White,
-                                )
-                            }
-                        }
-                    }
-                    if (showNextEpisode) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            onClick = onNextEpisode,
-                            color = Color(0xFF6C5CE7),
-                            shape = RoundedCornerShape(999.dp),
-                            modifier = Modifier
-                                .height(40.dp)
-                                .testTag("player_next_episode_button"),
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.player_next_episode),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                )
-                            }
-                        }
-                    }
+                    FloatingSmartSkipPill(
+                        action = activeSkipPill,
+                        onSkipSegment = onSkipSegment,
+                        onSkipIntroFallback = onSkipIntro,
+                        onNextEpisode = onNextEpisode,
+                    )
                 }
             }
 

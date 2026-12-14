@@ -1,9 +1,20 @@
 package com.example.anime.data.remote.anilist
 
+import com.example.core.AppLogger
+import com.example.core.UrlSecurity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import java.util.concurrent.ConcurrentHashMap
+
 /**
- * Lightweight offline AniList <-> MAL <-> Kitsu <-> IMDb mapping entry (Fribb anime-lists style)
- * enabling instant cross-provider resolution (Stremio addons via IMDb ID, Hindi anime extractors,
- * and reliable long-running episode counts with zero external API latency).
+ * Lightweight offline + remote-hydratable AniList <-> MAL <-> Kitsu <-> IMDb mapping entry
+ * (Fribb anime-lists schema) enabling instant cross-provider resolution for Stremio addons,
+ * AniSkip MAL ID lookups, Hindi anime extractors, and reliable long-running episode counts.
  */
 data class AnimeCrossIdMapping(
     val anilistId: Int,
@@ -61,6 +72,11 @@ object AnimeIdMappingRepository {
         .filter { !it.imdbId.isNullOrBlank() }
         .associateBy { it.imdbId!!.lowercase() }
 
+    private val remoteAnilistToMalMap = ConcurrentHashMap<Int, Int>()
+    private val remoteLoadMutex = Mutex()
+    @Volatile
+    private var remoteLoadedUrl: String? = null
+
     fun findByAnilistId(anilistId: Int): AnimeCrossIdMapping? = byAnilistId[anilistId]
 
     fun findByMalId(malId: Int): AnimeCrossIdMapping? = byMalId[malId]
@@ -69,6 +85,78 @@ object AnimeIdMappingRepository {
         imdbId?.trim()?.lowercase()?.let { byImdbId[it] }
 
     fun resolveImdbIdForAnilist(anilistId: Int): String? = byAnilistId[anilistId]?.imdbId
+
+    fun resolveBundledMalIdForAnilist(anilistId: Int): Int? =
+        byAnilistId[anilistId]?.malId ?: remoteAnilistToMalMap[anilistId]
+
+    /**
+     * Resolves a MyAnimeList ID for an AniList ID using the bundled mapping first, then
+     * hydrating once from the configured remote Fribb `anime-list-full.json` via the app's
+     * DoH-enabled `OkHttpClient`.
+     */
+    suspend fun resolveMalIdForAnilist(
+        anilistId: Int,
+        httpClient: OkHttpClient? = null,
+        remoteMapUrl: String? = null,
+    ): Int? {
+        if (anilistId <= 0) return null
+        byAnilistId[anilistId]?.malId?.let { return it }
+        remoteAnilistToMalMap[anilistId]?.let { return it }
+
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(remoteMapUrl) ?: return null
+        val client = httpClient ?: return null
+        hydrateRemoteIndexIfNeeded(client, safeUrl)
+        return remoteAnilistToMalMap[anilistId]
+    }
+
+    internal fun parseFribbAnimeListJson(rawJson: String): Map<Int, Int> {
+        val parsed = HashMap<Int, Int>()
+        runCatching {
+            val array = JSONArray(rawJson)
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val anilist = obj.optInt("anilist_id", -1)
+                val mal = obj.optInt("mal_id", -1)
+                if (anilist > 0 && mal > 0) {
+                    parsed[anilist] = mal
+                }
+            }
+        }
+        return parsed
+    }
+
+    internal fun clearRemoteCacheForTest() {
+        remoteAnilistToMalMap.clear()
+        remoteLoadedUrl = null
+    }
+
+    private suspend fun hydrateRemoteIndexIfNeeded(client: OkHttpClient, safeUrl: String) {
+        if (remoteLoadedUrl == safeUrl && remoteAnilistToMalMap.isNotEmpty()) return
+        remoteLoadMutex.withLock {
+            if (remoteLoadedUrl == safeUrl && remoteAnilistToMalMap.isNotEmpty()) return
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val request = Request.Builder()
+                        .url(safeUrl)
+                        .header("Accept", "application/json")
+                        .get()
+                        .build()
+                    client.newCall(request).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use
+                        val body = resp.body?.string().orEmpty()
+                        if (body.isBlank()) return@use
+                        val parsed = parseFribbAnimeListJson(body)
+                        if (parsed.isNotEmpty()) {
+                            remoteAnilistToMalMap.putAll(parsed)
+                            remoteLoadedUrl = safeUrl
+                        }
+                    }
+                }.onFailure { err ->
+                    AppLogger.w("AnimeIdMappingRepo", "Remote Fribb anime ID map load skipped", err)
+                }
+            }
+        }
+    }
 
     fun hasKnownHindiDub(anilistId: Int): Boolean = byAnilistId[anilistId]?.hasHindiDub == true
 

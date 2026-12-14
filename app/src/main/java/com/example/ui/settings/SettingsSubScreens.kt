@@ -100,6 +100,7 @@ internal fun PlaybackAndSubtitlesSubScreen(
     onSelectSubtitleBgOpacity: (SubtitleBgOpacityOption) -> Unit,
     onToggleAutoplayNext: (Boolean) -> Unit,
     onToggleSkipIntro: (Boolean) -> Unit,
+    onToggleAutoSkipIntrosAndRecaps: (Boolean) -> Unit = {},
 ) {
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -141,6 +142,14 @@ internal fun PlaybackAndSubtitlesSubScreen(
                     checked = state.skipIntroEnabled,
                     onCheckedChange = onToggleSkipIntro,
                     switchTestTag = "settings_skip_intro_switch",
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+                SettingsToggleRow(
+                    title = stringResource(R.string.settings_auto_skip_intros_recaps),
+                    subtitle = stringResource(R.string.settings_auto_skip_intros_recaps_desc),
+                    checked = state.autoSkipIntrosAndRecaps,
+                    onCheckedChange = onToggleAutoSkipIntrosAndRecaps,
+                    switchTestTag = "settings_auto_skip_intros_recaps_switch",
                 )
             }
         }

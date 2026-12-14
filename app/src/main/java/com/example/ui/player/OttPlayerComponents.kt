@@ -249,27 +249,46 @@ fun OttScrubBar(
                     color = Color.White.copy(alpha = 0.48f),
                     size = androidx.compose.ui.geometry.Size(size.width * bufferedFraction, trackHeight),
                 )
-                skipSegments.forEach { seg ->
-                    val startFrac = (seg.startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                    val endFrac = (seg.endMs.toFloat() / durationMs.toFloat()).coerceIn(startFrac, 1f)
-                    val segWidth = ((endFrac - startFrac) * size.width).coerceAtLeast(3f)
-                    val markerColor = when (seg.type) {
-                        SkipSegmentType.INTRO -> Color(0xFF38BDF8)
-                        SkipSegmentType.RECAP -> Color(0xFFFBBF24)
-                        SkipSegmentType.OUTRO -> Color(0xFFA78BFA)
-                    }
-                    drawRect(
-                        color = markerColor,
-                        topLeft = androidx.compose.ui.geometry.Offset(startFrac * size.width, 0f),
-                        size = androidx.compose.ui.geometry.Size(segWidth, trackHeight),
-                    )
-                }
                 if (playedFraction > 0f) {
                     drawRect(
                         brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
                             colors = listOf(Color(0xFF6C5CE7), Color(0xFFE11D48)),
                         ),
                         size = androidx.compose.ui.geometry.Size(size.width * playedFraction, trackHeight),
+                    )
+                }
+                // Subtle translucent amber/indigo zone highlights & edge ticks for detected Intro, Recap, and Outro
+                skipSegments.forEach { seg ->
+                    val startFrac = (seg.startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                    val endFrac = (seg.endMs.toFloat() / durationMs.toFloat()).coerceIn(startFrac, 1f)
+                    val startX = startFrac * size.width
+                    val segWidth = ((endFrac - startFrac) * size.width).coerceAtLeast(4f)
+                    val zoneColor = when (seg.type) {
+                        SkipSegmentType.INTRO -> Color(0x99F59E0B) // Translucent amber
+                        SkipSegmentType.RECAP -> Color(0x99FBBF24) // Translucent warm amber
+                        SkipSegmentType.OUTRO -> Color(0x998B5CF6) // Translucent indigo
+                    }
+                    val tickColor = when (seg.type) {
+                        SkipSegmentType.INTRO -> Color(0xE6FBBF24)
+                        SkipSegmentType.RECAP -> Color(0xE6FDE68A)
+                        SkipSegmentType.OUTRO -> Color(0xE6A78BFA)
+                    }
+                    drawRect(
+                        color = zoneColor,
+                        topLeft = androidx.compose.ui.geometry.Offset(startX, 0f),
+                        size = androidx.compose.ui.geometry.Size(segWidth, trackHeight),
+                    )
+                    // Crisp start & end tick markers
+                    drawRect(
+                        color = tickColor,
+                        topLeft = androidx.compose.ui.geometry.Offset(startX, 0f),
+                        size = androidx.compose.ui.geometry.Size(2.5f, trackHeight),
+                    )
+                    val endX = (startX + segWidth - 2.5f).coerceIn(startX, (size.width - 2.5f).coerceAtLeast(0f))
+                    drawRect(
+                        color = tickColor,
+                        topLeft = androidx.compose.ui.geometry.Offset(endX, 0f),
+                        size = androidx.compose.ui.geometry.Size(2.5f, trackHeight),
                     )
                 }
             }
@@ -308,15 +327,15 @@ fun OttAutoSkipUndoToast(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        color = Color(0xEE101726),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
+        color = Color(0xEB0E0E1A),
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, Color(0xFF8B5CF6).copy(alpha = 0.65f)),
         modifier = modifier.testTag("player_autoskip_undo_toast"),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
                 text = "Skipped $segmentLabel",
@@ -324,16 +343,21 @@ fun OttAutoSkipUndoToast(
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White,
             )
+            Text(
+                text = "•",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.White.copy(alpha = 0.55f),
+            )
             TextButton(
                 onClick = onUndo,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                 modifier = Modifier.testTag("player_autoskip_undo_button"),
             ) {
                 Text(
                     text = "Undo",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = Color(0xFFA78BFA),
                 )
             }
         }
