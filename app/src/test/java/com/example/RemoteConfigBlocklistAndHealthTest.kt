@@ -104,7 +104,7 @@ class RemoteConfigBlocklistAndHealthTest {
         assertEquals(ProviderConfigSource.BUNDLED_ASSET, config.source)
         assertEquals(1, config.schemaVersion)
         assertEquals("2026-12-15", config.updatedAt)
-        assertEquals(6_000L, config.defaults.probeTimeoutMs)
+        assertEquals(15_000L, config.defaults.probeTimeoutMs)
         assertEquals(120L, config.defaults.minEpisodeDurationSec)
         assertEquals(300L, config.defaults.minMovieDurationSec)
         assertEquals("cloudflare", config.defaults.dohPreset)
@@ -143,14 +143,19 @@ class RemoteConfigBlocklistAndHealthTest {
         val streamCapable = repo.getStreamCapableStremioAddonEndpoints()
         assertEquals(listOf("webstreamr_mbg", "desiflix"), streamCapable.map { it.id })
 
-        // Active on-device extractors configured in providers.json (Direct Embed, Hindi movies, Hindi anime, AllAnime/HiAnime)
-        assertEquals(2, config.directEmbedMovieDomains.size)
-        assertEquals(2, config.hindiMovieDomains.size)
-        assertEquals(2, config.hindiAnimeDomains.size)
-        assertEquals(2, config.animeMirrorDomains.size)
+        // Active on-device extractors: dead hardcoded movie/embed/HiAnime/AnimeSalt scrapers disabled
+        // in favor of JS plugins + Stremio addons; AllAnime + WatchAnimeWorld remain active.
+        assertEquals(0, config.directEmbedMovieDomains.size)
+        assertEquals(0, config.hindiMovieDomains.size)
+        assertEquals(1, config.hindiAnimeDomains.size)
+        assertEquals(1, config.animeMirrorDomains.size)
         assertEquals(4, config.allConfiguredStremioAddons.size)
         assertEquals(8, config.allConfiguredExtractors.size)
-        assertTrue(config.allConfiguredExtractors.all { it.enabled && !it.isPlaceholder })
+        assertEquals(
+            setOf("allanime_sub_dub", "hindi_anime_primary"),
+            config.allConfiguredExtractors.filter { it.enabled }.map { it.id }.toSet(),
+        )
+        assertTrue(config.allConfiguredExtractors.none { it.isPlaceholder })
 
         assertTrue(UrlSecurity.isPlaceholderProviderUrl("https://YOUR-ACTIVE-HTTP-ADDON-DOMAIN/manifest.json"))
         assertTrue(UrlSecurity.isPlaceholderProviderUrl("https://UPDATE-WITH-CURRENT-HINDI-ANIME-DOMAIN"))

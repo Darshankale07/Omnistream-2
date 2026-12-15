@@ -66,11 +66,12 @@ class JsPluginRepository(
     )
 
     private val fetchClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(4_000L, TimeUnit.MILLISECONDS)
-        .readTimeout(5_000L, TimeUnit.MILLISECONDS)
-        .callTimeout(6_000L, TimeUnit.MILLISECONDS)
+        .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
+        .readTimeout(10_000L, TimeUnit.MILLISECONDS)
+        .callTimeout(10_000L, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val catalogMutex = Mutex()

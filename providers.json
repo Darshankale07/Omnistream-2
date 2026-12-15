@@ -4,7 +4,7 @@
   "defaults": {
     "preferredAudioLanguages": ["hi", "hin", "hindi", "en", "eng", "ja", "jpn"],
     "preferredSubtitleLanguages": ["en", "eng", "hi", "hin"],
-    "probeTimeoutMs": 6000,
+    "probeTimeoutMs": 15000,
     "minEpisodeDurationSec": 120,
     "minMovieDurationSec": 300,
     "dohPreset": "cloudflare"
@@ -91,7 +91,7 @@
     {
       "id": "direct_embed_primary",
       "name": "Direct Embed (VidSrc CC)",
-      "enabled": true,
+      "enabled": false,
       "adapter": "direct_embed_id",
       "baseUrl": "https://vidsrc.cc",
       "types": ["movie", "series"],
@@ -106,7 +106,7 @@
     {
       "id": "direct_embed_mirror",
       "name": "Direct Embed (VidSrc Mirror)",
-      "enabled": true,
+      "enabled": false,
       "adapter": "direct_embed_id",
       "baseUrl": "https://vidsrc.xyz",
       "types": ["movie", "series"],
@@ -151,7 +151,7 @@
     {
       "id": "hindi_anime_secondary",
       "name": "Hindi Anime (Mirror)",
-      "enabled": true,
+      "enabled": false,
       "adapter": "hindi_anime_embed",
       "baseUrl": "https://animesalt.cc",
       "searchPath": "/?s={query}",
@@ -166,7 +166,7 @@
     {
       "id": "anime_sub_dub_fallback",
       "name": "Anime Sub/Dub (HiAnime)",
-      "enabled": true,
+      "enabled": false,
       "adapter": "hianime_hls",
       "baseUrl": "https://hianime.to",
       "types": ["anime"],
@@ -180,7 +180,7 @@
     {
       "id": "hindi_movies_primary",
       "name": "Hindi Movies & Series (Primary)",
-      "enabled": true,
+      "enabled": false,
       "adapter": "hindi_multi_host",
       "baseUrl": "https://multimovies.cloud",
       "searchPath": "/?s={query}",
@@ -195,7 +195,7 @@
     {
       "id": "hindi_movies_secondary",
       "name": "Hindi Movies & Series (Mirror)",
-      "enabled": true,
+      "enabled": false,
       "adapter": "hindi_multi_host",
       "baseUrl": "https://moviesdrive.cv",
       "searchPath": "/?s={query}",

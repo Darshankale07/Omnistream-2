@@ -21,11 +21,13 @@ import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackResolutionResult
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 /**
  * Shared on-device HTML/JSON/iframe media link extractor running purely via the app's
@@ -169,7 +171,7 @@ object OnDeviceHtmlStreamExtractor {
             .take(4)
             .toList()
 
-    fun extractFromIframes(
+    suspend fun extractFromIframes(
         httpClient: OkHttpClient,
         html: String,
         parentUrl: String,
@@ -209,7 +211,7 @@ object OnDeviceHtmlStreamExtractor {
         return out.distinctBy { it.url }
     }
 
-    fun findBestMatchingWpJsonPostUrl(
+    suspend fun findBestMatchingWpJsonPostUrl(
         httpClient: OkHttpClient,
         baseUrl: String,
         queryTitle: String,
@@ -303,13 +305,14 @@ object OnDeviceHtmlStreamExtractor {
         return bestUrl
     }
 
-    fun fetchHtml(
+    suspend fun fetchHtml(
         httpClient: OkHttpClient,
         url: String,
         referer: String? = null,
         extraHeaders: Map<String, String> = emptyMap(),
     ): String? {
         val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(url) ?: return null
+        if (StreamContentFilter.isBlockedAddonHost(safeUrl)) return null
         val userAgent = extraHeaders.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
             ?.value
@@ -335,12 +338,26 @@ object OnDeviceHtmlStreamExtractor {
                 builder.header(k, v)
             }
         }
-        return runCatching {
-            httpClient.newCall(builder.build()).execute().use { resp ->
+        val boundedClient = if (httpClient.callTimeoutMillis in 1..10_000) {
+            httpClient
+        } else {
+            httpClient.newBuilder()
+                .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
+                .readTimeout(10_000L, TimeUnit.MILLISECONDS)
+                .callTimeout(10_000L, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+        }
+        return try {
+            boundedClient.newCall(builder.build()).awaitCancellable().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.takeIf { it.isNotBlank() }
             }
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun cleanEscapedUrl(raw: String): String =

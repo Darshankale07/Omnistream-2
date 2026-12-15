@@ -175,16 +175,24 @@
     public static ** valueOf(java.lang.String);
 }
 
-# Keep QuickJS-kt native JNI bridge, Jsoup HTML parser, and OmniStream Nuvio JS Plugin Engine & models
+# Keep QuickJS-kt native JNI bridge, kotlin.Unit, Jsoup HTML parser, org.json, and OmniStream Nuvio JS Plugin Engine & models
+-keep class kotlin.Unit { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
 -keep class com.dokar.quickjs.** { *; }
+-keepclassmembers class com.dokar.quickjs.** { *; }
 -dontwarn com.dokar.quickjs.**
 -keep class org.jsoup.** { *; }
 -dontwarn org.jsoup.**
+-keep class org.json.** { *; }
 -keep class com.example.data.remote.provider.jsplugin.** { *; }
+-keepclassmembers class com.example.data.remote.provider.jsplugin.** { *; }
 -keepclassmembers enum com.example.data.remote.provider.jsplugin.** {
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
+
 
 
 

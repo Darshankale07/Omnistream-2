@@ -3,6 +3,7 @@ package com.example.data.remote.provider
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
 import com.example.domain.model.ExternalSubtitleTrack
+import kotlinx.coroutines.CancellationException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -10,6 +11,7 @@ import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 /**
  * Unpacks standard Dean Edwards `eval(function(p,a,c,k,e,d)...)` packed JavaScript blocks
@@ -102,7 +104,7 @@ object EmbedStreamExtractorRegistry {
         }
     }
 
-    fun extractFromEmbed(
+    suspend fun extractFromEmbed(
         httpClient: OkHttpClient,
         embedUrl: String,
         parentReferer: String,
@@ -136,14 +138,27 @@ object EmbedStreamExtractorRegistry {
             reqBuilder.header("Origin", embedOrigin)
         }
 
-        val html = runCatching {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val boundedClient = if (httpClient.callTimeoutMillis in 1..10_000) {
+            httpClient
+        } else {
+            httpClient.newBuilder()
+                .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
+                .readTimeout(10_000L, TimeUnit.MILLISECONDS)
+                .callTimeout(10_000L, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+        }
+        val html = try {
+            boundedClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.take(512_000)
             }
-        }.onFailure { err ->
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
             AppLogger.d("EmbedExtractor", "Failed fetching embed $safeEmbed: ${err.message}")
-        }.getOrNull() ?: return emptyList()
+            null
+        } ?: return emptyList()
 
         return extractCandidatesFromEmbedHtml(
             html = html,
@@ -274,7 +289,7 @@ object AllAnimeExtractor {
     private const val EPISODE_GQL =
         "query(\$showId:String!,\$translationType:VaildTranslationTypeEnumType!,\$episodeString:String!){episode(showId:\$showId,translationType:\$translationType,episodeString:\$episodeString){episodeString sourceUrls}}"
 
-    fun resolveEpisodeStreams(
+    suspend fun resolveEpisodeStreams(
         httpClient: OkHttpClient,
         apiBaseUrl: String,
         title: String,
@@ -492,7 +507,7 @@ object AllAnimeExtractor {
         return out
     }
 
-    private fun executeGet(
+    private suspend fun executeGet(
         httpClient: OkHttpClient,
         url: String,
         referer: String,
@@ -507,12 +522,26 @@ object AllAnimeExtractor {
             .header("Accept", "application/json, */*")
             .get()
             .build()
-        return runCatching {
-            httpClient.newCall(req).execute().use { resp ->
+        val boundedClient = if (httpClient.callTimeoutMillis in 1..10_000) {
+            httpClient
+        } else {
+            httpClient.newBuilder()
+                .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
+                .readTimeout(10_000L, TimeUnit.MILLISECONDS)
+                .callTimeout(10_000L, TimeUnit.MILLISECONDS)
+                .retryOnConnectionFailure(false)
+                .build()
+        }
+        return try {
+            boundedClient.newCall(req).awaitCancellable().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.takeIf { it.isNotBlank() }
             }
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun urlEncode(value: String): String =

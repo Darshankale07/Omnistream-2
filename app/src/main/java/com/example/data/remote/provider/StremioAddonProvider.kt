@@ -204,9 +204,9 @@ class StremioAddonProvider(
 ) : MediaStreamProvider {
 
     private val stremioClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(4_500L, TimeUnit.MILLISECONDS)
-        .readTimeout(5_500L, TimeUnit.MILLISECONDS)
-        .callTimeout(6_000L, TimeUnit.MILLISECONDS)
+        .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
+        .readTimeout(10_000L, TimeUnit.MILLISECONDS)
+        .callTimeout(10_000L, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -576,13 +576,20 @@ class StremioAddonProvider(
         return try {
             val responseBody = stremioClient.newCall(request).awaitCancellable().use { response ->
                 if (!response.isSuccessful) {
-                    AppLogger.w("StremioAddonProvider", "HTTP ${response.code} for $safeUrl")
+                    val snippet = runCatching {
+                        response.body?.string()
+                            ?.replace(Regex("\\s+"), " ")
+                            ?.trim()
+                            ?.take(200)
+                    }.getOrNull().orEmpty()
+                    AppLogger.w("StremioAddonProvider", "HTTP ${response.code} for $safeUrl${if (snippet.isNotEmpty()) ": $snippet" else ""}")
                     val reason = when (response.code) {
                         403, 429 -> PlaybackErrorReason.ANTI_BOT_OR_BLOCKED
                         404, 410 -> PlaybackErrorReason.NO_PLAYABLE_STREAM
                         else -> PlaybackErrorReason.NETWORK_ERROR
                     }
-                    return TargetFetchOutcome.Failed(reason, "HTTP ${response.code}")
+                    val detail = if (snippet.isNotEmpty()) "HTTP ${response.code}: $snippet" else "HTTP ${response.code}"
+                    return TargetFetchOutcome.Failed(reason, detail.take(220))
                 }
                 response.body?.string().orEmpty()
             }
@@ -596,7 +603,7 @@ class StremioAddonProvider(
             AppLogger.w("StremioAddonProvider", "Stream request failed for $safeUrl", e)
             TargetFetchOutcome.Failed(
                 PlaybackErrorReason.NETWORK_ERROR,
-                e.message?.take(80) ?: e.javaClass.simpleName,
+                (e.message ?: e.javaClass.simpleName).replace(Regex("\\s+"), " ").trim().take(200),
             )
         }
     }

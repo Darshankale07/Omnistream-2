@@ -536,6 +536,6 @@ class AnimeDetailViewModel(
     }
 
     companion object {
-        private const val DOWNLOAD_RESOLVE_TIMEOUT_MS = 12_500L
+        private const val DOWNLOAD_RESOLVE_TIMEOUT_MS = 22_500L
     }
 }

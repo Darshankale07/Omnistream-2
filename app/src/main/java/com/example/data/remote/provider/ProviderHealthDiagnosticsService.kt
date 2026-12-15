@@ -118,6 +118,8 @@ data class ProviderStreamResolutionRow(
     val sampleStreamSummary: String? = null,
     val failureReason: String? = null,
     val explicitStatusBadge: String? = null,
+    val softFallbackCount: Int = 0,
+    val errorDetailSnippet: String? = null,
 ) {
     val statusBadge: String
         get() = explicitStatusBadge?.takeIf { it.isNotBlank() }
@@ -133,7 +135,7 @@ data class ProviderStreamResolutionRow(
                 sampleStreamSummary?.takeIf { it.isNotBlank() }
                     ?: "$verifiedPlayableCount verified playable ($rawCandidatesCount raw)"
             !failureReason.isNullOrBlank() ->
-                failureReason.replace('\n', ' ').replace(Regex("\\s+"), " ").trim().take(120)
+                failureReason.replace('\n', ' ').replace(Regex("\\s+"), " ").trim().take(200)
             rawCandidatesCount == 0 ->
                 "No playable streams returned"
             else ->
@@ -180,21 +182,35 @@ data class StreamResolutionDiagnosticReport(
     val totalVerifiedPlayable: Int
         get() = rows.sumOf { it.verifiedPlayableCount }
 
+    val totalSoftFallbackQueued: Int
+        get() = rows.sumOf { it.softFallbackCount }
+
     val passingProviderCount: Int
         get() = rows.count { it.statusBadge == "OK" }
 
     fun toPlainTextLog(): String = buildString {
         appendLine("OmniStream Stream Resolution Diagnostics")
         appendLine("Tested: $testQuerySummary")
-        appendLine("Summary: $passingProviderCount/${rows.size} OK • $totalVerifiedPlayable verified / $totalRawCandidates raw")
+        val softSummary = if (totalSoftFallbackQueued > 0) " • $totalSoftFallbackQueued soft-fallback" else ""
+        appendLine("Summary: $passingProviderCount/${rows.size} OK • $totalVerifiedPlayable verified / $totalRawCandidates raw$softSummary")
         appendLine("----------------------------------------")
         rows.forEach { row ->
             append("[${row.statusBadge}] ${row.providerName} (${row.latencyMs}ms)")
-            if (row.rawCandidatesCount > 0 || row.verifiedPlayableCount > 0) {
-                append(" [raw=${row.rawCandidatesCount}, ok=${row.verifiedPlayableCount}]")
+            if (row.rawCandidatesCount > 0 || row.verifiedPlayableCount > 0 || row.softFallbackCount > 0) {
+                val softPart = if (row.softFallbackCount > 0) ", soft-fallback=${row.softFallbackCount}" else ""
+                append(" [raw=${row.rawCandidatesCount}, ok=${row.verifiedPlayableCount}$softPart]")
             }
             appendLine()
             appendLine("  -> ${row.oneLineReason}")
+            val detail = row.errorDetailSnippet
+                ?.replace('\n', ' ')
+                ?.replace(Regex("\\s+"), " ")
+                ?.trim()
+                ?.take(200)
+                ?.takeIf { it.isNotBlank() && it != row.oneLineReason }
+            if (detail != null) {
+                appendLine("  detail: $detail")
+            }
         }
     }.trimEnd()
 }
@@ -230,11 +246,11 @@ class ProviderHealthDiagnosticsService(
     suspend fun runDiagnostics(forceRefreshConfig: Boolean = false): ProviderHealthReport =
         withContext(Dispatchers.IO) {
             val config = remoteProviderConfigRepository.refreshIfStale(forceRefresh = forceRefreshConfig)
-            val timeoutMs = config.defaults.probeTimeoutMs.coerceIn(2_000L, 12_000L)
+            val timeoutMs = config.defaults.probeTimeoutMs.coerceIn(2_000L, 10_000L)
             val probeClient = baseClient.newBuilder()
-                .connectTimeout(timeoutMs.coerceAtMost(4_500L), TimeUnit.MILLISECONDS)
-                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .connectTimeout(timeoutMs.coerceAtMost(5_000L), TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
+                .callTimeout(timeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
                 .build()
 
             val activePresetKey = activeDohPresetProvider()
@@ -393,7 +409,7 @@ class ProviderHealthDiagnosticsService(
                     .header("Accept", "application/dns-json")
                     .get()
                     .build()
-                client.newCall(request).execute().use { response ->
+                client.newCall(request).awaitCancellable().use { response ->
                     val latency = (clock() - started).coerceAtLeast(1L)
                     if (response.isSuccessful) {
                         val status = if (latency > DEGRADED_LATENCY_MS) {
@@ -461,7 +477,7 @@ class ProviderHealthDiagnosticsService(
                     .header("Accept", "application/json")
                     .post(body)
                     .build()
-                client.newCall(request).execute().use { response ->
+                client.newCall(request).awaitCancellable().use { response ->
                     val latency = (clock() - started).coerceAtLeast(1L)
                     if (response.isSuccessful) {
                         ProviderHealthCheckItem(
@@ -538,7 +554,7 @@ class ProviderHealthDiagnosticsService(
                     }
                     .head()
                     .build()
-                val headResult = client.newCall(headReq).execute().use { response ->
+                val headResult = client.newCall(headReq).awaitCancellable().use { response ->
                     val latency = (clock() - started).coerceAtLeast(1L)
                     response.code to latency
                 }
@@ -551,7 +567,7 @@ class ProviderHealthDiagnosticsService(
                         }
                         .get()
                         .build()
-                    client.newCall(getReq).execute().use { response ->
+                    client.newCall(getReq).awaitCancellable().use { response ->
                         val getLatency = (clock() - started).coerceAtLeast(1L)
                         response.code to getLatency
                     }
@@ -668,7 +684,7 @@ class ProviderHealthDiagnosticsService(
                     .header("Accept", "application/json")
                     .get()
                     .build()
-                client.newCall(request).execute().use { response ->
+                client.newCall(request).awaitCancellable().use { response ->
                     val latency = (clock() - started).coerceAtLeast(1L)
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
@@ -844,7 +860,7 @@ class ProviderHealthDiagnosticsService(
                     .header("Accept", "application/json")
                     .get()
                     .build()
-                client.newCall(request).execute().use { response ->
+                client.newCall(request).awaitCancellable().use { response ->
                     val latency = (clock() - started).coerceAtLeast(1L)
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
@@ -1027,7 +1043,7 @@ class ProviderHealthDiagnosticsService(
         testQueries: List<StreamQuery> = DEFAULT_STREAM_TEST_QUERIES,
     ): StreamResolutionDiagnosticReport = withContext(Dispatchers.IO) {
         val config = runCatching { remoteProviderConfigRepository.getResolvedConfig() }.getOrNull()
-        val perProviderTimeoutMs = (config?.defaults?.probeTimeoutMs ?: 6_000L).coerceIn(3_000L, 6_000L)
+        val perProviderTimeoutMs = (config?.defaults?.probeTimeoutMs ?: 15_000L).coerceIn(6_000L, 15_000L)
         val movieQuery = testQueries.firstOrNull { !it.source.isSeries && it.source != MediaSource.ANIME }
             ?: testQueries.first()
         val hindiMovieQuery = testQueries.firstOrNull {
@@ -1044,9 +1060,9 @@ class ProviderHealthDiagnosticsService(
                 val repoEntries = config?.allConfiguredPluginRepos.orEmpty()
                 if (repoEntries.isEmpty()) return@async emptyList<ProviderStreamResolutionRow>()
                 val probeClient = baseClient.newBuilder()
-                    .connectTimeout(4_000L, TimeUnit.MILLISECONDS)
-                    .readTimeout(perProviderTimeoutMs, TimeUnit.MILLISECONDS)
-                    .callTimeout(perProviderTimeoutMs, TimeUnit.MILLISECONDS)
+                    .connectTimeout(5_000L, TimeUnit.MILLISECONDS)
+                    .readTimeout(perProviderTimeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
+                    .callTimeout(perProviderTimeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
                     .build()
                 repoEntries.map { diagEntry ->
                     async {
@@ -1096,6 +1112,8 @@ class ProviderHealthDiagnosticsService(
                         sampleStreamSummary = if (d.verifiedCount > 0) "${d.verifiedCount} playable (${d.latencyMs}ms)" else null,
                         failureReason = d.errorMessage,
                         explicitStatusBadge = d.statusBadge,
+                        softFallbackCount = d.softFallbackCount,
+                        errorDetailSnippet = d.errorDetailSnippet,
                     )
                 }
                 animeDiag.forEach { d ->
@@ -1113,6 +1131,8 @@ class ProviderHealthDiagnosticsService(
                             sampleStreamSummary = if (d.verifiedCount > 0) "${d.verifiedCount} playable (${d.latencyMs}ms)" else null,
                             failureReason = d.errorMessage,
                             explicitStatusBadge = d.statusBadge,
+                            softFallbackCount = d.softFallbackCount,
+                            errorDetailSnippet = d.errorDetailSnippet,
                         )
                     }
                 }
@@ -1334,6 +1354,8 @@ class ProviderHealthDiagnosticsService(
         }
         val verified = probeResults.filter { it.second is StreamProbeResult.Verified }
         val rejected = probeResults.mapNotNull { it.second as? StreamProbeResult.Rejected }
+        val softFallbackCount = rejected.count { it.isSoftFallback403Eligible }
+        val errorDetailSnippet = rejected.firstNotNullOfOrNull { it.errorBodySnippet }?.take(200)
         val elapsed = (clock() - startedMs).coerceAtLeast(1L)
         val sampleSummary = verified.firstOrNull()?.let { (cand, res) ->
             val ok = res as StreamProbeResult.Verified
@@ -1343,7 +1365,8 @@ class ProviderHealthDiagnosticsService(
         val failureReason = if (verified.isEmpty()) {
             val firstRej = rejected.firstOrNull()
             val statusPart = firstRej?.httpStatus?.let { "HTTP $it — " }.orEmpty()
-            "0/${sampleToProbe.size} probed passed: $statusPart${firstRej?.reason ?: "Verification rejected"}"
+            val softNote = if (softFallbackCount > 0) " ($softFallbackCount soft-fallback queued)" else ""
+            "0/${sampleToProbe.size} probed passed: $statusPart${firstRej?.reason ?: "Verification rejected"}$softNote"
         } else {
             null
         }
@@ -1357,6 +1380,8 @@ class ProviderHealthDiagnosticsService(
             latencyMs = elapsed,
             sampleStreamSummary = sampleSummary,
             failureReason = failureReason,
+            softFallbackCount = softFallbackCount,
+            errorDetailSnippet = errorDetailSnippet,
         )
     }
 

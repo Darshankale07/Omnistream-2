@@ -322,6 +322,7 @@ class StreamOrchestrator(
         )
 
         var lastFailure: PlaybackErrorReason = PlaybackErrorReason.NO_PLAYABLE_STREAM
+        val softFallbackPool = java.util.Collections.synchronizedList(mutableListOf<VerifiedProviderCandidate>())
 
         val bounded = withTimeoutOrNull(overallTimeoutMs) {
             val remainingProviders = if (preferredProviderId != null) {
@@ -339,6 +340,7 @@ class StreamOrchestrator(
                             expectedDurationSeconds = expectedDurationSeconds,
                             nowMs = now,
                             maxHeightCap = activeMaxHeightCap,
+                            softFallbackPool = softFallbackPool,
                         )
                     ) {
                         is ParallelProbeOutcome.VerifiedPool -> {
@@ -377,6 +379,39 @@ class StreamOrchestrator(
             }
 
             if (remainingProviders.isEmpty()) {
+                val fallbackWinner = pickBestSoftFallback(
+                    softFallbackPool = softFallbackPool,
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    maxHeightCap = activeMaxHeightCap,
+                )
+                if (fallbackWinner != null) {
+                    val rankedFallbacks = rankVerifiedCandidates(
+                        candidates = synchronized(softFallbackPool) { softFallbackPool.toList() },
+                        preferredAudioLanguage = preferredAudioLanguage,
+                        maxHeightCap = activeMaxHeightCap,
+                    )
+                    val capped = applyHeightCapToPlayback(fallbackWinner.playback, activeMaxHeightCap)
+                    val adapted = finalizeWinningPlayback(
+                        provider = fallbackWinner.provider,
+                        playback = capped,
+                        verifiedBackups = buildVerifiedBackupList(capped.streamUrl, rankedFallbacks),
+                        preferredAudioLanguage = preferredAudioLanguage,
+                        serverIds = serverIds,
+                        cacheKey = cacheKey,
+                        cleanId = cleanId,
+                        source = source,
+                        seasonNumber = safeSeason,
+                        episodeNumber = safeEpisode,
+                        now = now,
+                        maxHeightCap = activeMaxHeightCap,
+                        persistToCache = false,
+                    )
+                    AppLogger.w(
+                        "StreamOrchestrator",
+                        "Using HTTP 403 soft-fallback stream from ${fallbackWinner.provider.providerId} for $cleanId",
+                    )
+                    return@withTimeoutOrNull PlaybackResolutionResult.Success(adapted)
+                }
                 return@withTimeoutOrNull PlaybackResolutionResult.Failure(lastFailure)
             }
 
@@ -405,6 +440,7 @@ class StreamOrchestrator(
                         expectedDurationSeconds = expectedDurationSeconds,
                         nowMs = now,
                         maxHeightCap = activeMaxHeightCap,
+                        softFallbackPool = softFallbackPool,
                     )
                 ) {
                     is ParallelProbeOutcome.VerifiedPool -> {
@@ -437,6 +473,40 @@ class StreamOrchestrator(
                 }
             }
 
+            val fallbackWinner = pickBestSoftFallback(
+                softFallbackPool = softFallbackPool,
+                preferredAudioLanguage = preferredAudioLanguage,
+                maxHeightCap = activeMaxHeightCap,
+            )
+            if (fallbackWinner != null) {
+                val rankedFallbacks = rankVerifiedCandidates(
+                    candidates = synchronized(softFallbackPool) { softFallbackPool.toList() },
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    maxHeightCap = activeMaxHeightCap,
+                )
+                val capped = applyHeightCapToPlayback(fallbackWinner.playback, activeMaxHeightCap)
+                val adapted = finalizeWinningPlayback(
+                    provider = fallbackWinner.provider,
+                    playback = capped,
+                    verifiedBackups = buildVerifiedBackupList(capped.streamUrl, rankedFallbacks),
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    serverIds = serverIds,
+                    cacheKey = cacheKey,
+                    cleanId = cleanId,
+                    source = source,
+                    seasonNumber = safeSeason,
+                    episodeNumber = safeEpisode,
+                    now = now,
+                    maxHeightCap = activeMaxHeightCap,
+                    persistToCache = false,
+                )
+                AppLogger.w(
+                    "StreamOrchestrator",
+                    "0 strictly verified streams passed; falling back to HTTP 403 soft-fallback candidate from ${fallbackWinner.provider.providerId} for $cleanId",
+                )
+                return@withTimeoutOrNull PlaybackResolutionResult.Success(adapted)
+            }
+
             PlaybackResolutionResult.Failure(lastFailure)
         }
 
@@ -452,6 +522,7 @@ class StreamOrchestrator(
         val totalLatencyMs: Long,
         val ewmaScore: Double,
         val backupCandidates: List<VerifiedBackupStream> = emptyList(),
+        val isSoftFallback: Boolean = false,
     )
 
     private sealed interface ParallelProbeOutcome {
@@ -475,6 +546,7 @@ class StreamOrchestrator(
         expectedDurationSeconds: Long?,
         nowMs: Long,
         maxHeightCap: Int? = null,
+        softFallbackPool: MutableList<VerifiedProviderCandidate>? = null,
     ): ParallelProbeOutcome {
         if (candidates.isEmpty()) {
             return ParallelProbeOutcome.AllFailed(PlaybackErrorReason.NO_PLAYABLE_STREAM)
@@ -502,6 +574,7 @@ class StreamOrchestrator(
                             episodeNumber = episodeNumber,
                             expectedDurationSeconds = expectedDurationSeconds,
                             nowMs = nowMs,
+                            softFallbackPool = softFallbackPool,
                         )
                     }
                     val result = timedOutcome ?: (
@@ -557,26 +630,41 @@ class StreamOrchestrator(
             if (verified.isEmpty()) {
                 ParallelProbeOutcome.AllFailed(lastFailure)
             } else {
-                // Rank verified streams by:
-                // 1) Preferred audio language match (Hindi first when enabled),
-                // 2) Healthy EWMA tier (>= 0.45),
-                // 3) Target resolution height,
-                // 4) Lowest verified probe latency with mild EWMA adjustment.
-                val ranked = verified.sortedWith(
-                    compareByDescending<VerifiedProviderCandidate> {
-                        matchesPreferredAudio(it.playback, it.provider.providerId, preferredAudioLanguage)
-                    }.thenByDescending {
-                        if (it.ewmaScore >= 0.45) 1 else 0
-                    }.thenByDescending {
-                        resolutionScoreForPlayback(it.playback, maxHeightCap)
-                    }.thenBy {
-                        val ewmaBonusMs = ((it.ewmaScore - 0.5) * 400.0).toLong()
-                        (it.totalLatencyMs - ewmaBonusMs).coerceAtLeast(1L)
-                    },
+                val ranked = rankVerifiedCandidates(
+                    candidates = verified,
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    maxHeightCap = maxHeightCap,
                 )
                 ParallelProbeOutcome.VerifiedPool(ranked)
             }
         }
+    }
+
+    private fun rankVerifiedCandidates(
+        candidates: List<VerifiedProviderCandidate>,
+        preferredAudioLanguage: AudioLanguagePreference,
+        maxHeightCap: Int?,
+    ): List<VerifiedProviderCandidate> = candidates.sortedWith(
+        compareByDescending<VerifiedProviderCandidate> {
+            matchesPreferredAudio(it.playback, it.provider.providerId, preferredAudioLanguage)
+        }.thenByDescending {
+            if (it.ewmaScore >= 0.45) 1 else 0
+        }.thenByDescending {
+            resolutionScoreForPlayback(it.playback, maxHeightCap)
+        }.thenBy {
+            val ewmaBonusMs = ((it.ewmaScore - 0.5) * 400.0).toLong()
+            (it.totalLatencyMs - ewmaBonusMs).coerceAtLeast(1L)
+        },
+    )
+
+    private fun pickBestSoftFallback(
+        softFallbackPool: List<VerifiedProviderCandidate>,
+        preferredAudioLanguage: AudioLanguagePreference,
+        maxHeightCap: Int?,
+    ): VerifiedProviderCandidate? {
+        val snapshot = synchronized(softFallbackPool) { softFallbackPool.toList() }
+        if (snapshot.isEmpty()) return null
+        return rankVerifiedCandidates(snapshot, preferredAudioLanguage, maxHeightCap).firstOrNull()
     }
 
     private fun matchesPreferredAudio(
@@ -696,6 +784,7 @@ class StreamOrchestrator(
         episodeNumber: Int,
         expectedDurationSeconds: Long?,
         nowMs: Long,
+        softFallbackPool: MutableList<VerifiedProviderCandidate>? = null,
     ): Pair<MediaStreamProvider, Pair<VerifiedProviderCandidate?, PlaybackErrorReason>> {
         val startNano = System.nanoTime()
         val rawResult = try {
@@ -843,6 +932,54 @@ class StreamOrchestrator(
         }.sortedBy { it.second.latencyMs }
 
         if (verifiedCandidates.isEmpty()) {
+            val soft403Candidates = probeResults.mapNotNull { (cand, res) ->
+                val rejected = res as? StreamProbeResult.Rejected ?: return@mapNotNull null
+                if (rejected.isSoftFallback403Eligible &&
+                    !StreamContentFilter.isBlockedAddonEndpoint(provider.providerId, cand.url) &&
+                    !StreamContentFilter.isBlockedAddonEndpoint(playback.providerId, cand.url)
+                ) {
+                    cand
+                } else {
+                    null
+                }
+            }
+            if (soft403Candidates.isNotEmpty() && softFallbackPool != null) {
+                val primarySoft = soft403Candidates.first()
+                val elapsed = ((System.nanoTime() - startNano) / 1_000_000L).coerceAtLeast(1L)
+                val softUrls = soft403Candidates.map { it.url }.toSet()
+                val softPlayback = playback.copy(
+                    streamUrl = primarySoft.url,
+                    mimeType = primarySoft.mimeType,
+                    headers = primarySoft.headers,
+                    requestHeaders = primarySoft.headersMap,
+                    availableQualities = filteredQualities.filter { it.streamUrl in softUrls }.ifEmpty { filteredQualities },
+                    availableAudioVariants = filteredAudioVariants,
+                )
+                val softBackups = soft403Candidates.drop(1).map { cand ->
+                    VerifiedBackupStream(
+                        streamUrl = cand.url,
+                        mimeType = cand.mimeType,
+                        headers = cand.headers,
+                        requestHeaders = cand.headersMap,
+                        providerId = playback.providerId ?: provider.providerId,
+                        label = cand.label,
+                        latencyMs = elapsed,
+                        subtitles = playback.externalSubtitles,
+                    )
+                }
+                softFallbackPool += VerifiedProviderCandidate(
+                    provider = provider,
+                    playback = softPlayback,
+                    totalLatencyMs = elapsed,
+                    ewmaScore = mirrorHealthScorer.effectiveHealthScore(provider.providerId, nowMs),
+                    backupCandidates = softBackups,
+                    isSoftFallback = true,
+                )
+                AppLogger.d(
+                    "StreamOrchestrator",
+                    "Queued ${soft403Candidates.size} HTTP 403 soft-fallback candidate(s) from ${provider.providerId}",
+                )
+            }
             val any429Or403 = probeResults.any {
                 val status = (it.second as? StreamProbeResult.Rejected)?.httpStatus
                 status == 403 || status == 429
@@ -952,6 +1089,7 @@ class StreamOrchestrator(
         episodeNumber: Int,
         now: Long,
         maxHeightCap: Int? = null,
+        persistToCache: Boolean = true,
     ): ResolvedPlayback {
         val resolvedProviderId = playback.providerId ?: provider.providerId
         val rankedQualities = mirrorHealthScorer.orderQualityMirrors(
@@ -1003,15 +1141,17 @@ class StreamOrchestrator(
             ),
             maxHeightCap = maxHeightCap,
         )
-        cacheResolvedPlayback(
-            cacheKey = cacheKey,
-            cleanId = cleanId,
-            source = source,
-            seasonNumber = seasonNumber,
-            episodeNumber = episodeNumber,
-            playback = adapted,
-            now = now,
-        )
+        if (persistToCache) {
+            cacheResolvedPlayback(
+                cacheKey = cacheKey,
+                cleanId = cleanId,
+                source = source,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                playback = adapted,
+                now = now,
+            )
+        }
         return adapted
     }
 
@@ -1203,8 +1343,8 @@ class StreamOrchestrator(
 
     companion object {
         private const val EWMA_TIER_GAP = 0.12
-        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 6_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 15_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
         private const val PROGRESSIVE_WIN_GRACE_MS: Long = 350L
 

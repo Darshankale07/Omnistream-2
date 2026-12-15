@@ -35,7 +35,7 @@ enum class ProviderConfigSource {
 data class ResolvedProviderDefaults(
     val preferredAudioLanguages: List<String> = listOf("hi", "hin", "hindi", "en", "eng", "ja", "jpn"),
     val preferredSubtitleLanguages: List<String> = listOf("en", "eng", "hi", "hin"),
-    val probeTimeoutMs: Long = 6_000L,
+    val probeTimeoutMs: Long = 15_000L,
     val minEpisodeDurationSec: Long = 120L,
     val minMovieDurationSec: Long = 300L,
     val dohPreset: String = "cloudflare",
@@ -1115,7 +1115,7 @@ class RemoteProviderConfigRepository(
                 ?.mapNotNull { it.trim().lowercase().takeIf { l -> l.isNotEmpty() } }
                 ?.takeIf { it.isNotEmpty() }
                 ?: base.preferredSubtitleLanguages,
-            probeTimeoutMs = dto.probeTimeoutMs?.coerceIn(1_500L, 20_000L) ?: base.probeTimeoutMs,
+            probeTimeoutMs = dto.probeTimeoutMs?.coerceIn(1_500L, 22_000L) ?: base.probeTimeoutMs,
             minEpisodeDurationSec = dto.minEpisodeDurationSec?.coerceIn(30L, 1_800L) ?: base.minEpisodeDurationSec,
             minMovieDurationSec = dto.minMovieDurationSec?.coerceIn(60L, 3_600L) ?: base.minMovieDurationSec,
             dohPreset = dto.dohPreset?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: base.dohPreset,

@@ -11,6 +11,7 @@ import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.model.ResolvedPlayback
 import com.example.domain.model.StreamAudioVariant
 import com.example.domain.model.StreamQualityOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -18,6 +19,7 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
+import java.util.concurrent.TimeUnit
 
 /**
  * Direct on-device Movie & TV Series stream resolver keyed strictly by IMDb (`tt...`) or TMDB
@@ -40,6 +42,13 @@ class DirectEmbedMovieSeriesExtractor(
     private val endpoint: ResolvedProviderEndpoint,
     private val httpClient: OkHttpClient,
 ) : StreamProvider, MediaStreamProvider {
+
+    private val boundedClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
+        .readTimeout(10_000L, TimeUnit.MILLISECONDS)
+        .callTimeout(10_000L, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
 
     override val providerId: String = endpoint.id
     override val displayName: String = endpoint.name?.takeIf { it.isNotBlank() } ?: endpoint.id
@@ -142,7 +151,7 @@ class DirectEmbedMovieSeriesExtractor(
         return toPlaybackResult(candidates, exactId, source, seasonNumber, episodeNumber)
     }
 
-    private fun extractRecursive(
+    private suspend fun extractRecursive(
         targetUrl: String,
         referer: String,
         userAgent: String,
@@ -162,16 +171,19 @@ class DirectEmbedMovieSeriesExtractor(
             reqBuilder.header("Origin", origin)
         }
 
-        val payload = runCatching {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val payload = try {
+            boundedClient.newCall(reqBuilder.build()).awaitCancellable().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val finalUrl = resp.request.url.toString()
                 val body = resp.body?.string()?.take(512_000).orEmpty()
                 if (body.isBlank()) null else (finalUrl to body)
             }
-        }.onFailure { err ->
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
             AppLogger.d("DirectEmbedExtractor", "Fetch failed for $safeUrl: ${err.message}")
-        }.getOrNull() ?: return emptyList()
+            null
+        } ?: return emptyList()
 
         val (finalUrl, body) = payload
         val finalOrigin = extractOrigin(finalUrl)

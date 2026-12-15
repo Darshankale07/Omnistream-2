@@ -168,7 +168,11 @@ class OnDeviceStreamingArchitectureTest {
         assertTrue(config.stremioAddons.any { it.id == "opensubtitles_v3" })
         assertTrue(config.stremioAddons.none { it.id == "nuvio_streams" || it.id == "webstreamr" })
         assertEquals(8, config.allConfiguredExtractors.size)
-        assertTrue(config.allConfiguredExtractors.all { it.enabled && !it.isPlaceholder })
+        assertEquals(
+            setOf("allanime_sub_dub", "hindi_anime_primary"),
+            config.allConfiguredExtractors.filter { it.enabled }.map { it.id }.toSet(),
+        )
+        assertTrue(config.allConfiguredExtractors.none { it.isPlaceholder })
         assertTrue(config.blacklistedHosts.any { it.contains("pengu.uk") })
 
         val megacloudHeaders = repo.resolveHeaderRulesForHost("cdn.megacloud.tv")

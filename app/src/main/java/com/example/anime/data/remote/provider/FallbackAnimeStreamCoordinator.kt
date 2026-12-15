@@ -296,6 +296,7 @@ class FallbackAnimeStreamCoordinator(
         val stream: AnimeResolvedStream,
         val latencyMs: Long,
         val intraBackups: List<AnimeVerifiedBackupStream> = emptyList(),
+        val isSoftFallback: Boolean = false,
     )
 
     private suspend fun fetchFromProviders(
@@ -341,6 +342,7 @@ class FallbackAnimeStreamCoordinator(
         preferredProviderId: String? = null,
     ): AnimeServiceResult<AnimeResolvedStream> {
         var lastError = AnimeErrorReason.NO_PLAYABLE_STREAM
+        val softFallbackPool = java.util.Collections.synchronizedList(mutableListOf<VerifiedAnimeCandidate>())
 
         val remaining = if (preferredProviderId != null) {
             val chosen = orderedProviders.firstOrNull { it.providerId == preferredProviderId }
@@ -351,6 +353,7 @@ class FallbackAnimeStreamCoordinator(
                     episodeNumber = episodeNumber,
                     episodeId = episodeId,
                     audioTrack = audioTrack,
+                    softFallbackPool = softFallbackPool,
                 )
                 val best = verifiedList.firstOrNull()
                 if (best != null) {
@@ -366,7 +369,16 @@ class FallbackAnimeStreamCoordinator(
             orderedProviders
         }
 
-        if (remaining.isEmpty()) return AnimeServiceResult.Failure(lastError)
+        if (remaining.isEmpty()) {
+            val rankedSoft = rankAnimeCandidates(synchronized(softFallbackPool) { softFallbackPool.toList() }, audioTrack)
+            val bestSoft = rankedSoft.firstOrNull()
+            if (bestSoft != null) {
+                val withBackups = attachAnimeBackups(bestSoft, rankedSoft)
+                AppLogger.w("StreamCoordinator", "Using HTTP 403 soft-fallback anime stream from ${bestSoft.provider.providerId}")
+                return persistAndReturnSuccess(withBackups, allServerIds, cacheKey, now, persistToCache = false)
+            }
+            return AnimeServiceResult.Failure(lastError)
+        }
 
         val healthy = remaining.filterNot { circuitBreaker.isCircuitOpen(it.providerId) }
         val tripped = remaining.filter { circuitBreaker.isCircuitOpen(it.providerId) }
@@ -382,6 +394,7 @@ class FallbackAnimeStreamCoordinator(
                 episodeNumber = episodeNumber,
                 episodeId = episodeId,
                 audioTrack = audioTrack,
+                softFallbackPool = softFallbackPool,
             )
             val best = verifiedList.firstOrNull()
             if (best != null) {
@@ -390,6 +403,15 @@ class FallbackAnimeStreamCoordinator(
             }
             if (failure != null) lastError = failure
         }
+
+        val rankedSoft = rankAnimeCandidates(synchronized(softFallbackPool) { softFallbackPool.toList() }, audioTrack)
+        val bestSoft = rankedSoft.firstOrNull()
+        if (bestSoft != null) {
+            val withBackups = attachAnimeBackups(bestSoft, rankedSoft)
+            AppLogger.w("StreamCoordinator", "0 strictly verified anime streams passed; using HTTP 403 soft-fallback from ${bestSoft.provider.providerId}")
+            return persistAndReturnSuccess(withBackups, allServerIds, cacheKey, now, persistToCache = false)
+        }
+
         return AnimeServiceResult.Failure(lastError)
     }
 
@@ -399,6 +421,7 @@ class FallbackAnimeStreamCoordinator(
         episodeNumber: Int,
         episodeId: String,
         audioTrack: AnimeAudioTrack,
+        softFallbackPool: MutableList<VerifiedAnimeCandidate>? = null,
     ): Pair<List<VerifiedAnimeCandidate>, AnimeErrorReason?> = coroutineScope {
         val channel = Channel<Pair<AnimeStreamProvider, Pair<VerifiedAnimeCandidate?, AnimeErrorReason?>>>(
             capacity = batch.size.coerceAtLeast(1),
@@ -412,6 +435,7 @@ class FallbackAnimeStreamCoordinator(
                         episodeNumber = episodeNumber,
                         episodeId = episodeId,
                         audioTrack = audioTrack,
+                        softFallbackPool = softFallbackPool,
                     )
                 }
                 channel.trySend(timed ?: (provider to (null to AnimeErrorReason.NETWORK_ERROR)))
@@ -462,27 +486,32 @@ class FallbackAnimeStreamCoordinator(
         channel.close()
         coroutineContext.cancelChildren()
 
-        val ranked = verified.sortedWith(
-            compareByDescending<VerifiedAnimeCandidate> { cand ->
-                if (audioTrack != AnimeAudioTrack.HINDI) {
-                    0
-                } else {
-                    val hasHindiMeta = cand.stream.audioLanguages.any {
-                        it.equals("Hindi", true) || it.equals("Dual Audio", true) || it.equals("Multi Audio", true)
-                    } || !cand.stream.standaloneAudioUrl.isNullOrBlank()
-                    val lowerId = cand.provider.providerId.lowercase()
-                    val isHindiProvider = lowerId.contains("hindi") || lowerId.contains("animeworld") ||
-                        lowerId.contains("animedekho") || lowerId.contains("animesalt") || lowerId.contains("desidub")
-                    when {
-                        hasHindiMeta -> 2
-                        isHindiProvider -> 1
-                        else -> 0
-                    }
-                }
-            }.thenBy { it.latencyMs },
-        )
+        val ranked = rankAnimeCandidates(verified, audioTrack)
         ranked to lastError
     }
+
+    private fun rankAnimeCandidates(
+        candidates: List<VerifiedAnimeCandidate>,
+        audioTrack: AnimeAudioTrack,
+    ): List<VerifiedAnimeCandidate> = candidates.sortedWith(
+        compareByDescending<VerifiedAnimeCandidate> { cand ->
+            if (audioTrack != AnimeAudioTrack.HINDI) {
+                0
+            } else {
+                val hasHindiMeta = cand.stream.audioLanguages.any {
+                    it.equals("Hindi", true) || it.equals("Dual Audio", true) || it.equals("Multi Audio", true)
+                } || !cand.stream.standaloneAudioUrl.isNullOrBlank()
+                val lowerId = cand.provider.providerId.lowercase()
+                val isHindiProvider = lowerId.contains("hindi") || lowerId.contains("animeworld") ||
+                    lowerId.contains("animedekho") || lowerId.contains("animesalt") || lowerId.contains("desidub")
+                when {
+                    hasHindiMeta -> 2
+                    isHindiProvider -> 1
+                    else -> 0
+                }
+            }
+        }.thenBy { it.latencyMs },
+    )
 
     private suspend fun invokeAndVerifyAnimeProvider(
         provider: AnimeStreamProvider,
@@ -490,6 +519,7 @@ class FallbackAnimeStreamCoordinator(
         episodeNumber: Int,
         episodeId: String,
         audioTrack: AnimeAudioTrack,
+        softFallbackPool: MutableList<VerifiedAnimeCandidate>? = null,
     ): Pair<AnimeStreamProvider, Pair<VerifiedAnimeCandidate?, AnimeErrorReason?>> {
         val start = clock()
         val raw = try {
@@ -587,6 +617,42 @@ class FallbackAnimeStreamCoordinator(
         }.sortedBy { it.third.latencyMs }
 
         if (verifiedSources.isEmpty()) {
+            val soft403Sources = probeResults.mapNotNull { (url, quality, res) ->
+                val rejected = res as? StreamProbeResult.Rejected ?: return@mapNotNull null
+                if (rejected.isSoftFallback403Eligible &&
+                    !StreamContentFilter.isBlockedAddonEndpoint(provider.providerId, url)
+                ) {
+                    url to quality
+                } else {
+                    null
+                }
+            }
+            if (soft403Sources.isNotEmpty() && softFallbackPool != null) {
+                val (primarySoftUrl, _) = soft403Sources.first()
+                val elapsed = (clock() - start).coerceAtLeast(1L)
+                val softUrlSet = soft403Sources.map { it.first }.toSet()
+                val softBackups = soft403Sources.drop(1).map { (url, quality) ->
+                    AnimeVerifiedBackupStream(
+                        streamUrl = url,
+                        providerId = resolved.providerId,
+                        quality = quality,
+                        isM3u8 = url.contains(".m3u8", ignoreCase = true),
+                        headers = resolved.headers,
+                        subtitles = resolved.subtitles,
+                        latencyMs = elapsed,
+                    )
+                }
+                softFallbackPool += VerifiedAnimeCandidate(
+                    provider = provider,
+                    stream = resolved.copy(
+                        primaryUrl = primarySoftUrl,
+                        sources = resolved.sources.filter { it.url in softUrlSet }.ifEmpty { resolved.sources },
+                    ),
+                    latencyMs = elapsed,
+                    intraBackups = softBackups,
+                    isSoftFallback = true,
+                )
+            }
             val rateLimited = probeResults.any { (it.third as? StreamProbeResult.Rejected)?.httpStatus == 429 }
             val reason = if (rateLimited) AnimeErrorReason.RATE_LIMITED else AnimeErrorReason.NO_PLAYABLE_STREAM
             return provider to (null to reason)
@@ -673,34 +739,37 @@ class FallbackAnimeStreamCoordinator(
         allServerIds: List<String>,
         cacheKey: String,
         now: Long,
+        persistToCache: Boolean = true,
     ): AnimeServiceResult.Success<AnimeResolvedStream> {
         val sanitizedHeaders = resolved.headers.sanitized()
         val normalized = resolved.copy(
             headers = sanitizedHeaders,
             availableServers = allServerIds,
         )
-        val json = streamAdapter.toJson(normalized)
-        val subtitlesJson = subtitlesAdapter.toJson(normalized.subtitles)
-        streamCacheDao.upsertStream(
-            AnimeStreamCacheEntity(
-                cacheKey = cacheKey,
-                anilistId = normalized.anilistId,
-                episodeNumber = normalized.episodeNumber,
-                episodeId = normalized.episodeId,
-                audioTrack = normalized.audioTrack.name,
-                providerId = normalized.providerId,
-                primaryUrl = normalized.primaryUrl,
-                refererHeader = sanitizedHeaders.referer,
-                originHeader = sanitizedHeaders.origin,
-                userAgentHeader = sanitizedHeaders.userAgent,
-                cookieHeader = sanitizedHeaders.cookie,
-                subtitlesJson = subtitlesJson,
-                payloadJson = json,
-                cachedAt = now,
-                expiresAt = now + streamTtlMs,
-            ),
-        )
-        streamCacheDao.pruneExpired(now)
+        if (persistToCache) {
+            val json = streamAdapter.toJson(normalized)
+            val subtitlesJson = subtitlesAdapter.toJson(normalized.subtitles)
+            streamCacheDao.upsertStream(
+                AnimeStreamCacheEntity(
+                    cacheKey = cacheKey,
+                    anilistId = normalized.anilistId,
+                    episodeNumber = normalized.episodeNumber,
+                    episodeId = normalized.episodeId,
+                    audioTrack = normalized.audioTrack.name,
+                    providerId = normalized.providerId,
+                    primaryUrl = normalized.primaryUrl,
+                    refererHeader = sanitizedHeaders.referer,
+                    originHeader = sanitizedHeaders.origin,
+                    userAgentHeader = sanitizedHeaders.userAgent,
+                    cookieHeader = sanitizedHeaders.cookie,
+                    subtitlesJson = subtitlesJson,
+                    payloadJson = json,
+                    cachedAt = now,
+                    expiresAt = now + streamTtlMs,
+                ),
+            )
+            streamCacheDao.pruneExpired(now)
+        }
         return AnimeServiceResult.Success(normalized, fromCache = false)
     }
 
@@ -745,8 +814,8 @@ class FallbackAnimeStreamCoordinator(
     companion object {
         // Short 15-minute TTL for expiring HLS stream links
         const val DEFAULT_STREAM_TTL_MS: Long = 15L * 60L * 1000L
-        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 6_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 15_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
         private const val PROGRESSIVE_WIN_GRACE_MS: Long = 350L
         private const val DEFAULT_ANIME_EPISODE_DURATION_SEC: Long = 1_440L

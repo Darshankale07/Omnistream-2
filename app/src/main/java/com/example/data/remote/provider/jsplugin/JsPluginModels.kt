@@ -59,31 +59,35 @@ data class NuvioPluginDescriptor(
         return ANIME_PLUGIN_KEYWORDS.any { hay.contains(it) }
     }
 
-    fun priorityRank(): Int {
+    fun priorityRank(): Int = priorityRankFor(MediaSource.TMDB_MOVIE)
+
+    fun priorityRankFor(source: MediaSource): Int {
         val lowerId = id.lowercase()
         val lowerName = name.lowercase()
-        val exactIndex = PRIORITY_PLUGIN_KEYWORDS.indexOfFirst { token ->
+        val keywords = if (source == MediaSource.ANIME) {
+            ANIME_PRIORITY_KEYWORDS
+        } else {
+            MOVIE_SERIES_PRIORITY_KEYWORDS
+        }
+        val exactIndex = keywords.indexOfFirst { token ->
             lowerId.contains(token) || lowerName.contains(token)
         }
         if (exactIndex >= 0) return exactIndex
+        if (source == MediaSource.ANIME && isAnimeFocusedPlugin()) return 15
         if (contentLanguages.any { it.equals("hi", true) || it.equals("hindi", true) }) return 20
         return 100
     }
 
     companion object {
-        val PRIORITY_PLUGIN_KEYWORDS = listOf(
-            "animesalt",
-            "animeworld",
-            "watchanimeworld",
-            "toonstream",
-            "netmirror",
+        val MOVIE_SERIES_PRIORITY_KEYWORDS = listOf(
             "hdhub4u",
-            "4khdhub",
             "vegamovies",
-            "desiflix",
             "moviesdrive",
-            "moviebox",
+            "netmirror",
+            "4khdhub",
+            "desiflix",
             "uhdmovies",
+            "moviebox",
             "multimovies",
             "bolly",
             "hindi",
@@ -91,15 +95,35 @@ data class NuvioPluginDescriptor(
             "vidsrc",
             "showbox",
             "febbox",
-            "hianime",
-            "anime",
+            "animesalt",
+            "animeworld",
+            "toonstream",
         )
+
+        val ANIME_PRIORITY_KEYWORDS = listOf(
+            "animesalt",
+            "animeworld",
+            "watchanimeworld",
+            "toonstream",
+            "animesky",
+            "reanime",
+            "hianime",
+            "aniwatch",
+            "animepahe",
+            "anime",
+            "netmirror",
+            "hdhub4u",
+        )
+
+        val PRIORITY_PLUGIN_KEYWORDS = (MOVIE_SERIES_PRIORITY_KEYWORDS + ANIME_PRIORITY_KEYWORDS).distinct()
 
         private val ANIME_PLUGIN_KEYWORDS = listOf(
             "animesalt",
             "animeworld",
             "watchanimeworld",
             "toonstream",
+            "animesky",
+            "reanime",
             "hianime",
             "aniwatch",
             "animepahe",

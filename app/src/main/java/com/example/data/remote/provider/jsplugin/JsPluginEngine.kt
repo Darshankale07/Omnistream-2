@@ -84,10 +84,23 @@ class QuickJsPluginExecutor(
         try {
             withTimeoutOrNull(timeoutMs) {
                 quickJs(Dispatchers.IO) {
+                    asyncFunction("__nativeFetch") { args ->
+                        val requestJson = args.getOrNull(0)?.toString().orEmpty()
+                        httpBridge.fetchFromRequestJson(requestJson)
+                    }
+
                     asyncFunction("__omniFetch") { args ->
                         val url = args.getOrNull(0)?.toString().orEmpty()
                         val opts = args.getOrNull(1)?.toString()
                         httpBridge.fetch(url, opts)
+                    }
+
+                    function("__nativeHtmlQuery") { args ->
+                        val html = args.getOrNull(0)?.toString().orEmpty()
+                        val selector = args.getOrNull(1)?.toString().orEmpty()
+                        val op = args.getOrNull(2)?.toString().orEmpty()
+                        val arg = args.getOrNull(3)?.toString().orEmpty()
+                        domRegistry.queryHtmlJson(html, selector, op, arg)
                     }
 
                     function("__omniLog") { args ->
@@ -98,7 +111,7 @@ class QuickJsPluginExecutor(
                             "W" -> AppLogger.w("JsPlugin[${plugin.id}]", msg)
                             else -> AppLogger.d("JsPlugin[${plugin.id}]", msg)
                         }
-                        Unit
+                        true
                     }
 
                     function("__omniAtob") { args ->
@@ -206,16 +219,17 @@ class QuickJsPluginExecutor(
                     val resultDeferred = CompletableDeferred<Result<String>>()
                     function("__omniResolve") { args ->
                         resultDeferred.complete(Result.success(args.getOrNull(0)?.toString() ?: "[]"))
-                        Unit
+                        true
                     }
                     function("__omniReject") { args ->
-                        val errMsg = args.getOrNull(0)?.toString()?.take(300) ?: "JS plugin execution failed"
+                        val errMsg = args.getOrNull(0)?.toString()?.trim()?.take(240)
+                            ?: "JS plugin execution failed"
                         resultDeferred.complete(Result.failure(RuntimeException(errMsg)))
-                        Unit
+                        true
                     }
 
-                    // 1. Install sandbox runtime shims
-                    evaluate<Any?>(JsPluginBootstrapScript.SOURCE)
+                    // 1. Install sandbox runtime shims (returns primitive String 'ok')
+                    evaluate<String?>(JsPluginBootstrapScript.SOURCE)
 
                     // 2. Load plugin in CommonJS scope and invoke getStreams(tmdbId, mediaType, season, episode)
                     val safeTmdbArg = JSONObject.quote(tmdbId)
@@ -224,45 +238,57 @@ class QuickJsPluginExecutor(
                     val episodeArg = episode?.toString() ?: "null"
 
                     val runnerScript =
-                        "(async function() {\n" +
-                            "  try {\n" +
-                            "    var module = { exports: {} };\n" +
-                            "    var exports = module.exports;\n" +
-                            "    (function(module, exports, require) {\n" +
+                        "(function() {\n" +
+                            "  (async function() {\n" +
+                            "    try {\n" +
+                            "      var module = { exports: {} };\n" +
+                            "      var exports = module.exports;\n" +
+                            "      (function(module, exports, require) {\n" +
                             scriptSource + "\n" +
-                            "      if (typeof getStreams === 'function' && !module.exports.getStreams) {\n" +
-                            "        module.exports.getStreams = getStreams;\n" +
+                            "        if (typeof getStreams === 'function' && !module.exports.getStreams) {\n" +
+                            "          module.exports.getStreams = getStreams;\n" +
+                            "        }\n" +
+                            "      })(module, exports, globalThis.require);\n" +
+                            "      var fn = null;\n" +
+                            "      if (module.exports && typeof module.exports.getStreams === 'function') {\n" +
+                            "        fn = module.exports.getStreams;\n" +
+                            "      } else if (module.exports && module.exports.default && typeof module.exports.default.getStreams === 'function') {\n" +
+                            "        fn = module.exports.default.getStreams;\n" +
+                            "      } else if (typeof module.exports === 'function') {\n" +
+                            "        fn = module.exports;\n" +
+                            "      } else if (typeof globalThis.getStreams === 'function') {\n" +
+                            "        fn = globalThis.getStreams;\n" +
                             "      }\n" +
-                            "    })(module, exports, globalThis.require);\n" +
-                            "    var fn = null;\n" +
-                            "    if (module.exports && typeof module.exports.getStreams === 'function') {\n" +
-                            "      fn = module.exports.getStreams;\n" +
-                            "    } else if (module.exports && module.exports.default && typeof module.exports.default.getStreams === 'function') {\n" +
-                            "      fn = module.exports.default.getStreams;\n" +
-                            "    } else if (typeof module.exports === 'function') {\n" +
-                            "      fn = module.exports;\n" +
-                            "    } else if (typeof globalThis.getStreams === 'function') {\n" +
-                            "      fn = globalThis.getStreams;\n" +
+                            "      if (!fn) {\n" +
+                            "        throw new Error('Plugin does not export getStreams(tmdbId, mediaType, season, episode)');\n" +
+                            "      }\n" +
+                            "      var result = await fn($safeTmdbArg, $safeTypeArg, $seasonArg, $episodeArg);\n" +
+                            "      __omniResolve(JSON.stringify(result || []));\n" +
+                            "    } catch (err) {\n" +
+                            "      var baseMsg = (err && err.message) ? String(err.message) : String(err);\n" +
+                            "      var stackTxt = (err && err.stack) ? String(err.stack).replace(/\\s+/g, ' ').trim() : '';\n" +
+                            "      var combined = stackTxt && stackTxt.indexOf(baseMsg) === -1 ? (baseMsg + ' | ' + stackTxt) : (stackTxt || baseMsg);\n" +
+                            "      __omniReject(combined.slice(0, 200));\n" +
                             "    }\n" +
-                            "    if (!fn) {\n" +
-                            "      throw new Error('Plugin does not export getStreams(tmdbId, mediaType, season, episode)');\n" +
-                            "    }\n" +
-                            "    var result = await fn($safeTmdbArg, $safeTypeArg, $seasonArg, $episodeArg);\n" +
-                            "    __omniResolve(JSON.stringify(result || []));\n" +
-                            "  } catch (err) {\n" +
-                            "    var msg = (err && (err.message || err.stack)) ? String(err.message || err.stack) : String(err);\n" +
-                            "    __omniReject(msg);\n" +
-                            "  }\n" +
+                            "  })();\n" +
+                            "  return 'started';\n" +
                             "})();"
 
                     try {
-                        evaluate<Any?>(runnerScript)
+                        evaluate<String?>(runnerScript)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (evalErr: Throwable) {
+                        val trace = buildString {
+                            append(evalErr.message?.trim().orEmpty().ifBlank { evalErr.javaClass.simpleName })
+                            val causeMsg = evalErr.cause?.message?.trim()
+                            if (!causeMsg.isNullOrBlank() && !contains(causeMsg)) {
+                                append(" | ").append(causeMsg)
+                            }
+                        }.take(200)
                         resultDeferred.complete(
                             Result.failure(
-                                RuntimeException(evalErr.message?.take(240) ?: evalErr.javaClass.simpleName, evalErr),
+                                RuntimeException(trace, evalErr),
                             ),
                         )
                     }
@@ -283,15 +309,19 @@ data class JsPluginDiagnosticResult(
     val verifiedCount: Int,
     val latencyMs: Long,
     val errorMessage: String? = null,
-    val statusBadge: String = classifyPluginStatus(verifiedCount, rawCandidateCount, errorMessage),
+    val softFallbackCount: Int = 0,
+    val errorDetailSnippet: String? = null,
+    val statusBadge: String = classifyPluginStatus(verifiedCount, rawCandidateCount, errorMessage, softFallbackCount),
 ) {
     companion object {
         fun classifyPluginStatus(
             verifiedCount: Int,
             rawCandidateCount: Int,
             errorMessage: String?,
+            softFallbackCount: Int = 0,
         ): String {
             if (verifiedCount > 0) return "OK"
+            if (softFallbackCount > 0) return "403"
             val err = errorMessage?.lowercase().orEmpty()
             return when {
                 err.contains("timed out") || err.contains("timeout") -> "Timeout"
@@ -346,9 +376,8 @@ class JsPluginEngine(
                 .filter { it.supportsMediaSource(query.source) }
                 .sortedWith(
                     compareBy<NuvioPluginDescriptor> { plugin ->
-                        if (query.source == MediaSource.ANIME && plugin.isAnimeFocusedPlugin()) 0 else 1
-                    }.thenBy { it.priorityRank() }
-                        .thenBy { it.name.lowercase() },
+                        plugin.priorityRankFor(query.source)
+                    }.thenBy { it.name.lowercase() },
                 )
 
             if (activePlugins.isEmpty()) return@withTimeoutOrNull
@@ -366,10 +395,10 @@ class JsPluginEngine(
                 null
             }
 
-            // Launch prioritized plugins concurrently with bounded parallelism and return progressively
-            // as soon as usable streams arrive instead of waiting for slow/dead plugins to time out.
+            // Launch prioritized plugins concurrently with bounded parallelism (4-5 at a time)
+            // and return progressively as soon as usable streams arrive.
             coroutineScope {
-                val concurrency = Semaphore(batchSize.coerceIn(2, 6))
+                val concurrency = Semaphore(batchSize.coerceIn(2, 5))
                 val resultsChannel = Channel<JsPluginExecutionResult>(capacity = activePlugins.size)
 
                 val workers = activePlugins.map { plugin ->
@@ -472,7 +501,8 @@ class JsPluginEngine(
             throw ce
         } catch (e: Throwable) {
             val latency = (clock() - started).coerceAtLeast(1L)
-            val detail = e.message?.trim()?.take(140)?.takeIf { it.isNotEmpty() } ?: e.javaClass.simpleName
+            val detail = e.message?.replace(Regex("\\s+"), " ")?.trim()?.take(200)?.takeIf { it.isNotEmpty() }
+                ?: e.javaClass.simpleName
             AppLogger.w("JsPluginEngine", "Plugin ${plugin.id} execution failed: $detail")
             JsPluginExecutionResult(
                 plugin = plugin,
@@ -495,9 +525,8 @@ class JsPluginEngine(
             .filter { it.supportsMediaSource(query.source) }
             .sortedWith(
                 compareBy<NuvioPluginDescriptor> { plugin ->
-                    if (query.source == MediaSource.ANIME && plugin.isAnimeFocusedPlugin()) 0 else 1
-                }.thenBy { it.priorityRank() }
-                    .thenBy { it.name.lowercase() },
+                    plugin.priorityRankFor(query.source)
+                }.thenBy { it.name.lowercase() },
             )
             .take(maxPluginsToTest)
 
@@ -516,23 +545,41 @@ class JsPluginEngine(
         }
 
         coroutineScope {
+            val concurrency = Semaphore(batchSize.coerceIn(2, 5))
             activePlugins.map { plugin ->
                 async(Dispatchers.IO) {
-                    val exec = executeSinglePlugin(
-                        plugin = plugin,
-                        tmdbId = resolvedTmdbId,
-                        mediaType = nuvioMediaType,
-                        season = season,
-                        episode = episode,
-                    )
+                    val exec = concurrency.withPermit {
+                        executeSinglePlugin(
+                            plugin = plugin,
+                            tmdbId = resolvedTmdbId,
+                            mediaType = nuvioMediaType,
+                            season = season,
+                            episode = episode,
+                        )
+                    }
                     var verifiedCount = 0
+                    var softFallbackCount = 0
                     var verifyErr: String? = null
+                    var detailSnippet: String? = exec.errorMessage
+                        ?.takeIf { it.startsWith("JS Error:", ignoreCase = true) }
+                        ?.removePrefix("JS Error:")
+                        ?.trim()
+                        ?.take(200)
                     if (verifier != null && exec.candidates.isNotEmpty()) {
                         for (cand in exec.candidates.take(3)) {
                             when (val probe = verifier.verify(cand.url, cand.headers)) {
                                 is StreamProbeResult.Verified -> verifiedCount++
                                 is StreamProbeResult.Rejected -> {
-                                    if (verifyErr == null) verifyErr = probe.reason
+                                    if (probe.isSoftFallback403Eligible) {
+                                        softFallbackCount++
+                                    }
+                                    if (verifyErr == null) {
+                                        val statusPrefix = probe.httpStatus?.let { "HTTP $it — " }.orEmpty()
+                                        verifyErr = "$statusPrefix${probe.reason}"
+                                    }
+                                    if (detailSnippet == null && !probe.errorBodySnippet.isNullOrBlank()) {
+                                        detailSnippet = probe.errorBodySnippet.take(200)
+                                    }
                                 }
                             }
                         }
@@ -540,6 +587,11 @@ class JsPluginEngine(
                         verifiedCount = exec.candidates.size
                     }
 
+                    val softFallbackSuffix = if (verifiedCount == 0 && softFallbackCount > 0) {
+                        " ($softFallbackCount soft-fallback queued)"
+                    } else {
+                        ""
+                    }
                     JsPluginDiagnosticResult(
                         pluginId = plugin.id,
                         pluginName = plugin.name,
@@ -549,9 +601,11 @@ class JsPluginEngine(
                         latencyMs = exec.latencyMs,
                         errorMessage = when {
                             exec.candidates.isEmpty() -> exec.errorMessage ?: "0 streams"
-                            verifiedCount == 0 && verifyErr != null -> "Verify failed: $verifyErr"
+                            verifiedCount == 0 && verifyErr != null -> "Verify failed: $verifyErr$softFallbackSuffix"
                             else -> null
                         },
+                        softFallbackCount = softFallbackCount,
+                        errorDetailSnippet = detailSnippet?.take(200),
                     )
                 }
             }.awaitAll()
@@ -774,9 +828,9 @@ class JsPluginEngine(
     companion object {
         const val PROVIDER_ID = "js_plugin_engine"
         const val ANIME_PROVIDER_ID = "js_plugins_anime"
-        const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 6_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
-        const val DEFAULT_BATCH_SIZE: Int = 6
+        const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 15_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
+        const val DEFAULT_BATCH_SIZE: Int = 4
         private const val PROGRESSIVE_GRACE_MS: Long = 350L
 
         private val COLON_SEASON_EP_REGEX = Regex("""(?:^|:)(?:tt\d+|tmdb:\d+|\d+):(\d+):(\d+)$""", RegexOption.IGNORE_CASE)

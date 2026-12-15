@@ -258,8 +258,8 @@ class ProviderManager(
     }
 
     companion object {
-        const val DEFAULT_PROVIDER_TIMEOUT_MS: Long = 6_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_PROVIDER_TIMEOUT_MS: Long = 15_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
         private const val PROGRESSIVE_GRACE_MS: Long = 350L
 
         fun filterAndRankCandidates(

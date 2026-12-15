@@ -128,7 +128,7 @@ object StreamContentFilter {
             .toSet()
         minEpisodeDurationSec?.takeIf { it in 30L..1800L }?.let { dynamicMinEpisodeDurationSec = it }
         minMovieDurationSec?.takeIf { it in 60L..3600L }?.let { dynamicMinMovieDurationSec = it }
-        probeTimeoutMs?.takeIf { it in 1500L..20000L }?.let { dynamicProbeTimeoutMs = it }
+        probeTimeoutMs?.takeIf { it in 1500L..22000L }?.let { dynamicProbeTimeoutMs = it }
         preferredAudioLanguages
             ?.mapNotNull { it.trim().lowercase().takeIf { clean -> clean.isNotEmpty() } }
             ?.takeIf { it.isNotEmpty() }
@@ -206,8 +206,8 @@ object StreamContentFilter {
     /** Default minimum acceptable VOD duration (5 minutes) for movies. */
     const val DEFAULT_MIN_MOVIE_DURATION_SECONDS: Long = 300L
 
-    /** Default probe timeout (6 seconds) matching providers.json defaults. */
-    const val DEFAULT_CONFIG_PROBE_TIMEOUT_MS: Long = 6_000L
+    /** Default probe timeout (15 seconds) matching providers.json defaults. */
+    const val DEFAULT_CONFIG_PROBE_TIMEOUT_MS: Long = 15_000L
 
     /** Expected duration threshold (20 minutes) above which short clips are rejected as promos/placeholders. */
     const val FULL_EPISODE_THRESHOLD_SECONDS: Long = 1_200L
@@ -374,7 +374,17 @@ sealed interface StreamProbeResult {
     data class Rejected(
         val reason: String,
         val httpStatus: Int? = null,
-    ) : StreamProbeResult
+        val errorBodySnippet: String? = null,
+        val isHtmlErrorPage: Boolean = false,
+    ) : StreamProbeResult {
+        /**
+         * Some streaming CDNs (e.g. DesiFlix / protected HLS proxies) return HTTP 403 to lightweight
+         * pre-probe requests while still playing cleanly in ExoPlayer with full session headers.
+         * Keep non-HTML 403 rejections eligible for soft-fallback when 0 strictly verified streams pass.
+         */
+        val isSoftFallback403Eligible: Boolean
+            get() = httpStatus == 403 && !isHtmlErrorPage
+    }
 }
 
 interface StreamCandidateVerifier {
@@ -404,10 +414,10 @@ class HttpStreamProbeVerifier(
             // Remove retry interceptors so probing fails fast and never stalls behind backoff loops
             interceptors().removeAll { it.javaClass.simpleName.contains("Retry", ignoreCase = true) }
         }
-        .connectTimeout(probeTimeoutMs.coerceAtMost(4_000L), TimeUnit.MILLISECONDS)
-        .readTimeout(probeTimeoutMs.coerceAtMost(4_500L), TimeUnit.MILLISECONDS)
+        .connectTimeout(probeTimeoutMs.coerceAtMost(5_000L), TimeUnit.MILLISECONDS)
+        .readTimeout(probeTimeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
         .writeTimeout(3_000L, TimeUnit.MILLISECONDS)
-        .callTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
+        .callTimeout(probeTimeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(false)
@@ -470,7 +480,11 @@ class HttpStreamProbeVerifier(
             .url(url)
             .header("Accept", "application/vnd.apple.mpegurl, application/x-mpegurl, application/dash+xml, */*")
             .get()
-        applySanitizedHeaders(reqBuilder, headers)
+        applySanitizedHeaders(
+            builder = reqBuilder,
+            headers = headers,
+            defaultAccept = "application/vnd.apple.mpegurl, application/x-mpegurl, application/dash+xml, */*",
+        )
 
         executeFollowingRedirects(reqBuilder.build()).use { response ->
             val finalUrl = response.request.url.toString()
@@ -478,7 +492,7 @@ class HttpStreamProbeVerifier(
                 return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
             }
             if (response.code != 200 && response.code != 206) {
-                return StreamProbeResult.Rejected("HTTP ${response.code}", response.code)
+                return buildHttpStatusRejection(response)
             }
             val contentType = response.header("Content-Type")
             if (StreamContentFilter.isRejectedContentType(contentType)) {
@@ -596,7 +610,7 @@ class HttpStreamProbeVerifier(
                 }
 
                 else -> {
-                    return StreamProbeResult.Rejected("HTTP ${response.code}", response.code)
+                    return buildHttpStatusRejection(response)
                 }
             }
         }
@@ -618,7 +632,7 @@ class HttpStreamProbeVerifier(
                 return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
             }
             if (response.code != 200 && response.code != 206) {
-                return StreamProbeResult.Rejected("HTTP ${response.code}", response.code)
+                return buildHttpStatusRejection(response)
             }
             val contentType = response.header("Content-Type")
             if (StreamContentFilter.isRejectedContentType(contentType)) {
@@ -746,16 +760,57 @@ class HttpStreamProbeVerifier(
             bytes[2] == 0xDF.toByte() &&
             bytes[3] == 0xA3.toByte()
 
-    private fun applySanitizedHeaders(builder: Request.Builder, headers: Map<String, String>) {
+    private fun buildHttpStatusRejection(response: Response): StreamProbeResult.Rejected {
+        val contentType = response.header("Content-Type")?.lowercase().orEmpty()
+        val rawBody = runCatching {
+            readBoundedBytes(response, MAX_ERROR_BODY_PROBE_BYTES).decodeToString()
+        }.getOrDefault("")
+        val normalizedSnippet = rawBody
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(MAX_ERROR_SNIPPET_CHARS)
+            .ifBlank { null }
+        val lowerBody = rawBody.lowercase()
+        val isHtmlPage = contentType.startsWith("text/html") ||
+            contentType.startsWith("application/xhtml") ||
+            StreamContentFilter.isLikelyHtmlBody(rawBody) ||
+            lowerBody.contains("sign in") ||
+            lowerBody.contains("log in") ||
+            lowerBody.contains("just a moment") ||
+            lowerBody.contains("cf-challenge") ||
+            lowerBody.contains("captcha")
+        val reason = if (response.code == 403 && isHtmlPage) {
+            "HTTP 403 (HTML/login challenge page)"
+        } else {
+            "HTTP ${response.code}"
+        }
+        return StreamProbeResult.Rejected(
+            reason = reason,
+            httpStatus = response.code,
+            errorBodySnippet = normalizedSnippet,
+            isHtmlErrorPage = isHtmlPage,
+        )
+    }
+
+    private fun applySanitizedHeaders(
+        builder: Request.Builder,
+        headers: Map<String, String>,
+        defaultAccept: String = "*/*",
+    ) {
         var hasUserAgent = false
+        var hasAccept = false
         headers.forEach { (k, v) ->
             if (!k.equals("Range", ignoreCase = true) && !k.equals("Host", ignoreCase = true)) {
                 if (k.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
+                if (k.equals("Accept", ignoreCase = true)) hasAccept = true
                 runCatching { builder.header(k, v) }
             }
         }
         if (!hasUserAgent) {
             builder.header("User-Agent", DEFAULT_PROBE_USER_AGENT)
+        }
+        if (!hasAccept && defaultAccept.isNotBlank()) {
+            builder.header("Accept", defaultAccept)
         }
     }
 
@@ -843,9 +898,11 @@ class HttpStreamProbeVerifier(
     }
 
     companion object {
-        const val DEFAULT_PROBE_TIMEOUT_MS: Long = 5_000L
+        const val DEFAULT_PROBE_TIMEOUT_MS: Long = 10_000L
         private const val MAX_MANIFEST_PROBE_BYTES: Int = 64 * 1024
         private const val MAX_RANGE_PROBE_BYTES: Int = 64 * 1024
+        private const val MAX_ERROR_BODY_PROBE_BYTES: Int = 4 * 1024
+        private const val MAX_ERROR_SNIPPET_CHARS: Int = 200
         private const val DEFAULT_PROBE_USER_AGENT: String =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }

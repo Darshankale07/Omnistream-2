@@ -513,6 +513,6 @@ class DetailsViewModel(
     }
 
     companion object {
-        private const val DOWNLOAD_RESOLVE_TIMEOUT_MS: Long = 12_500L
+        private const val DOWNLOAD_RESOLVE_TIMEOUT_MS: Long = 22_500L
     }
 }

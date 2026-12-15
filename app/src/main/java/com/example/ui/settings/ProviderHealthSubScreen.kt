@@ -1072,9 +1072,19 @@ private fun StreamResolutionProviderRow(row: ProviderStreamResolutionRow) {
             text = row.oneLineReason,
             style = MaterialTheme.typography.bodySmall,
             color = if (badge == "OK") StatusHealthyColor else TextSecondary,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        val snippet = row.errorDetailSnippet?.takeIf { it.isNotBlank() && it != row.oneLineReason }
+        if (snippet != null) {
+            Text(
+                text = snippet,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

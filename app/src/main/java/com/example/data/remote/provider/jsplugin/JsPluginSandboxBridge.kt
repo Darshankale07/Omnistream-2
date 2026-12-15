@@ -142,6 +142,73 @@ internal class JsoupDomRegistry {
     fun tagName(docId: Int, nodeId: Int): String =
         getElement(docId, nodeId)?.tagName().orEmpty()
 
+    /**
+     * Stateless JSON-only HTML query helper (`__nativeHtmlQuery(html, selector, op, arg): String`)
+     * returning strictly primitive JSON strings so release R8 minification can never fail converting
+     * custom Kotlin/Java objects across the QuickJS JNI boundary.
+     */
+    fun queryHtmlJson(html: String, selector: String, op: String, arg: String): String {
+        val doc = runCatching { Jsoup.parse(html) }.getOrNull()
+            ?: return JSONObject().put("ok", false).put("error", "Failed to parse HTML").toString()
+        val elements = runCatching {
+            val clean = selector.trim()
+            if (clean.isEmpty()) org.jsoup.select.Elements(doc) else doc.select(clean)
+        }.getOrElse {
+            return JSONObject().put("ok", false).put("error", it.message ?: "Invalid CSS selector").toString()
+        }
+        val normalizedOp = op.trim().lowercase()
+        return when (normalizedOp) {
+            "count" -> JSONObject().put("ok", true).put("count", elements.size).toString()
+            "text" -> JSONObject()
+                .put("ok", true)
+                .put("value", elements.joinToString("") { it.text() })
+                .toString()
+            "attr" -> {
+                val attrName = arg.trim()
+                val first = elements.firstOrNull()
+                val found = first != null && attrName.isNotEmpty() && first.hasAttr(attrName)
+                JSONObject()
+                    .put("ok", true)
+                    .put("found", found)
+                    .put("value", if (found) first.attr(attrName) else JSONObject.NULL)
+                    .toString()
+            }
+            "html" -> JSONObject()
+                .put("ok", true)
+                .put("value", elements.firstOrNull()?.html().orEmpty())
+                .toString()
+            "outerhtml" -> JSONObject()
+                .put("ok", true)
+                .put("value", elements.firstOrNull()?.outerHtml().orEmpty())
+                .toString()
+            "eq" -> {
+                val idx = arg.trim().toIntOrNull() ?: 0
+                val el = elements.getOrNull(if (idx < 0) elements.size + idx else idx)
+                JSONObject()
+                    .put("ok", true)
+                    .put("found", el != null)
+                    .put("text", el?.text().orEmpty())
+                    .put("html", el?.html().orEmpty())
+                    .toString()
+            }
+            else -> {
+                val items = JSONArray()
+                elements.forEach { el ->
+                    val attrs = JSONObject()
+                    el.attributes().forEach { a -> attrs.put(a.key, a.value) }
+                    items.put(
+                        JSONObject()
+                            .put("tag", el.tagName())
+                            .put("text", el.text())
+                            .put("html", el.html())
+                            .put("attrs", attrs),
+                    )
+                }
+                JSONObject().put("ok", true).put("items", items).toString()
+            }
+        }
+    }
+
     fun clear() {
         docs.clear()
         nodeTables.clear()
@@ -155,19 +222,20 @@ internal class JsoupDomRegistry {
 
 /**
  * Native HTTP `fetch` bridge backed by OmniStream's DoH-enabled [OkHttpClient].
+ * Accepts and returns ONLY primitive JSON [String] payloads across the QuickJS bridge.
  */
 internal class JsPluginHttpBridge(
     baseHttpClient: OkHttpClient,
-    private val perRequestTimeoutMs: Long = 4_500L,
+    private val perRequestTimeoutMs: Long = 10_000L,
 ) {
     private val followClient: OkHttpClient = baseHttpClient.newBuilder()
         .apply {
             interceptors().removeAll { it.javaClass.simpleName.contains("Retry", ignoreCase = true) }
         }
-        .connectTimeout(perRequestTimeoutMs.coerceAtMost(3_500L), TimeUnit.MILLISECONDS)
+        .connectTimeout(perRequestTimeoutMs.coerceAtMost(6_000L), TimeUnit.MILLISECONDS)
         .readTimeout(perRequestTimeoutMs, TimeUnit.MILLISECONDS)
-        .writeTimeout(3_500L, TimeUnit.MILLISECONDS)
-        .callTimeout(perRequestTimeoutMs, TimeUnit.MILLISECONDS)
+        .writeTimeout(6_000L, TimeUnit.MILLISECONDS)
+        .callTimeout(perRequestTimeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(false)
@@ -177,6 +245,15 @@ internal class JsPluginHttpBridge(
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
+
+    /**
+     * Unified single-JSON-string entry point (`__nativeFetch(requestJson: String): String`).
+     */
+    suspend fun fetchFromRequestJson(requestJson: String): String {
+        val parsed = runCatching { JSONObject(requestJson) }.getOrNull()
+        val url = parsed?.optString("url").orEmpty().trim()
+        return fetch(url, requestJson)
+    }
 
     suspend fun fetch(url: String, optionsJson: String?): String = withContext(Dispatchers.IO) {
         val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(url)
@@ -206,6 +283,7 @@ internal class JsPluginHttpBridge(
         val reqBuilder = Request.Builder().url(safeUrl)
         var contentTypeHeader: String? = null
         var hasUserAgent = false
+        var hasAccept = false
         val headersObj = opts?.optJSONObject("headers")
         if (headersObj != null) {
             val keys = headersObj.keys()
@@ -215,12 +293,16 @@ internal class JsPluginHttpBridge(
                 if (k.isNotEmpty() && v.isNotEmpty() && !k.equals("Host", ignoreCase = true)) {
                     if (k.equals("Content-Type", ignoreCase = true)) contentTypeHeader = v
                     if (k.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
+                    if (k.equals("Accept", ignoreCase = true)) hasAccept = true
                     runCatching { reqBuilder.header(k, v) }
                 }
             }
         }
         if (!hasUserAgent) {
             reqBuilder.header("User-Agent", DEFAULT_BROWSER_UA)
+        }
+        if (!hasAccept) {
+            reqBuilder.header("Accept", "*/*")
         }
 
         when (method) {
@@ -509,7 +591,18 @@ internal object JsPluginBootstrapScript {
 
           function HeadersShim(init) {
             this._map = {};
-            if (init && typeof init === 'object') {
+            if (init instanceof HeadersShim) {
+              var prevKeys = Object.keys(init._map);
+              for (var p = 0; p < prevKeys.length; p++) {
+                this._map[prevKeys[p]] = init._map[prevKeys[p]];
+              }
+            } else if (Array.isArray(init)) {
+              for (var a = 0; a < init.length; a++) {
+                if (Array.isArray(init[a]) && init[a].length >= 2) {
+                  this._map[String(init[a][0]).toLowerCase()] = String(init[a][1]);
+                }
+              }
+            } else if (init && typeof init === 'object') {
               var keys = Object.keys(init);
               for (var i = 0; i < keys.length; i++) {
                 this._map[keys[i].toLowerCase()] = String(init[keys[i]]);
@@ -526,6 +619,15 @@ internal object JsPluginBootstrapScript {
           HeadersShim.prototype.set = function(name, value) {
             this._map[String(name || '').toLowerCase()] = String(value);
           };
+          HeadersShim.prototype.append = function(name, value) {
+            var k = String(name || '').toLowerCase();
+            this._map[k] = Object.prototype.hasOwnProperty.call(this._map, k)
+              ? (this._map[k] + ', ' + String(value))
+              : String(value);
+          };
+          HeadersShim.prototype.delete = function(name) {
+            delete this._map[String(name || '').toLowerCase()];
+          };
           HeadersShim.prototype.forEach = function(cb) {
             var keys = Object.keys(this._map);
             for (var i = 0; i < keys.length; i++) cb(this._map[keys[i]], keys[i], this);
@@ -536,29 +638,55 @@ internal object JsPluginBootstrapScript {
           };
           g.Headers = HeadersShim;
 
+          function ResponseShim(body, init) {
+            var cfg = init || {};
+            this._body = body !== undefined && body !== null ? String(body) : '';
+            this.status = typeof cfg.status === 'number' ? cfg.status : 200;
+            this.statusText = cfg.statusText !== undefined ? String(cfg.statusText) : (this.status >= 200 && this.status < 300 ? 'OK' : '');
+            this.ok = cfg.ok !== undefined ? !!cfg.ok : (this.status >= 200 && this.status < 300);
+            this.url = cfg.url !== undefined ? String(cfg.url) : '';
+            this.headers = cfg.headers instanceof HeadersShim ? cfg.headers : new HeadersShim(cfg.headers || {});
+            this.redirected = !!cfg.redirected;
+            this.type = 'basic';
+          }
+          ResponseShim.prototype.text = async function() { return this._body; };
+          ResponseShim.prototype.json = async function() { return JSON.parse(this._body); };
+          ResponseShim.prototype.clone = function() {
+            return new ResponseShim(this._body, {
+              status: this.status,
+              statusText: this.statusText,
+              ok: this.ok,
+              url: this.url,
+              headers: this.headers,
+              redirected: this.redirected
+            });
+          };
+          g.Response = ResponseShim;
+
           g.fetch = async function(input, init) {
             var url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : String(input));
             var opts = init || {};
-            var serializedOpts = JSON.stringify({
+            var normalizedHeaders = opts.headers instanceof HeadersShim
+              ? opts.headers._map
+              : (opts.headers ? new HeadersShim(opts.headers)._map : {});
+            var requestJson = JSON.stringify({
+              url: url,
               method: opts.method || 'GET',
-              headers: opts.headers instanceof HeadersShim ? opts.headers._map : (opts.headers || {}),
+              headers: normalizedHeaders,
               body: opts.body !== undefined && opts.body !== null ? String(opts.body) : null,
               redirect: opts.redirect || 'follow'
             });
-            var rawJson = await __omniFetch(url, serializedOpts);
+            var rawJson = typeof __nativeFetch === 'function'
+              ? await __nativeFetch(requestJson)
+              : await __omniFetch(url, requestJson);
             var res = JSON.parse(rawJson);
-            var headersObj = new HeadersShim(res.headers || {});
-            var bodyStr = res.body || '';
-            return {
+            return new ResponseShim(res.body || '', {
               ok: !!res.ok,
               status: res.status || 0,
               statusText: res.statusText || '',
               url: res.url || url,
-              headers: headersObj,
-              text: async function() { return bodyStr; },
-              json: async function() { return JSON.parse(bodyStr); },
-              clone: function() { return this; }
-            };
+              headers: res.headers || {}
+            });
           };
 
           function URLSearchParamsShim(init) {
@@ -982,6 +1110,7 @@ internal object JsPluginBootstrapScript {
             }
             return {};
           };
+          return 'ok';
         })(globalThis);
     """.trimIndent()
 }
