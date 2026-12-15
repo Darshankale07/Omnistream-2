@@ -148,10 +148,11 @@ class DetailsRedesignTest {
         composeTestRule.onNodeWithTag("details_top_share_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_hero_poster").assertIsDisplayed()
 
-        // 2. Metadata, genres, and audio/quality pills
+        // 2. Metadata & genres (no fabricated 1080p, SUB/DUB, or audio toggle pills)
         composeTestRule.onNodeWithTag("details_metadata_row").assertIsDisplayed()
         composeTestRule.onNodeWithTag("details_genres_row").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("details_audio_quality_badges").assertIsDisplayed()
+        assertEquals(0, composeTestRule.onAllNodesWithTag("details_audio_quality_badges").fetchSemanticsNodes().size)
+        assertEquals(0, composeTestRule.onAllNodesWithTag("details_episodes_audio_toggle").fetchSemanticsNodes().size)
 
         // 3. Streamlined action buttons + 4-icon bar (and NO permanent reaction clutter)
         composeTestRule.onNodeWithTag("details_play_button").assertIsDisplayed()
@@ -311,9 +312,9 @@ class DetailsRedesignTest {
         composeTestRule.onNodeWithTag("anime_season_tab_22").assertIsDisplayed()
         composeTestRule.onNodeWithTag("anime_episode_range_0").assertIsDisplayed()
         composeTestRule.onNodeWithTag("anime_episode_range_1").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("anime_audio_sub").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("anime_audio_dub").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("anime_audio_hindi").assertIsDisplayed()
+        assertEquals(0, composeTestRule.onAllNodesWithTag("anime_audio_sub").fetchSemanticsNodes().size)
+        assertEquals(0, composeTestRule.onAllNodesWithTag("anime_audio_dub").fetchSemanticsNodes().size)
+        assertEquals(0, composeTestRule.onAllNodesWithTag("anime_audio_hindi").fetchSemanticsNodes().size)
 
         // Scroll to More Like This and tap recommended anime
         composeTestRule.onNodeWithTag("anime_detail_list").performScrollToKey("anime_more_like_this")

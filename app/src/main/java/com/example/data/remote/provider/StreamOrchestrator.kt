@@ -19,7 +19,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -180,6 +183,7 @@ class StreamOrchestrator(
     private val streamVerifier: StreamCandidateVerifier? = null,
     private val perProviderTimeoutMs: Long = DEFAULT_PER_PROVIDER_TIMEOUT_MS,
     private val maxVideoHeightCapProvider: suspend () -> Int? = { null },
+    private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
 ) {
     private val subtitleListType = Types.newParameterizedType(List::class.java, CachedSubtitleDto::class.java)
     private val subtitleListAdapter = moshi.adapter<List<CachedSubtitleDto>>(subtitleListType)
@@ -319,12 +323,79 @@ class StreamOrchestrator(
 
         var lastFailure: PlaybackErrorReason = PlaybackErrorReason.NO_PLAYABLE_STREAM
 
-        val remainingProviders = if (preferredProviderId != null) {
-            val chosen = orderedProviders.firstOrNull { it.providerId == preferredProviderId }
-            if (chosen != null) {
+        val bounded = withTimeoutOrNull(overallTimeoutMs) {
+            val remainingProviders = if (preferredProviderId != null) {
+                val chosen = orderedProviders.firstOrNull { it.providerId == preferredProviderId }
+                if (chosen != null) {
+                    when (
+                        val chosenOutcome = probeAndVerifyBatchConcurrently(
+                            candidates = listOf(chosen),
+                            source = source,
+                            exactId = cleanId,
+                            isSeries = isSeries,
+                            seasonNumber = safeSeason,
+                            episodeNumber = safeEpisode,
+                            preferredAudioLanguage = preferredAudioLanguage,
+                            expectedDurationSeconds = expectedDurationSeconds,
+                            nowMs = now,
+                            maxHeightCap = activeMaxHeightCap,
+                        )
+                    ) {
+                        is ParallelProbeOutcome.VerifiedPool -> {
+                            val winner = chosenOutcome.rankedWinners.first()
+                            val cappedWinnerPlayback = applyHeightCapToPlayback(winner.playback, activeMaxHeightCap)
+                            val adapted = finalizeWinningPlayback(
+                                provider = winner.provider,
+                                playback = cappedWinnerPlayback,
+                                verifiedBackups = buildVerifiedBackupList(
+                                    primaryUrl = cappedWinnerPlayback.streamUrl,
+                                    winners = chosenOutcome.rankedWinners,
+                                ),
+                                preferredAudioLanguage = preferredAudioLanguage,
+                                serverIds = serverIds,
+                                cacheKey = cacheKey,
+                                cleanId = cleanId,
+                                source = source,
+                                seasonNumber = safeSeason,
+                                episodeNumber = safeEpisode,
+                                now = now,
+                                maxHeightCap = activeMaxHeightCap,
+                            )
+                            return@withTimeoutOrNull PlaybackResolutionResult.Success(adapted)
+                        }
+
+                        is ParallelProbeOutcome.AllFailed -> {
+                            lastFailure = chosenOutcome.lastReason
+                        }
+                    }
+                    orderedProviders.filterNot { it.providerId == chosen.providerId }
+                } else {
+                    orderedProviders
+                }
+            } else {
+                orderedProviders
+            }
+
+            if (remainingProviders.isEmpty()) {
+                return@withTimeoutOrNull PlaybackResolutionResult.Failure(lastFailure)
+            }
+
+            // Probe healthy providers concurrently first; only try circuit-tripped cooldown providers
+            // if every healthy provider fails verification.
+            val healthyBatch = remainingProviders
+                .filterNot { circuitBreaker.isCircuitOpen(it.providerId) }
+                .sortedByDescending { mirrorHealthScorer.effectiveHealthScore(it.providerId, now) }
+            val cooldownBatch = remainingProviders.filter { circuitBreaker.isCircuitOpen(it.providerId) }
+
+            val batches = buildList {
+                if (healthyBatch.isNotEmpty()) add(healthyBatch)
+                if (cooldownBatch.isNotEmpty()) add(cooldownBatch)
+            }
+
+            for (batch in batches) {
                 when (
-                    val chosenOutcome = probeAndVerifyBatchConcurrently(
-                        candidates = listOf(chosen),
+                    val outcome = probeAndVerifyBatchConcurrently(
+                        candidates = batch,
                         source = source,
                         exactId = cleanId,
                         isSeries = isSeries,
@@ -337,15 +408,16 @@ class StreamOrchestrator(
                     )
                 ) {
                     is ParallelProbeOutcome.VerifiedPool -> {
-                        val winner = chosenOutcome.rankedWinners.first()
+                        val winner = outcome.rankedWinners.first()
                         val cappedWinnerPlayback = applyHeightCapToPlayback(winner.playback, activeMaxHeightCap)
+                        val backups = buildVerifiedBackupList(
+                            primaryUrl = cappedWinnerPlayback.streamUrl,
+                            winners = outcome.rankedWinners,
+                        )
                         val adapted = finalizeWinningPlayback(
                             provider = winner.provider,
                             playback = cappedWinnerPlayback,
-                            verifiedBackups = buildVerifiedBackupList(
-                                primaryUrl = cappedWinnerPlayback.streamUrl,
-                                winners = chosenOutcome.rankedWinners,
-                            ),
+                            verifiedBackups = backups,
                             preferredAudioLanguage = preferredAudioLanguage,
                             serverIds = serverIds,
                             cacheKey = cacheKey,
@@ -356,83 +428,22 @@ class StreamOrchestrator(
                             now = now,
                             maxHeightCap = activeMaxHeightCap,
                         )
-                        return@withContext PlaybackResolutionResult.Success(adapted)
+                        return@withTimeoutOrNull PlaybackResolutionResult.Success(adapted)
                     }
 
                     is ParallelProbeOutcome.AllFailed -> {
-                        lastFailure = chosenOutcome.lastReason
+                        lastFailure = outcome.lastReason
                     }
                 }
-                orderedProviders.filterNot { it.providerId == chosen.providerId }
-            } else {
-                orderedProviders
             }
-        } else {
-            orderedProviders
+
+            PlaybackResolutionResult.Failure(lastFailure)
         }
 
-        if (remainingProviders.isEmpty()) {
-            return@withContext PlaybackResolutionResult.Failure(lastFailure)
+        bounded ?: run {
+            AppLogger.w("StreamOrchestrator", "Hard ${overallTimeoutMs}ms resolver timeout hit for $cleanId")
+            PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR)
         }
-
-        // Probe healthy providers concurrently first; only try circuit-tripped cooldown providers
-        // if every healthy provider fails verification.
-        val healthyBatch = remainingProviders
-            .filterNot { circuitBreaker.isCircuitOpen(it.providerId) }
-            .sortedByDescending { mirrorHealthScorer.effectiveHealthScore(it.providerId, now) }
-        val cooldownBatch = remainingProviders.filter { circuitBreaker.isCircuitOpen(it.providerId) }
-
-        val batches = buildList {
-            if (healthyBatch.isNotEmpty()) add(healthyBatch)
-            if (cooldownBatch.isNotEmpty()) add(cooldownBatch)
-        }
-
-        for (batch in batches) {
-            when (
-                val outcome = probeAndVerifyBatchConcurrently(
-                    candidates = batch,
-                    source = source,
-                    exactId = cleanId,
-                    isSeries = isSeries,
-                    seasonNumber = safeSeason,
-                    episodeNumber = safeEpisode,
-                    preferredAudioLanguage = preferredAudioLanguage,
-                    expectedDurationSeconds = expectedDurationSeconds,
-                    nowMs = now,
-                    maxHeightCap = activeMaxHeightCap,
-                )
-            ) {
-                is ParallelProbeOutcome.VerifiedPool -> {
-                    val winner = outcome.rankedWinners.first()
-                    val cappedWinnerPlayback = applyHeightCapToPlayback(winner.playback, activeMaxHeightCap)
-                    val backups = buildVerifiedBackupList(
-                        primaryUrl = cappedWinnerPlayback.streamUrl,
-                        winners = outcome.rankedWinners,
-                    )
-                    val adapted = finalizeWinningPlayback(
-                        provider = winner.provider,
-                        playback = cappedWinnerPlayback,
-                        verifiedBackups = backups,
-                        preferredAudioLanguage = preferredAudioLanguage,
-                        serverIds = serverIds,
-                        cacheKey = cacheKey,
-                        cleanId = cleanId,
-                        source = source,
-                        seasonNumber = safeSeason,
-                        episodeNumber = safeEpisode,
-                        now = now,
-                        maxHeightCap = activeMaxHeightCap,
-                    )
-                    return@withContext PlaybackResolutionResult.Success(adapted)
-                }
-
-                is ParallelProbeOutcome.AllFailed -> {
-                    lastFailure = outcome.lastReason
-                }
-            }
-        }
-
-        PlaybackResolutionResult.Failure(lastFailure)
     }
 
     private data class VerifiedProviderCandidate(
@@ -470,14 +481,17 @@ class StreamOrchestrator(
         }
 
         val effectiveTimeoutMs = if (perProviderTimeoutMs == DEFAULT_PER_PROVIDER_TIMEOUT_MS) {
-            maxOf(StreamContentFilter.activeProbeTimeoutMs() * 2L, 12_000L)
+            StreamContentFilter.activeProbeTimeoutMs().coerceIn(3_000L, DEFAULT_PER_PROVIDER_TIMEOUT_MS)
         } else {
             perProviderTimeoutMs
         }
 
         return coroutineScope {
-            val deferredResults = candidates.map { provider ->
-                async(Dispatchers.IO) {
+            val channel = Channel<Pair<MediaStreamProvider, Pair<VerifiedProviderCandidate?, PlaybackErrorReason>>>(
+                capacity = candidates.size,
+            )
+            val jobs = candidates.map { provider ->
+                launch(Dispatchers.IO) {
                     val timedOutcome = withTimeoutOrNull(effectiveTimeoutMs) {
                         invokeAndVerifyProvider(
                             provider = provider,
@@ -490,28 +504,55 @@ class StreamOrchestrator(
                             nowMs = nowMs,
                         )
                     }
-                    timedOutcome ?: (
-                        provider to PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR)
-                            .let { Pair<VerifiedProviderCandidate?, PlaybackErrorReason>(null, it.reason) }
+                    val result = timedOutcome ?: (
+                        provider to Pair<VerifiedProviderCandidate?, PlaybackErrorReason>(
+                            null,
+                            PlaybackErrorReason.NETWORK_ERROR,
                         )
+                        )
+                    channel.trySend(result)
                 }
             }
 
-            val settled = deferredResults.awaitAll()
             val verified = mutableListOf<VerifiedProviderCandidate>()
             var lastFailure = PlaybackErrorReason.NO_PLAYABLE_STREAM
+            var received = 0
+            var graceDeadlineMs: Long? = null
 
-            settled.forEach { (provider, outcome) ->
+            while (received < candidates.size) {
+                val waitMs = graceDeadlineMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
+                val item = if (waitMs != null) {
+                    withTimeoutOrNull(waitMs) { channel.receive() }
+                } else {
+                    channel.receive()
+                }
+                if (item == null) {
+                    // First verified stream already secured; cancel remaining slow/dead providers immediately
+                    break
+                }
+                received++
+                val (provider, outcome) = item
                 val winner = outcome.first
                 val failureReason = outcome.second
                 if (winner != null) {
                     circuitBreaker.recordSuccess(provider.providerId, winner.totalLatencyMs)
                     verified += winner
+                    if (candidates.size == 1) {
+                        break
+                    }
+                    if (graceDeadlineMs == null) {
+                        val graceMs = (effectiveTimeoutMs / 2L).coerceIn(150L, PROGRESSIVE_WIN_GRACE_MS)
+                        graceDeadlineMs = System.currentTimeMillis() + graceMs
+                    }
                 } else {
                     recordProviderFailure(provider.providerId, failureReason)
                     lastFailure = failureReason
                 }
             }
+
+            jobs.forEach { it.cancel() }
+            channel.close()
+            coroutineContext.cancelChildren()
 
             if (verified.isEmpty()) {
                 ParallelProbeOutcome.AllFailed(lastFailure)
@@ -1163,7 +1204,9 @@ class StreamOrchestrator(
     companion object {
         private const val EWMA_TIER_GAP = 0.12
         const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 6_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
+        private const val PROGRESSIVE_WIN_GRACE_MS: Long = 350L
 
         fun buildCacheKey(
             source: MediaSource,

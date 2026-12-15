@@ -33,7 +33,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
@@ -250,7 +255,17 @@ class QuickJsPluginExecutor(
                             "  }\n" +
                             "})();"
 
-                    evaluate<Any?>(runnerScript)
+                    try {
+                        evaluate<Any?>(runnerScript)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (evalErr: Throwable) {
+                        resultDeferred.complete(
+                            Result.failure(
+                                RuntimeException(evalErr.message?.take(240) ?: evalErr.javaClass.simpleName, evalErr),
+                            ),
+                        )
+                    }
                     resultDeferred.await().getOrThrow()
                 }
             }
@@ -268,12 +283,34 @@ data class JsPluginDiagnosticResult(
     val verifiedCount: Int,
     val latencyMs: Long,
     val errorMessage: String? = null,
-)
+    val statusBadge: String = classifyPluginStatus(verifiedCount, rawCandidateCount, errorMessage),
+) {
+    companion object {
+        fun classifyPluginStatus(
+            verifiedCount: Int,
+            rawCandidateCount: Int,
+            errorMessage: String?,
+        ): String {
+            if (verifiedCount > 0) return "OK"
+            val err = errorMessage?.lowercase().orEmpty()
+            return when {
+                err.contains("timed out") || err.contains("timeout") -> "Timeout"
+                err.contains("403") || err.contains("429") || err.contains("blocked") || err.contains("cloudflare") -> "403"
+                err.contains("js ") || err.contains("syntax") || err.contains("referenceerror") ||
+                    err.contains("typeerror") || err.contains("does not export") || err.contains("exception") -> "JS Error"
+                rawCandidateCount == 0 && (err.isBlank() || err.contains("0 ") || err.contains("no stream")) -> "0 results"
+                err.isNotBlank() -> "JS Error"
+                else -> "0 results"
+            }
+        }
+    }
+}
 
 /**
  * On-device Nuvio-compatible JavaScript plugin execution engine implementing [StreamProvider].
- * Runs compatible plugins concurrently in priority batches (prioritizing Hindi/Anime scrapers)
- * with a strict 10-second execution timeout per plugin.
+ * Runs compatible plugins concurrently with a strict 6-second per-plugin timeout, a hard
+ * 12-second overall cap, and progressive first-usable-wins cancellation so slow or dead
+ * scrapers never block playback or downloads.
  */
 class JsPluginEngine(
     val repository: JsPluginRepository,
@@ -282,6 +319,7 @@ class JsPluginEngine(
     private val batchSize: Int = DEFAULT_BATCH_SIZE,
     private val tmdbIdLookup: suspend (exactId: String, source: MediaSource) -> String? = { _, _ -> null },
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
 ) : StreamProvider {
 
     constructor(
@@ -302,55 +340,83 @@ class JsPluginEngine(
         repository.getActivePlugins(forceRefresh = false).isNotEmpty()
 
     override suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate> = withContext(Dispatchers.IO) {
-        val activePlugins = repository.getActivePlugins(forceRefresh = false)
-            .filter { it.supportsMediaSource(query.source) }
-            .sortedWith(
-                compareBy<NuvioPluginDescriptor> { plugin ->
-                    if (query.source == MediaSource.ANIME && plugin.isAnimeFocusedPlugin()) 0 else 1
-                }.thenBy { it.priorityRank() }
-                    .thenBy { it.name.lowercase() },
-            )
-
-        if (activePlugins.isEmpty()) return@withContext emptyList()
-
-        val resolvedTmdbId = resolveEffectiveTmdbId(query) ?: return@withContext emptyList()
-        val nuvioMediaType = toNuvioMediaType(query.source)
-        val season = if (query.source.isSeries || query.source == MediaSource.ANIME) {
-            (query.seasonNumber ?: 1).coerceAtLeast(1)
-        } else {
-            null
-        }
-        val episode = if (query.source.isSeries || query.source == MediaSource.ANIME) {
-            (query.episodeNumber ?: 1).coerceAtLeast(1)
-        } else {
-            null
-        }
-
         val collected = mutableListOf<StreamCandidate>()
-        // Execute in prioritized concurrent batches so Hindi/Anime scrapers resolve first
-        for (batch in activePlugins.chunked(batchSize.coerceAtLeast(1))) {
-            val batchResults = coroutineScope {
-                batch.map { plugin ->
-                    async(Dispatchers.IO) {
-                        executeSinglePlugin(
-                            plugin = plugin,
-                            tmdbId = resolvedTmdbId,
-                            mediaType = nuvioMediaType,
-                            season = season,
-                            episode = episode,
-                        )
+        withTimeoutOrNull(overallTimeoutMs) {
+            val activePlugins = repository.getActivePlugins(forceRefresh = false)
+                .filter { it.supportsMediaSource(query.source) }
+                .sortedWith(
+                    compareBy<NuvioPluginDescriptor> { plugin ->
+                        if (query.source == MediaSource.ANIME && plugin.isAnimeFocusedPlugin()) 0 else 1
+                    }.thenBy { it.priorityRank() }
+                        .thenBy { it.name.lowercase() },
+                )
+
+            if (activePlugins.isEmpty()) return@withTimeoutOrNull
+
+            val resolvedTmdbId = resolveEffectiveTmdbId(query) ?: return@withTimeoutOrNull
+            val nuvioMediaType = toNuvioMediaType(query.source)
+            val season = if (query.source.isSeries || query.source == MediaSource.ANIME) {
+                (query.seasonNumber ?: 1).coerceAtLeast(1)
+            } else {
+                null
+            }
+            val episode = if (query.source.isSeries || query.source == MediaSource.ANIME) {
+                (query.episodeNumber ?: 1).coerceAtLeast(1)
+            } else {
+                null
+            }
+
+            // Launch prioritized plugins concurrently with bounded parallelism and return progressively
+            // as soon as usable streams arrive instead of waiting for slow/dead plugins to time out.
+            coroutineScope {
+                val concurrency = Semaphore(batchSize.coerceIn(2, 6))
+                val resultsChannel = Channel<JsPluginExecutionResult>(capacity = activePlugins.size)
+
+                val workers = activePlugins.map { plugin ->
+                    launch(Dispatchers.IO) {
+                        val res = concurrency.withPermit {
+                            executeSinglePlugin(
+                                plugin = plugin,
+                                tmdbId = resolvedTmdbId,
+                                mediaType = nuvioMediaType,
+                                season = season,
+                                episode = episode,
+                            )
+                        }
+                        resultsChannel.trySend(res)
                     }
-                }.awaitAll()
-            }
-            batchResults.forEach { res ->
-                collected += res.candidates
-            }
-            // If we already have strong multi-source candidates including preferred audio, stop early to stay snappy
-            val preferredMatches = collected.count { cand ->
-                query.preferredAudioLanguage == AudioLanguagePreference.HINDI && cand.hasHindiAudio
-            }
-            if (collected.size >= 8 && (preferredMatches >= 2 || query.preferredAudioLanguage != AudioLanguagePreference.HINDI)) {
-                break
+                }
+
+                var received = 0
+                var graceDeadlineMs: Long? = null
+                while (received < activePlugins.size) {
+                    val waitMs = graceDeadlineMs?.let { (it - clock()).coerceAtLeast(1L) }
+                    val next = if (waitMs != null) {
+                        withTimeoutOrNull(waitMs) { resultsChannel.receive() }
+                    } else {
+                        resultsChannel.receive()
+                    }
+                    if (next == null) {
+                        // Grace window elapsed after getting usable streams; stop waiting on slow plugins
+                        break
+                    }
+                    received++
+                    if (next.candidates.isNotEmpty()) {
+                        collected += next.candidates
+                        val hasPreferred = query.preferredAudioLanguage != AudioLanguagePreference.HINDI ||
+                            collected.any { it.hasHindiAudio }
+                        if (collected.size >= 4 && hasPreferred) {
+                            break
+                        }
+                        if (graceDeadlineMs == null) {
+                            graceDeadlineMs = clock() + PROGRESSIVE_GRACE_MS
+                        }
+                    }
+                }
+
+                workers.forEach { it.cancel() }
+                resultsChannel.close()
+                coroutineContext.cancelChildren()
             }
         }
 
@@ -404,13 +470,14 @@ class JsPluginEngine(
             )
         } catch (ce: CancellationException) {
             throw ce
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             val latency = (clock() - started).coerceAtLeast(1L)
-            AppLogger.w("JsPluginEngine", "Plugin ${plugin.id} execution failed: ${e.message}")
+            val detail = e.message?.trim()?.take(140)?.takeIf { it.isNotEmpty() } ?: e.javaClass.simpleName
+            AppLogger.w("JsPluginEngine", "Plugin ${plugin.id} execution failed: $detail")
             JsPluginExecutionResult(
                 plugin = plugin,
                 latencyMs = latency,
-                errorMessage = e.message?.take(120) ?: "JS execution error",
+                errorMessage = "JS Error: $detail",
             )
         }
     }
@@ -590,18 +657,11 @@ class JsPluginEngine(
             anilistId: Int,
             audioTrack: AnimeAudioTrack,
         ): ProviderResult<List<AnimeEpisode>> {
-            if (anilistId <= 0) return ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
-            val mapping = AnimeIdMappingRepository.findByAnilistId(anilistId)
-            val count = mapping?.knownEpisodeCount ?: 24
-            val episodes = (1..count.coerceIn(1, 200)).map { ep ->
-                AnimeEpisode(
-                    episodeId = "jsplugin:$anilistId:$ep",
-                    number = ep,
-                    title = "Episode $ep",
-                    hasHindiDub = mapping?.hasHindiDub == true,
-                )
-            }
-            return ProviderResult.Success(episodes)
+            // JS stream scraper plugins resolve playable streams on demand and do not provide
+            // authoritative season/episode metadata. Defer episode lists to real metadata
+            // hydrators (TMDB / Cinemeta / TVmaze / Jikan / Kitsu) instead of fabricating
+            // placeholder "Episode 1..200" stubs.
+            return ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
         }
 
         override suspend fun getEpisodeStream(
@@ -622,6 +682,7 @@ class JsPluginEngine(
                 AnimeAudioTrack.DUB -> AudioLanguagePreference.ENGLISH
                 AnimeAudioTrack.SUB -> AudioLanguagePreference.JAPANESE
             }
+            val parsedSeasonEpisode = parseSeasonAndEpisodeFromId(episodeId, fallbackEpisode = episodeNumber)
             val query = StreamQuery(
                 exactId = mapping?.imdbId ?: anilistId.toString(),
                 source = MediaSource.ANIME,
@@ -631,8 +692,8 @@ class JsPluginEngine(
                 anilistId = anilistId,
                 malId = mapping?.malId,
                 kitsuId = mapping?.kitsuId,
-                seasonNumber = 1,
-                episodeNumber = episodeNumber,
+                seasonNumber = parsedSeasonEpisode.first,
+                episodeNumber = parsedSeasonEpisode.second,
                 preferredAudioLanguage = preferredLang,
             )
             val candidates = resolveStreams(query)
@@ -713,7 +774,27 @@ class JsPluginEngine(
     companion object {
         const val PROVIDER_ID = "js_plugin_engine"
         const val ANIME_PROVIDER_ID = "js_plugins_anime"
-        const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 10_000L
-        const val DEFAULT_BATCH_SIZE: Int = 4
+        const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 6_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_BATCH_SIZE: Int = 6
+        private const val PROGRESSIVE_GRACE_MS: Long = 350L
+
+        private val COLON_SEASON_EP_REGEX = Regex("""(?:^|:)(?:tt\d+|tmdb:\d+|\d+):(\d+):(\d+)$""", RegexOption.IGNORE_CASE)
+        private val S_E_REGEX = Regex("""s(\d+)[\s:._-]*e(\d+)""", RegexOption.IGNORE_CASE)
+
+        internal fun parseSeasonAndEpisodeFromId(episodeId: String, fallbackEpisode: Int): Pair<Int, Int> {
+            val trimmed = episodeId.trim()
+            COLON_SEASON_EP_REGEX.find(trimmed)?.let { m ->
+                val s = m.groupValues[1].toIntOrNull()
+                val e = m.groupValues[2].toIntOrNull()
+                if (s != null && s > 0 && e != null && e > 0) return s to e
+            }
+            S_E_REGEX.find(trimmed)?.let { m ->
+                val s = m.groupValues[1].toIntOrNull()
+                val e = m.groupValues[2].toIntOrNull()
+                if (s != null && s > 0 && e != null && e > 0) return s to e
+            }
+            return 1 to fallbackEpisode.coerceAtLeast(1)
+        }
     }
 }

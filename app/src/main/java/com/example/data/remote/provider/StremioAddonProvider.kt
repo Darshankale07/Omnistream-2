@@ -26,6 +26,7 @@ import com.example.domain.model.ResolvedPlayback
 import com.example.domain.model.StreamAudioVariant
 import com.example.domain.model.StreamQualityOption
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -34,6 +35,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 data class StremioCatalogDescriptorDto(
     val type: String? = null,
@@ -200,6 +202,13 @@ class StremioAddonProvider(
     private val debridUnrestrictor: DebridUnrestrictor? = null,
     private val animeIdMapUrlProvider: suspend () -> String? = { null },
 ) : MediaStreamProvider {
+
+    private val stremioClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(4_500L, TimeUnit.MILLISECONDS)
+        .readTimeout(5_500L, TimeUnit.MILLISECONDS)
+        .callTimeout(6_000L, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
 
     private val manifestAdapter = moshi.adapter(StremioManifestDto::class.java)
     private val streamsAdapter = moshi.adapter(StremioStreamsResponseDto::class.java)
@@ -565,7 +574,7 @@ class StremioAddonProvider(
             .build()
 
         return try {
-            val responseBody = httpClient.newCall(request).execute().use { response ->
+            val responseBody = stremioClient.newCall(request).awaitCancellable().use { response ->
                 if (!response.isSuccessful) {
                     AppLogger.w("StremioAddonProvider", "HTTP ${response.code} for $safeUrl")
                     val reason = when (response.code) {
@@ -581,6 +590,8 @@ class StremioAddonProvider(
                 return TargetFetchOutcome.Failed(PlaybackErrorReason.NO_PLAYABLE_STREAM, "Empty response body")
             }
             parseStreamEntriesSuspend(responseBody, source)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             AppLogger.w("StremioAddonProvider", "Stream request failed for $safeUrl", e)
             TargetFetchOutcome.Failed(
@@ -845,7 +856,7 @@ class StremioAddonProvider(
         )
     }
 
-    private fun executeJsonGet(rawUrl: String): String? {
+    private suspend fun executeJsonGet(rawUrl: String): String? {
         val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(rawUrl) ?: return null
         val request = Request.Builder()
             .url(safeUrl)
@@ -853,14 +864,17 @@ class StremioAddonProvider(
             .header("User-Agent", DEFAULT_STREMIO_USER_AGENT)
             .get()
             .build()
-        return runCatching {
-            httpClient.newCall(request).execute().use { resp ->
+        return try {
+            stremioClient.newCall(request).awaitCancellable().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 resp.body?.string()?.takeIf { it.isNotBlank() }
             }
-        }.onFailure { err ->
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
             AppLogger.w("StremioAddonProvider", "GET failed for $safeUrl", err)
-        }.getOrNull()
+            null
+        }
     }
 
     private suspend fun resolveManifestUrl(): String? {

@@ -15,7 +15,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -195,29 +198,57 @@ object StreamLanguageDetector {
 class ProviderManager(
     private val providersSupplier: suspend () -> List<StreamProvider>,
     private val perProviderTimeoutMs: Long = DEFAULT_PROVIDER_TIMEOUT_MS,
+    private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
 ) {
     suspend fun queryAllProviders(query: StreamQuery): List<StreamCandidate> = withContext(Dispatchers.IO) {
-        val enabled = providersSupplier().filter { provider ->
-            runCatching { provider.isEnabled() }.getOrDefault(false) &&
-                !StreamContentFilter.isBlockedAddonHost(provider.providerId)
-        }
-        if (enabled.isEmpty()) return@withContext emptyList()
+        val collected = mutableListOf<StreamCandidate>()
+        withTimeoutOrNull(overallTimeoutMs) {
+            val enabled = providersSupplier().filter { provider ->
+                runCatching { provider.isEnabled() }.getOrDefault(false) &&
+                    !StreamContentFilter.isBlockedAddonHost(provider.providerId)
+            }
+            if (enabled.isEmpty()) return@withTimeoutOrNull
 
-        val collected = coroutineScope {
-            enabled.map { provider ->
-                async(Dispatchers.IO) {
-                    withTimeoutOrNull(perProviderTimeoutMs) {
-                        try {
-                            provider.resolveStreams(query)
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (e: Exception) {
-                            AppLogger.w("ProviderManager", "On-device provider ${provider.providerId} failed", e)
-                            emptyList()
-                        }
-                    }.orEmpty()
+            coroutineScope {
+                val channel = Channel<List<StreamCandidate>>(capacity = enabled.size)
+                val jobs = enabled.map { provider ->
+                    launch(Dispatchers.IO) {
+                        val res = withTimeoutOrNull(perProviderTimeoutMs) {
+                            try {
+                                provider.resolveStreams(query)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                AppLogger.w("ProviderManager", "On-device provider ${provider.providerId} failed", e)
+                                emptyList()
+                            }
+                        }.orEmpty()
+                        channel.trySend(res)
+                    }
                 }
-            }.awaitAll().flatten()
+
+                var received = 0
+                var graceDeadlineMs: Long? = null
+                while (received < enabled.size) {
+                    val waitMs = graceDeadlineMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
+                    val item = if (waitMs != null) {
+                        withTimeoutOrNull(waitMs) { channel.receive() }
+                    } else {
+                        channel.receive()
+                    }
+                    if (item == null) break
+                    received++
+                    if (item.isNotEmpty()) {
+                        collected += item
+                        if (graceDeadlineMs == null) {
+                            graceDeadlineMs = System.currentTimeMillis() + PROGRESSIVE_GRACE_MS
+                        }
+                    }
+                }
+                jobs.forEach { it.cancel() }
+                channel.close()
+                coroutineContext.cancelChildren()
+            }
         }
 
         filterAndRankCandidates(
@@ -228,6 +259,8 @@ class ProviderManager(
 
     companion object {
         const val DEFAULT_PROVIDER_TIMEOUT_MS: Long = 6_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
+        private const val PROGRESSIVE_GRACE_MS: Long = 350L
 
         fun filterAndRankCandidates(
             candidates: List<StreamCandidate>,
@@ -317,20 +350,50 @@ class StremioAddonEngine(
         }.awaitAll().flatten().distinctBy { it.url }
     }
 
-    override suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate> = coroutineScope {
-        val addons = addonsSupplier().filter { it.isConfigured() }
-        if (addons.isEmpty()) return@coroutineScope emptyList()
+    override suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate> = withContext(Dispatchers.IO) {
+        val collected = mutableListOf<StreamCandidate>()
+        withTimeoutOrNull(ProviderManager.DEFAULT_OVERALL_TIMEOUT_MS) {
+            val addons = addonsSupplier().filter { it.isConfigured() }
+            if (addons.isEmpty()) return@withTimeoutOrNull
 
-        val candidates = addons.map { addon ->
-            async(Dispatchers.IO) {
-                when (val res = addon.resolveByQuery(query)) {
-                    is PlaybackResolutionResult.Success -> playbackToCandidates(res.playback, addon.providerId)
-                    is PlaybackResolutionResult.Failure -> emptyList()
+            coroutineScope {
+                val channel = Channel<List<StreamCandidate>>(capacity = addons.size)
+                val jobs = addons.map { addon ->
+                    launch(Dispatchers.IO) {
+                        val items = withTimeoutOrNull(ProviderManager.DEFAULT_PROVIDER_TIMEOUT_MS) {
+                            when (val res = addon.resolveByQuery(query)) {
+                                is PlaybackResolutionResult.Success -> playbackToCandidates(res.playback, addon.providerId)
+                                is PlaybackResolutionResult.Failure -> emptyList()
+                            }
+                        }.orEmpty()
+                        channel.trySend(items)
+                    }
                 }
+                var received = 0
+                var graceDeadlineMs: Long? = null
+                while (received < addons.size) {
+                    val waitMs = graceDeadlineMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
+                    val item = if (waitMs != null) {
+                        withTimeoutOrNull(waitMs) { channel.receive() }
+                    } else {
+                        channel.receive()
+                    }
+                    if (item == null) break
+                    received++
+                    if (item.isNotEmpty()) {
+                        collected += item
+                        if (graceDeadlineMs == null) {
+                            graceDeadlineMs = System.currentTimeMillis() + 350L
+                        }
+                    }
+                }
+                jobs.forEach { it.cancel() }
+                channel.close()
+                coroutineContext.cancelChildren()
             }
-        }.awaitAll().flatten()
+        }
 
-        ProviderManager.filterAndRankCandidates(candidates, query.preferredAudioLanguage)
+        ProviderManager.filterAndRankCandidates(collected, query.preferredAudioLanguage)
     }
 
     private fun playbackToCandidates(

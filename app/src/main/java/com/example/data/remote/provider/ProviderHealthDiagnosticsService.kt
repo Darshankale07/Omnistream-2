@@ -117,7 +117,57 @@ data class ProviderStreamResolutionRow(
     val latencyMs: Long,
     val sampleStreamSummary: String? = null,
     val failureReason: String? = null,
-)
+    val explicitStatusBadge: String? = null,
+) {
+    val statusBadge: String
+        get() = explicitStatusBadge?.takeIf { it.isNotBlank() }
+            ?: classifyStreamStatusBadge(
+                verifiedPlayableCount = verifiedPlayableCount,
+                rawCandidatesCount = rawCandidatesCount,
+                failureReason = failureReason,
+            )
+
+    val oneLineReason: String
+        get() = when {
+            verifiedPlayableCount > 0 ->
+                sampleStreamSummary?.takeIf { it.isNotBlank() }
+                    ?: "$verifiedPlayableCount verified playable ($rawCandidatesCount raw)"
+            !failureReason.isNullOrBlank() ->
+                failureReason.replace('\n', ' ').replace(Regex("\\s+"), " ").trim().take(120)
+            rawCandidatesCount == 0 ->
+                "No playable streams returned"
+            else ->
+                "0/$rawCandidatesCount candidates passed verification"
+        }
+
+    companion object {
+        fun classifyStreamStatusBadge(
+            verifiedPlayableCount: Int,
+            rawCandidatesCount: Int,
+            failureReason: String?,
+        ): String {
+            if (verifiedPlayableCount > 0) return "OK"
+            val msg = failureReason.orEmpty()
+            return when {
+                msg.contains("timed out", ignoreCase = true) ||
+                    msg.contains("timeout", ignoreCase = true) -> "Timeout"
+                msg.contains("403", ignoreCase = true) ||
+                    msg.contains("forbidden", ignoreCase = true) ||
+                    msg.contains("cloudflare", ignoreCase = true) -> "403"
+                msg.contains("js error", ignoreCase = true) ||
+                    msg.contains("js runtime", ignoreCase = true) ||
+                    msg.contains("syntaxerror", ignoreCase = true) ||
+                    msg.contains("referenceerror", ignoreCase = true) ||
+                    msg.contains("typeerror", ignoreCase = true) ||
+                    msg.contains("quickjs", ignoreCase = true) ||
+                    msg.contains("script error", ignoreCase = true) ||
+                    msg.contains("download failed", ignoreCase = true) -> "JS Error"
+                rawCandidatesCount == 0 -> "0 results"
+                else -> "0 results"
+            }
+        }
+    }
+}
 
 data class StreamResolutionDiagnosticReport(
     val testQuerySummary: String,
@@ -131,7 +181,22 @@ data class StreamResolutionDiagnosticReport(
         get() = rows.sumOf { it.verifiedPlayableCount }
 
     val passingProviderCount: Int
-        get() = rows.count { it.verifiedPlayableCount > 0 }
+        get() = rows.count { it.statusBadge == "OK" }
+
+    fun toPlainTextLog(): String = buildString {
+        appendLine("OmniStream Stream Resolution Diagnostics")
+        appendLine("Tested: $testQuerySummary")
+        appendLine("Summary: $passingProviderCount/${rows.size} OK • $totalVerifiedPlayable verified / $totalRawCandidates raw")
+        appendLine("----------------------------------------")
+        rows.forEach { row ->
+            append("[${row.statusBadge}] ${row.providerName} (${row.latencyMs}ms)")
+            if (row.rawCandidatesCount > 0 || row.verifiedPlayableCount > 0) {
+                append(" [raw=${row.rawCandidatesCount}, ok=${row.verifiedPlayableCount}]")
+            }
+            appendLine()
+            appendLine("  -> ${row.oneLineReason}")
+        }
+    }.trimEnd()
 }
 
 /**
@@ -962,7 +1027,7 @@ class ProviderHealthDiagnosticsService(
         testQueries: List<StreamQuery> = DEFAULT_STREAM_TEST_QUERIES,
     ): StreamResolutionDiagnosticReport = withContext(Dispatchers.IO) {
         val config = runCatching { remoteProviderConfigRepository.getResolvedConfig() }.getOrNull()
-        val perProviderTimeoutMs = ((config?.defaults?.probeTimeoutMs ?: 6_000L) * 2L).coerceIn(6_000L, 12_000L)
+        val perProviderTimeoutMs = (config?.defaults?.probeTimeoutMs ?: 6_000L).coerceIn(3_000L, 6_000L)
         val movieQuery = testQueries.firstOrNull { !it.source.isSeries && it.source != MediaSource.ANIME }
             ?: testQueries.first()
         val hindiMovieQuery = testQueries.firstOrNull {
@@ -974,13 +1039,49 @@ class ProviderHealthDiagnosticsService(
             ?: seriesQuery
 
         val rows = coroutineScope {
+            val jsRepoRowsDeferred = async {
+                if (jsPluginEngine == null) return@async emptyList<ProviderStreamResolutionRow>()
+                val repoEntries = config?.allConfiguredPluginRepos.orEmpty()
+                if (repoEntries.isEmpty()) return@async emptyList<ProviderStreamResolutionRow>()
+                val probeClient = baseClient.newBuilder()
+                    .connectTimeout(4_000L, TimeUnit.MILLISECONDS)
+                    .readTimeout(perProviderTimeoutMs, TimeUnit.MILLISECONDS)
+                    .callTimeout(perProviderTimeoutMs, TimeUnit.MILLISECONDS)
+                    .build()
+                repoEntries.map { diagEntry ->
+                    async {
+                        val check = diagnoseJsPluginRepository(probeClient, diagEntry, perProviderTimeoutMs)
+                        val repoBadge = when {
+                            check.status == ProviderHealthItemStatus.HEALTHY ||
+                                check.status == ProviderHealthItemStatus.DEGRADED -> "OK"
+                            check.isTimeout -> "Timeout"
+                            check.httpStatus == 403 -> "403"
+                            check.status == ProviderHealthItemStatus.DISABLED -> "Disabled"
+                            check.status == ProviderHealthItemStatus.BLOCKED -> "Blocked"
+                            else -> "JS Error"
+                        }
+                        ProviderStreamResolutionRow(
+                            providerId = "jsrepo_${diagEntry.id}",
+                            providerName = "Repo: ${check.name}",
+                            category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                            queriedTargets = listOf(diagEntry.url),
+                            rawCandidatesCount = 0,
+                            verifiedPlayableCount = 0,
+                            latencyMs = check.latencyMs ?: 0L,
+                            sampleStreamSummary = if (repoBadge == "OK") check.detail else null,
+                            failureReason = if (repoBadge == "OK") null else check.detail,
+                            explicitStatusBadge = repoBadge,
+                        )
+                    }
+                }.awaitAll()
+            }
             val jsPluginRowsDeferred = async {
                 val engine = jsPluginEngine ?: return@async emptyList<ProviderStreamResolutionRow>()
                 val movieDiag = runCatching {
-                    engine.runDiagnosticsForQuery(movieQuery, streamVerifier, maxPluginsToTest = 6)
+                    engine.runDiagnosticsForQuery(movieQuery, streamVerifier, maxPluginsToTest = 12)
                 }.getOrDefault(emptyList())
                 val animeDiag = runCatching {
-                    engine.runDiagnosticsForQuery(animeQuery, streamVerifier, maxPluginsToTest = 4)
+                    engine.runDiagnosticsForQuery(animeQuery, streamVerifier, maxPluginsToTest = 6)
                 }.getOrDefault(emptyList())
                 val merged = LinkedHashMap<String, ProviderStreamResolutionRow>()
                 movieDiag.forEach { d ->
@@ -994,6 +1095,7 @@ class ProviderHealthDiagnosticsService(
                         latencyMs = d.latencyMs,
                         sampleStreamSummary = if (d.verifiedCount > 0) "${d.verifiedCount} playable (${d.latencyMs}ms)" else null,
                         failureReason = d.errorMessage,
+                        explicitStatusBadge = d.statusBadge,
                     )
                 }
                 animeDiag.forEach { d ->
@@ -1010,6 +1112,7 @@ class ProviderHealthDiagnosticsService(
                             latencyMs = d.latencyMs,
                             sampleStreamSummary = if (d.verifiedCount > 0) "${d.verifiedCount} playable (${d.latencyMs}ms)" else null,
                             failureReason = d.errorMessage,
+                            explicitStatusBadge = d.statusBadge,
                         )
                     }
                 }
@@ -1044,7 +1147,7 @@ class ProviderHealthDiagnosticsService(
                     )
                 }
             }
-            jsPluginRowsDeferred.await() + (addonJobs + extractorJobs).awaitAll()
+            jsRepoRowsDeferred.await() + jsPluginRowsDeferred.await() + (addonJobs + extractorJobs).awaitAll()
         }
 
         val summary = testQueries.joinToString(" • ") { q ->
@@ -1260,6 +1363,29 @@ class ProviderHealthDiagnosticsService(
     companion object {
         private const val DEGRADED_LATENCY_MS: Long = 2_500L
         private const val MAX_DIAGNOSTIC_CANDIDATES_TO_PROBE: Int = 3
+
+        fun formatFullDiagnosticLog(
+            healthReport: ProviderHealthReport?,
+            streamReport: StreamResolutionDiagnosticReport?,
+        ): String = buildString {
+            appendLine("=== OmniStream Provider Diagnostics ===")
+            if (healthReport != null) {
+                appendLine("Config: ${healthReport.configSource.name} (v${healthReport.schemaVersion}, updated ${healthReport.updatedAt})")
+                appendLine("DoH: ${healthReport.activeDohPreset} | URL: ${healthReport.activeConfigUrl}")
+                appendLine("Endpoints: ${healthReport.healthyCount} OK, ${healthReport.offlineCount} Offline, ${healthReport.blockedCount} Blocked")
+                healthReport.providerItems.forEach { item ->
+                    val lat = item.latencyMs?.let { "${it}ms" } ?: "-"
+                    appendLine("  [${item.compactStatusBadge}] ${item.name} ($lat) — ${item.detail}")
+                }
+                appendLine()
+            }
+            if (streamReport != null) {
+                appendLine(streamReport.toPlainTextLog())
+            }
+            if (healthReport == null && streamReport == null) {
+                appendLine("No diagnostics run yet.")
+            }
+        }.trimEnd()
 
         val DEFAULT_STREAM_TEST_QUERIES: List<StreamQuery> = listOf(
             StreamQuery(

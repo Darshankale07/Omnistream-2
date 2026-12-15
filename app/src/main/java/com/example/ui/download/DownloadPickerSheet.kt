@@ -163,6 +163,15 @@ fun DownloadPickerBottomSheet(
                         fontWeight = FontWeight.Bold,
                         color = Color.White,
                     )
+                    if (sheetState.title.isNotBlank()) {
+                        Text(
+                            text = sheetState.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color(0xFFA0A3BD),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Text(
                         text = sheetState.message,
                         style = MaterialTheme.typography.bodyMedium,

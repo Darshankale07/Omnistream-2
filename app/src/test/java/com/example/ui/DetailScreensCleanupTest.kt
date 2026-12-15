@@ -405,21 +405,19 @@ class DetailScreensCleanupTest {
         assertEquals(1, launched.first().second.number)
         assertEquals(AnimeAudioTrack.SUB, launched.first().third)
 
-        // Scroll to Episodes section, toggle DUB, and click Episode 2 (metadata fallback 1..28)
+        // Scroll to Episodes section — SUB/DUB/Hindi toggles must be absent on the detail screen
         composeTestRule.onNodeWithTag("anime_detail_list").performScrollToKey("anime_episodes_section")
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("anime_episodes_section").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("anime_audio_sub").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("anime_audio_dub").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("anime_audio_dub").performClick()
-        composeTestRule.waitForIdle()
+        assertTagDoesNotExist("anime_audio_sub")
+        assertTagDoesNotExist("anime_audio_dub")
+        assertTagDoesNotExist("anime_audio_hindi")
 
         composeTestRule.onNodeWithTag("anime_episode_item_2").assertIsDisplayed()
         composeTestRule.onNodeWithTag("anime_episode_item_2").performClick()
         composeTestRule.waitForIdle()
         assertEquals(2, launched.size)
         assertEquals(2, launched.last().second.number)
-        assertEquals(AnimeAudioTrack.DUB, launched.last().third)
 
         // Scroll through the rest of the screen to verify no Watch On section exists anywhere
         composeTestRule.onNodeWithTag("anime_detail_list").performScrollToKey("anime_tags")

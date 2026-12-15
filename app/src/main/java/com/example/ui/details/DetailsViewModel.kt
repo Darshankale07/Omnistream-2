@@ -22,12 +22,14 @@ import com.example.domain.model.MediaCollectionStatus
 import com.example.domain.model.MediaDetails
 import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
+import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.model.SubtitleLanguagePreference
 import com.example.domain.model.TvEpisode
 import com.example.domain.model.TvEpisodeProgress
 import com.example.domain.resolver.PlaybackResolver
 import com.example.ui.download.DownloadSheetUiState
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +38,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface DetailsLoadState {
     data object Loading : DetailsLoadState
@@ -84,6 +87,8 @@ class DetailsViewModel(
     private val downloadSheetFlow = MutableStateFlow<DownloadSheetUiState>(DownloadSheetUiState.Hidden)
     private val snackbarMessageFlow = MutableStateFlow<String?>(null)
     private val seasonCache = mutableMapOf<Int, List<TvEpisode>>()
+    private var seasonLoadJob: Job? = null
+    private var downloadResolveJob: Job? = null
 
     private val baseMetadataFlow = combine(
         loadStateFlow,
@@ -168,6 +173,9 @@ class DetailsViewModel(
 
     fun selectSeason(seasonNumber: Int) {
         val safeSeason = seasonNumber.coerceAtLeast(1)
+        // Always cancel any prior in-flight season request so a slower earlier request can never
+        // overwrite a newer user tap (e.g., tapping Season 1 right after Season 2).
+        seasonLoadJob?.cancel()
         val cached = seasonCache[safeSeason]
         if (cached != null) {
             seasonStateFlow.value = SeasonEpisodesState(
@@ -179,27 +187,40 @@ class DetailsViewModel(
             return
         }
 
-        viewModelScope.launch {
-            seasonStateFlow.update {
-                it.copy(selectedSeasonNumber = safeSeason, isLoading = true, error = null)
-            }
+        seasonStateFlow.value = SeasonEpisodesState(
+            selectedSeasonNumber = safeSeason,
+            episodes = emptyList(),
+            isLoading = true,
+            error = null,
+        )
+        seasonLoadJob = viewModelScope.launch {
             when (val res = catalogRepository.getSeasonEpisodes(source, exactId, safeSeason)) {
                 is RepoResult.Success -> {
                     seasonCache[safeSeason] = res.data
-                    seasonStateFlow.value = SeasonEpisodesState(
-                        selectedSeasonNumber = safeSeason,
-                        episodes = res.data,
-                        isLoading = false,
-                        error = null,
-                    )
+                    if (seasonStateFlow.value.selectedSeasonNumber == safeSeason) {
+                        seasonStateFlow.value = SeasonEpisodesState(
+                            selectedSeasonNumber = safeSeason,
+                            episodes = res.data,
+                            isLoading = false,
+                            error = null,
+                        )
+                    }
                 }
 
-                RepoResult.MissingTmdbKey -> seasonStateFlow.update {
-                    it.copy(isLoading = false, error = FriendlyError.NETWORK)
+                RepoResult.MissingTmdbKey -> {
+                    if (seasonStateFlow.value.selectedSeasonNumber == safeSeason) {
+                        seasonStateFlow.update {
+                            it.copy(isLoading = false, error = FriendlyError.NETWORK)
+                        }
+                    }
                 }
 
-                is RepoResult.Error -> seasonStateFlow.update {
-                    it.copy(isLoading = false, error = res.error)
+                is RepoResult.Error -> {
+                    if (seasonStateFlow.value.selectedSeasonNumber == safeSeason) {
+                        seasonStateFlow.update {
+                            it.copy(isLoading = false, error = res.error)
+                        }
+                    }
                 }
             }
         }
@@ -211,17 +232,26 @@ class DetailsViewModel(
         if (item.source.isLive) return
         val resolver = playbackResolver ?: return
 
-        viewModelScope.launch {
+        downloadResolveJob?.cancel()
+        downloadResolveJob = viewModelScope.launch {
             downloadSheetFlow.value = DownloadSheetUiState.Resolving(item.title)
             val audioPref = settingsStore?.getMoviesSeriesAudioLanguage() ?: AudioLanguagePreference.HINDI
-            when (
-                val res = resolver.resolve(
+            val res = withTimeoutOrNull(DOWNLOAD_RESOLVE_TIMEOUT_MS) {
+                resolver.resolve(
                     source = item.source,
                     exactId = item.exactId,
                     expectedDurationSeconds = item.durationSeconds,
                     preferredAudioLanguage = audioPref,
                 )
-            ) {
+            }
+            when (res) {
+                null -> {
+                    downloadSheetFlow.value = DownloadSheetUiState.Error(
+                        title = item.title,
+                        message = OfflineDownloadRepository.TIMEOUT_STREAM_MESSAGE,
+                    )
+                }
+
                 is PlaybackResolutionResult.Success -> {
                     val repo = offlineDownloadRepository
                     if (repo != null && !repo.isDownloadableStream(res.playback.streamUrl, item.title)) {
@@ -246,7 +276,7 @@ class DetailsViewModel(
                 is PlaybackResolutionResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = item.title,
-                        message = OfflineDownloadRepository.NO_PLAYABLE_STREAMS_MESSAGE,
+                        message = formatPlaybackFailureReason(res.reason),
                     )
                 }
             }
@@ -258,19 +288,28 @@ class DetailsViewModel(
         val item = details.item
         val resolver = playbackResolver ?: return
 
-        viewModelScope.launch {
+        downloadResolveJob?.cancel()
+        downloadResolveJob = viewModelScope.launch {
             val label = "${item.title} — S${episode.seasonNumber} E${episode.episodeNumber}"
             downloadSheetFlow.value = DownloadSheetUiState.Resolving(label)
             val audioPref = settingsStore?.getMoviesSeriesAudioLanguage() ?: AudioLanguagePreference.HINDI
-            when (
-                val res = resolver.resolve(
+            val res = withTimeoutOrNull(DOWNLOAD_RESOLVE_TIMEOUT_MS) {
+                resolver.resolve(
                     source = item.source,
                     exactId = item.exactId,
                     seasonNumber = episode.seasonNumber,
                     episodeNumber = episode.episodeNumber,
                     preferredAudioLanguage = audioPref,
                 )
-            ) {
+            }
+            when (res) {
+                null -> {
+                    downloadSheetFlow.value = DownloadSheetUiState.Error(
+                        title = label,
+                        message = OfflineDownloadRepository.TIMEOUT_STREAM_MESSAGE,
+                    )
+                }
+
                 is PlaybackResolutionResult.Success -> {
                     val repo = offlineDownloadRepository
                     if (repo != null && !repo.isDownloadableStream(res.playback.streamUrl, label)) {
@@ -301,7 +340,7 @@ class DetailsViewModel(
                 is PlaybackResolutionResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = label,
-                        message = OfflineDownloadRepository.NO_PLAYABLE_STREAMS_MESSAGE,
+                        message = formatPlaybackFailureReason(res.reason),
                     )
                 }
             }
@@ -329,7 +368,27 @@ class DetailsViewModel(
     }
 
     fun dismissDownloadSheet() {
+        downloadResolveJob?.cancel()
         downloadSheetFlow.value = DownloadSheetUiState.Hidden
+    }
+
+    private fun formatPlaybackFailureReason(reason: PlaybackErrorReason): String = when (reason) {
+        PlaybackErrorReason.ANTI_BOT_OR_BLOCKED ->
+            "Blocked by upstream host (HTTP 403/429). Check Settings → Provider Health."
+        PlaybackErrorReason.PROVIDER_UNCONFIGURED ->
+            "No active streaming providers configured. Open Settings → Provider Health."
+        PlaybackErrorReason.NETWORK_ERROR ->
+            "Timed out or network error while querying active streaming sources."
+        PlaybackErrorReason.NON_HTTPS_STREAM ->
+            "Only non-HTTPS or unsafe stream links were returned."
+        PlaybackErrorReason.NSFW_BLOCKED ->
+            "This stream was blocked by content safety filters."
+        PlaybackErrorReason.NO_PLAYABLE_STREAM,
+        PlaybackErrorReason.ID_MISMATCH,
+        PlaybackErrorReason.INVALID_SOURCE,
+        PlaybackErrorReason.WRONG_MEDIATYPE,
+        PlaybackErrorReason.DURATION_MISMATCH,
+        -> OfflineDownloadRepository.NO_PLAYABLE_STREAMS_MESSAGE
     }
 
     fun showMessage(message: String) {
@@ -451,5 +510,9 @@ class DetailsViewModel(
                 offlineDownloadRepository = offlineDownloadRepository,
                 recommendationRepository = recommendationRepository,
             ) as T
+    }
+
+    companion object {
+        private const val DOWNLOAD_RESOLVE_TIMEOUT_MS: Long = 12_500L
     }
 }

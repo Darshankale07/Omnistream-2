@@ -1,17 +1,23 @@
 package com.example.data.repository
 
+import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.anime.domain.model.AnimeEpisode
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
+import com.example.data.remote.api.TmdbApi
 import com.example.data.remote.api.TvMazeApi
+import com.example.data.remote.dto.TmdbEpisodeDto
 import com.example.data.remote.dto.TvMazeEpisodeDto
+import com.example.data.remote.provider.awaitCancellable
 import com.example.domain.model.TvEpisode
 import com.example.domain.model.TvSeasonSummary
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,6 +29,15 @@ data class HydratedSeriesSeasons(
     val seasons: List<TvSeasonSummary>,
     val episodesBySeason: Map<Int, List<TvEpisode>>,
     val source: String,
+    val tmdbId: Long? = null,
+)
+
+data class HydratedAnimeSeasons(
+    val seasons: List<TvSeasonSummary>,
+    val episodesBySeason: Map<Int, List<AnimeEpisode>>,
+    val source: String,
+    val imdbId: String? = null,
+    val tmdbId: Long? = null,
 )
 
 data class AnimeThemePreview(
@@ -35,14 +50,17 @@ data class AnimeThemePreview(
 /**
  * Deep metadata hydration engine for TV Series and Anime details.
  * Never generates synthetic/dummy `1..12` episode lists — hydrates only real episode records from:
- * - Series: Cinemeta `/meta/series/{imdbId}.json` -> TVmaze `/lookup/shows?imdb=...` -> IMDb GraphQL (`POST https://graphql.imdb.com/`)
- * - Anime: Paginated Jikan v4 (`/v4/anime/{malId}/episodes`) -> Kitsu (`/api/edge/anime/{id}/episodes`) + AnimeThemes previews (`api.animethemes.moe`)
+ * - Series & Multi-Season Anime: TMDB (`/tv/{id}` + `/tv/{id}/season/{n}` when configured) ->
+ *   Cinemeta `/meta/series/{imdbId}.json` -> TVmaze `/lookup/shows?imdb=...` -> IMDb GraphQL
+ * - Single-Cour Anime fallback: Paginated Jikan v4 (`/v4/anime/{malId}/episodes`) -> Kitsu (`/api/edge/anime/{id}/episodes`)
  */
 class DeepMetadataHydrator(
     private val httpClient: OkHttpClient,
     private val moshi: Moshi,
     private val cinemetaRepository: CinemetaRepository? = null,
     private val tvMazeApi: TvMazeApi? = null,
+    private val tmdbApi: TmdbApi? = null,
+    private val isTmdbConfigured: suspend () -> Boolean = { false },
     private val imdbGraphQlUrl: String = IMDB_GRAPHQL_URL,
     private val jikanBaseUrl: String = JIKAN_BASE_URL,
     private val kitsuBaseUrl: String = KITSU_BASE_URL,
@@ -56,19 +74,31 @@ class DeepMetadataHydrator(
     private val imdbRequestAdapter by lazy { moshi.adapter(ImdbGraphQlRequestDto::class.java) }
 
     /**
-     * Hydrates real seasons and episodes for a TV series.
-     * Cascade: Cinemeta -> TVmaze IMDb lookup (+ title lookup fallback) -> IMDb GraphQL.
+     * Hydrates real seasons and episodes for a TV series or multi-season anime.
+     * Cascade: TMDB (when configured) -> Cinemeta -> TVmaze IMDb/title lookup -> IMDb GraphQL.
      */
     suspend fun hydrateSeriesSeasons(
         imdbId: String?,
         title: String?,
+        tmdbId: Long? = null,
     ): HydratedSeriesSeasons? = withContext(Dispatchers.IO) {
         val cleanImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
 
-        // 1. Cinemeta /meta/series/{imdbId}.json
+        // 1. TMDB /tv/{tmdbId} + /tv/{tmdbId}/season/{n} (when API key or proxy is configured)
+        if (tmdbApi != null && tmdbId != null && tmdbId > 0L) {
+            val configured = runCatching { isTmdbConfigured() }.getOrDefault(false)
+            if (configured) {
+                val tmdbResult = hydrateFromTmdb(tmdbId)
+                if (tmdbResult != null) return@withContext tmdbResult
+            }
+        }
+
+        // 2. Cinemeta /meta/series/{imdbId}.json (keyless, returns full real season/episode list)
         if (cleanImdb != null && cinemetaRepository != null) {
             val cinemetaDetails = runCatching {
-                cinemetaRepository.getDetails(cleanImdb, isSeries = true)
+                withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                    cinemetaRepository.getDetails(cleanImdb, isSeries = true)
+                }
             }.getOrNull()
             if (cinemetaDetails != null && cinemetaDetails.seasons.isNotEmpty()) {
                 val map = linkedMapOf<Int, List<TvEpisode>>()
@@ -85,24 +115,192 @@ class DeepMetadataHydrator(
                         seasons = cinemetaDetails.seasons.filter { it.seasonNumber in map.keys },
                         episodesBySeason = map,
                         source = "cinemeta",
+                        tmdbId = tmdbId,
                     )
                 }
             }
         }
 
-        // 2. TVmaze /lookup/shows?imdb=... -> /shows/{id}/episodes
+        // 3. TVmaze /lookup/shows?imdb=... -> /shows/{id}/episodes
         if (tvMazeApi != null) {
             val tvMazeResult = hydrateFromTvMaze(cleanImdb, title)
             if (tvMazeResult != null) return@withContext tvMazeResult
         }
 
-        // 3. IMDb GraphQL fallback (POST https://graphql.imdb.com/)
+        // 4. IMDb GraphQL fallback (POST https://graphql.imdb.com/)
         if (cleanImdb != null) {
             val imdbResult = hydrateFromImdbGraphQl(cleanImdb)
             if (imdbResult != null) return@withContext imdbResult
         }
 
         null
+    }
+
+    /**
+     * Hydrates real seasons and per-season episodes for an anime using cross-ID mapping
+     * (e.g. One Piece AniList 21 -> IMDb tt0388629 / TMDB 37854 -> real Seasons 1–22 with real titles,
+     * overviews, air dates, runtimes, and 16:9 stills).
+     */
+    suspend fun hydrateAnimeSeasons(
+        anilistId: Int,
+        malId: Int?,
+        title: String?,
+        imdbId: String? = null,
+        tmdbId: Long? = null,
+    ): HydratedAnimeSeasons? = withContext(Dispatchers.IO) {
+        val mapping = AnimeIdMappingRepository.findByAnilistId(anilistId)
+            ?: malId?.let { AnimeIdMappingRepository.findByMalId(it) }
+        val resolvedImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+            ?: mapping?.imdbId
+        val resolvedTmdb = tmdbId?.takeIf { it > 0L } ?: mapping?.tmdbId?.toLong()
+        val resolvedTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: mapping?.canonicalTitle
+
+        val seriesSeasons = hydrateSeriesSeasons(
+            imdbId = resolvedImdb,
+            title = resolvedTitle,
+            tmdbId = resolvedTmdb,
+        ) ?: return@withContext null
+
+        if (seriesSeasons.seasons.isEmpty()) return@withContext null
+
+        val animeEpisodesBySeason = linkedMapOf<Int, List<AnimeEpisode>>()
+        seriesSeasons.episodesBySeason.forEach { (seasonNum, tvEpisodes) ->
+            animeEpisodesBySeason[seasonNum] = tvEpisodes.map { ep ->
+                ep.toAnimeEpisode(
+                    anilistId = anilistId,
+                    imdbId = resolvedImdb,
+                )
+            }
+        }
+        HydratedAnimeSeasons(
+            seasons = seriesSeasons.seasons,
+            episodesBySeason = animeEpisodesBySeason,
+            source = seriesSeasons.source,
+            imdbId = resolvedImdb,
+            tmdbId = seriesSeasons.tmdbId ?: resolvedTmdb,
+        )
+    }
+
+    /**
+     * On-demand fetch for a specific season's real episodes (used when tapping Season N on TMDB/Cinemeta).
+     */
+    suspend fun hydrateAnimeSeasonEpisodes(
+        tmdbId: Long?,
+        imdbId: String?,
+        anilistId: Int,
+        seasonNumber: Int,
+    ): List<AnimeEpisode> = withContext(Dispatchers.IO) {
+        if (seasonNumber <= 0) return@withContext emptyList()
+        val tvEpisodes = hydrateTmdbSeasonEpisodes(tmdbId, seasonNumber)
+            .ifEmpty {
+                val cleanImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+                if (cleanImdb != null && cinemetaRepository != null) {
+                    runCatching {
+                        withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                            cinemetaRepository.getSeasonEpisodes(cleanImdb, seasonNumber)
+                        }
+                    }.getOrNull().orEmpty()
+                } else {
+                    emptyList()
+                }
+            }
+        tvEpisodes.map { ep ->
+            ep.toAnimeEpisode(anilistId = anilistId, imdbId = imdbId)
+        }
+    }
+
+    suspend fun hydrateTmdbSeasonEpisodes(
+        tmdbId: Long?,
+        seasonNumber: Int,
+    ): List<TvEpisode> = withContext(Dispatchers.IO) {
+        val api = tmdbApi ?: return@withContext emptyList()
+        if (tmdbId == null || tmdbId <= 0L || seasonNumber <= 0) return@withContext emptyList()
+        if (!runCatching { isTmdbConfigured() }.getOrDefault(false)) return@withContext emptyList()
+        runCatching {
+            withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                api.getTvSeasonDetails(tmdbId, seasonNumber).episodes
+                    .mapNotNull { it.toTvEpisodeOrNull(fallbackSeason = seasonNumber) }
+                    .sortedBy { it.episodeNumber }
+            }
+        }.getOrNull().orEmpty()
+    }
+
+    private suspend fun hydrateFromTmdb(tmdbId: Long): HydratedSeriesSeasons? {
+        val api = tmdbApi ?: return null
+        val details = runCatching {
+            withTimeoutOrNull(HYDRATION_TIMEOUT_MS) { api.getTvDetails(tmdbId) }
+        }.getOrNull() ?: return null
+
+        val realSeasons = details.seasons
+            .filter { it.seasonNumber > 0 && it.episodeCount > 0 }
+            .sortedBy { it.seasonNumber }
+            .map { s ->
+                TvSeasonSummary(
+                    seasonNumber = s.seasonNumber,
+                    name = s.name?.trim()?.takeIf { it.isNotEmpty() } ?: "Season ${s.seasonNumber}",
+                    episodeCount = s.episodeCount,
+                    airDate = s.airDate?.takeIf { it.isNotBlank() },
+                    posterUrl = s.posterPath?.takeIf { it.isNotBlank() }?.let { "$TMDB_IMAGE_BASE$it" },
+                    overview = s.overview.orEmpty().trim(),
+                )
+            }
+        if (realSeasons.isEmpty()) return null
+
+        val firstSeason = realSeasons.first().seasonNumber
+        val firstSeasonEpisodes = runCatching {
+            withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                api.getTvSeasonDetails(tmdbId, firstSeason).episodes
+                    .mapNotNull { it.toTvEpisodeOrNull(fallbackSeason = firstSeason) }
+                    .sortedBy { it.episodeNumber }
+            }
+        }.getOrNull().orEmpty()
+        if (firstSeasonEpisodes.isEmpty()) return null
+
+        return HydratedSeriesSeasons(
+            seasons = realSeasons,
+            episodesBySeason = mapOf(firstSeason to firstSeasonEpisodes),
+            source = "tmdb",
+            tmdbId = tmdbId,
+        )
+    }
+
+    private fun TvEpisode.toAnimeEpisode(
+        anilistId: Int,
+        imdbId: String?,
+    ): AnimeEpisode {
+        val idPrefix = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+            ?: anilistId.toString()
+        return AnimeEpisode(
+            episodeId = "$idPrefix:$seasonNumber:$episodeNumber",
+            number = episodeNumber,
+            title = title,
+            thumbnailUrl = stillUrl,
+            overview = overview,
+            airDate = airDate,
+            runtimeMinutes = runtimeMinutes,
+            seasonNumber = seasonNumber,
+            seasonEpisodeNumber = episodeNumber,
+            isFiller = false,
+            hasSub = true,
+            hasDub = false,
+            hasHindiDub = false,
+        )
+    }
+
+    private fun TmdbEpisodeDto.toTvEpisodeOrNull(fallbackSeason: Int): TvEpisode? {
+        val s = seasonNumber.takeIf { it > 0 } ?: fallbackSeason
+        val e = episodeNumber
+        if (s <= 0 || e <= 0) return null
+        return TvEpisode(
+            seasonNumber = s,
+            episodeNumber = e,
+            title = name?.trim()?.takeIf { it.isNotEmpty() } ?: "Episode $e",
+            overview = overview.orEmpty().trim(),
+            stillUrl = stillPath?.takeIf { it.isNotBlank() }?.let { "$TMDB_STILL_BASE$it" },
+            airDate = airDate?.takeIf { it.isNotBlank() },
+            runtimeMinutes = runtime?.takeIf { it > 0 },
+            rating = voteAverage?.takeIf { it > 0.0 },
+        )
     }
 
     private suspend fun hydrateFromTvMaze(
@@ -150,13 +348,16 @@ class DeepMetadataHydrator(
                     .header("User-Agent", USER_AGENT)
                     .build()
 
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.body?.string().orEmpty()
-                    if (body.isBlank()) return@use null
-                    parseImdbGraphQlResponse(body)
+                withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                    httpClient.newCall(request).awaitCancellable().use { response ->
+                        if (!response.isSuccessful) return@use null
+                        val body = response.body?.string().orEmpty()
+                        if (body.isBlank()) return@use null
+                        parseImdbGraphQlResponse(body)
+                    }
                 }
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 AppLogger.w("DeepMetadataHydrator", "IMDb GraphQL hydration failed for $imdbId", err)
             }.getOrNull()
         }
@@ -220,12 +421,14 @@ class DeepMetadataHydrator(
                     .header("Accept", "application/json")
                     .header("User-Agent", USER_AGENT)
                     .build()
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.body?.string().orEmpty()
-                    if (body.isBlank()) null else jikanEpisodesAdapter.fromJson(body)
+                withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                    httpClient.newCall(request).awaitCancellable().use { response ->
+                        if (!response.isSuccessful) return@use null
+                        val body = response.body?.string().orEmpty()
+                        if (body.isBlank()) null else jikanEpisodesAdapter.fromJson(body)
+                    }
                 }
-            }.getOrNull() ?: break
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: break
 
             val items = pageDto.data.orEmpty()
             if (items.isEmpty()) break
@@ -236,6 +439,7 @@ class DeepMetadataHydrator(
                     episodeId = "jikan-$malId-ep-$num",
                     number = num,
                     title = ep.title?.trim()?.takeIf { it.isNotEmpty() } ?: "Episode $num",
+                    airDate = ep.aired?.trim()?.take(10)?.takeIf { it.isNotBlank() },
                     isFiller = ep.filler == true,
                 )
             }
@@ -259,16 +463,18 @@ class DeepMetadataHydrator(
                 .header("Accept", "application/vnd.api+json")
                 .header("User-Agent", USER_AGENT)
                 .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val body = resp.body?.string().orEmpty()
-                val parsed = if (body.isBlank()) null else kitsuAnimeSearchAdapter.fromJson(body)
-                val candidates = parsed?.data.orEmpty()
-                candidates.firstOrNull {
-                    it.attributes?.canonicalTitle.equals(title, ignoreCase = true)
-                }?.id ?: candidates.firstOrNull()?.id
+            withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                httpClient.newCall(req).awaitCancellable().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string().orEmpty()
+                    val parsed = if (body.isBlank()) null else kitsuAnimeSearchAdapter.fromJson(body)
+                    val candidates = parsed?.data.orEmpty()
+                    candidates.firstOrNull {
+                        it.attributes?.canonicalTitle.equals(title, ignoreCase = true)
+                    }?.id ?: candidates.firstOrNull()?.id
+                }
             }
-        }.getOrNull() ?: return@withContext emptyList()
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return@withContext emptyList()
 
         val collected = mutableListOf<AnimeEpisode>()
         val pageLimit = 20
@@ -282,12 +488,14 @@ class DeepMetadataHydrator(
                     .header("Accept", "application/vnd.api+json")
                     .header("User-Agent", USER_AGENT)
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    val body = resp.body?.string().orEmpty()
-                    if (body.isBlank()) null else kitsuEpisodesAdapter.fromJson(body)
+                withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                    httpClient.newCall(req).awaitCancellable().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val body = resp.body?.string().orEmpty()
+                        if (body.isBlank()) null else kitsuEpisodesAdapter.fromJson(body)
+                    }
                 }
-            }.getOrNull() ?: break
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: break
 
             val items = pageDto.data.orEmpty()
             if (items.isEmpty()) break
@@ -300,6 +508,9 @@ class DeepMetadataHydrator(
                     number = num,
                     title = attrs.canonicalTitle?.trim()?.takeIf { it.isNotEmpty() } ?: "Episode $num",
                     thumbnailUrl = UrlSecurity.sanitizeHttpsUrlOrNull(attrs.thumbnail?.original),
+                    overview = attrs.synopsis.orEmpty().trim(),
+                    airDate = attrs.airdate?.trim()?.takeIf { it.isNotBlank() },
+                    runtimeMinutes = attrs.length?.takeIf { it > 0 },
                 )
             }
             if (items.size < pageLimit || pageDto.links?.next.isNullOrBlank()) break
@@ -323,13 +534,15 @@ class DeepMetadataHydrator(
                     .header("Accept", "application/json")
                     .header("User-Agent", USER_AGENT)
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use emptyList()
-                    val body = resp.body?.string().orEmpty()
-                    if (body.isBlank()) return@use emptyList()
-                    parseAnimeThemesResponse(body)
-                }
-            }.getOrDefault(emptyList())
+                withTimeoutOrNull(HYDRATION_TIMEOUT_MS) {
+                    httpClient.newCall(req).awaitCancellable().use { resp ->
+                        if (!resp.isSuccessful) return@use emptyList()
+                        val body = resp.body?.string().orEmpty()
+                        if (body.isBlank()) return@use emptyList()
+                        parseAnimeThemesResponse(body)
+                    }
+                }.orEmpty()
+            }.onFailure { if (it is CancellationException) throw it }.getOrDefault(emptyList())
         }
 
     internal fun parseAnimeThemesResponse(jsonBody: String): List<AnimeThemePreview> {
@@ -397,6 +610,9 @@ class DeepMetadataHydrator(
         const val KITSU_BASE_URL = "https://kitsu.io/api/edge"
         const val ANIME_THEMES_BASE_URL = "https://api.animethemes.moe"
         const val MAX_EPISODE_PAGES = 5
+        private const val HYDRATION_TIMEOUT_MS = 6_000L
+        private const val TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+        private const val TMDB_STILL_BASE = "https://image.tmdb.org/t/p/w780"
 
         private const val USER_AGENT = "OmniStream/1.0 (Android)"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -520,6 +736,7 @@ internal data class JikanEpisodesResponseDto(
 internal data class JikanEpisodeDto(
     @Json(name = "mal_id") val malId: Int? = null,
     @Json(name = "title") val title: String? = null,
+    @Json(name = "aired") val aired: String? = null,
     @Json(name = "filler") val filler: Boolean? = null,
 )
 
@@ -572,6 +789,9 @@ internal data class KitsuEpisodeItemDto(
 internal data class KitsuEpisodeAttributesDto(
     @Json(name = "number") val number: Int? = null,
     @Json(name = "canonicalTitle") val canonicalTitle: String? = null,
+    @Json(name = "synopsis") val synopsis: String? = null,
+    @Json(name = "airdate") val airdate: String? = null,
+    @Json(name = "length") val length: Int? = null,
     @Json(name = "thumbnail") val thumbnail: KitsuImageDto? = null,
 )
 

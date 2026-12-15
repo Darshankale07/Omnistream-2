@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.anime.data.remote.config.RemoteProviderConfigRepository
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
+import com.example.data.remote.provider.awaitCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -65,9 +66,9 @@ class JsPluginRepository(
     )
 
     private val fetchClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
-        .readTimeout(10_000L, TimeUnit.MILLISECONDS)
-        .callTimeout(12_000L, TimeUnit.MILLISECONDS)
+        .connectTimeout(4_000L, TimeUnit.MILLISECONDS)
+        .readTimeout(5_000L, TimeUnit.MILLISECONDS)
+        .callTimeout(6_000L, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -217,7 +218,7 @@ class JsPluginRepository(
         }
     }
 
-    private fun fetchRepositoryManifest(
+    private suspend fun fetchRepositoryManifest(
         endpoint: JsPluginRepoEndpoint,
         forceRefresh: Boolean,
         nowMs: Long,
@@ -304,16 +305,22 @@ class JsPluginRepository(
         }
     }
 
-    private fun downloadText(url: String): String? =
-        runCatching { downloadTextOrThrow(url) }.getOrNull()
+    private suspend fun downloadText(url: String): String? =
+        try {
+            downloadTextOrThrow(url)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
 
-    private fun downloadTextOrThrow(url: String): String {
+    private suspend fun downloadTextOrThrow(url: String): String {
         val request = Request.Builder()
             .url(url)
             .header("Accept", "application/json, text/plain, */*")
             .get()
             .build()
-        fetchClient.newCall(request).execute().use { resp ->
+        fetchClient.newCall(request).awaitCancellable().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}")
             }

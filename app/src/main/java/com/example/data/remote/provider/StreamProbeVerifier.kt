@@ -4,11 +4,45 @@ import com.example.core.AppLogger
 import com.example.core.UrlSecurity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
 import java.net.ProtocolException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/**
+ * Suspends until this OkHttp [Call] completes and cancels the underlying socket immediately
+ * if the parent coroutine is cancelled or hits a timeout.
+ */
+suspend fun Call.awaitCancellable(): Response = suspendCancellableCoroutine { cont ->
+    cont.invokeOnCancellation {
+        runCatching { cancel() }
+    }
+    enqueue(
+        object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    runCatching { response.close() }
+                }
+            }
+        },
+    )
+}
 
 data class ActiveFilterRulesSnapshot(
     val blockedAddonIds: List<String>,
@@ -425,7 +459,7 @@ class HttpStreamProbeVerifier(
         }
     }
 
-    private fun probeManifestStream(
+    private suspend fun probeManifestStream(
         url: String,
         headers: Map<String, String>,
         expectedDurationSeconds: Long?,
@@ -512,7 +546,7 @@ class HttpStreamProbeVerifier(
         }
     }
 
-    private fun probeProgressiveOrUnknownStream(
+    private suspend fun probeProgressiveOrUnknownStream(
         url: String,
         headers: Map<String, String>,
         expectedDurationSeconds: Long?,
@@ -745,11 +779,11 @@ class HttpStreamProbeVerifier(
      * `.m3u8` / `.mp4` final URLs are captured consistently even when custom interceptors or
      * proxy gateways return raw 3xx responses.
      */
-    private fun executeFollowingRedirects(initialRequest: Request, maxRedirects: Int = 5): okhttp3.Response {
+    private suspend fun executeFollowingRedirects(initialRequest: Request, maxRedirects: Int = 5): okhttp3.Response {
         var currentRequest = initialRequest
         var redirects = 0
         while (true) {
-            val response = probeClient.newCall(currentRequest).execute()
+            val response = probeClient.newCall(currentRequest).awaitCancellable()
             val code = response.code
             val location = response.header("Location")?.trim()
             if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) &&

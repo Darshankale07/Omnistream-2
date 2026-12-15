@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -40,8 +42,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -49,6 +53,7 @@ import com.example.R
 import com.example.anime.data.remote.config.ProviderConfigSource
 import com.example.data.remote.provider.ProviderHealthCategory
 import com.example.data.remote.provider.ProviderHealthCheckItem
+import com.example.data.remote.provider.ProviderHealthDiagnosticsService
 import com.example.data.remote.provider.ProviderHealthItemStatus
 import com.example.data.remote.provider.ProviderHealthReport
 import com.example.data.remote.provider.ProviderStreamResolutionRow
@@ -84,9 +89,12 @@ internal fun ProviderHealthSubScreen(
     onAddCustomJsPluginRepo: (String) -> Unit = {},
     onRemoveCustomJsPluginRepo: (String) -> Unit = {},
     onToggleJsPluginEnabled: (String, Boolean) -> Unit = { _, _ -> },
+    onDiagnosticLogCopied: (String) -> Unit = {},
 ) {
     val health = state.providerHealth
     val report = health.report
+    val clipboardManager = LocalClipboardManager.current
+    val copiedToastMessage = stringResource(R.string.provider_health_log_copied)
     var customConfigUrl by remember(health.providersConfigUrlOverride) {
         mutableStateOf(health.providersConfigUrlOverride)
     }
@@ -294,7 +302,17 @@ internal fun ProviderHealthSubScreen(
         // 1b. Live Stream Resolution Diagnostic Results
         health.streamResolutionReport?.let { streamReport ->
             item(key = "provider_health_stream_resolution_results") {
-                StreamResolutionResultsCard(report = streamReport)
+                StreamResolutionResultsCard(
+                    report = streamReport,
+                    onCopyLog = {
+                        val text = ProviderHealthDiagnosticsService.formatFullDiagnosticLog(
+                            healthReport = health.report,
+                            streamReport = streamReport,
+                        )
+                        clipboardManager.setText(AnnotatedString(text))
+                        onDiagnosticLogCopied(copiedToastMessage)
+                    },
+                )
             }
         }
 
@@ -681,8 +699,11 @@ internal fun AdvancedRemoteProvidersAndHealthCard(
     onRunStreamResolutionTest: () -> Unit = {},
     onSaveCustomUrl: (String) -> Unit,
     onResetToDefaultUrl: () -> Unit,
+    onDiagnosticLogCopied: (String) -> Unit = {},
 ) {
     val health = state.providerHealth
+    val clipboardManager = LocalClipboardManager.current
+    val copiedToastMessage = stringResource(R.string.provider_health_log_copied)
     var customUrlInput by remember(health.providersConfigUrlOverride) {
         mutableStateOf(health.providersConfigUrlOverride)
     }
@@ -818,6 +839,15 @@ internal fun AdvancedRemoteProvidersAndHealthCard(
             HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
             StreamResolutionResultsList(
                 report = streamReport,
+                scrollable = true,
+                onCopyLog = {
+                    val text = ProviderHealthDiagnosticsService.formatFullDiagnosticLog(
+                        healthReport = health.report,
+                        streamReport = streamReport,
+                    )
+                    clipboardManager.setText(AnnotatedString(text))
+                    onDiagnosticLogCopied(copiedToastMessage)
+                },
                 modifier = Modifier.testTag("advanced_stream_resolution_results"),
             )
         }
@@ -841,12 +871,39 @@ internal fun AdvancedRemoteProvidersAndHealthCard(
                     CompactProviderHealthRow(item = item)
                 }
             }
+            if (health.streamResolutionReport == null) {
+                OutlinedButton(
+                    onClick = {
+                        val text = ProviderHealthDiagnosticsService.formatFullDiagnosticLog(
+                            healthReport = health.report,
+                            streamReport = null,
+                        )
+                        clipboardManager.setText(AnnotatedString(text))
+                        onDiagnosticLogCopied(copiedToastMessage)
+                    },
+                    border = BorderStroke(1.dp, BrandElectricBlue.copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("provider_health_copy_log_button"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.provider_health_copy_log),
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun StreamResolutionResultsCard(report: StreamResolutionDiagnosticReport) {
+private fun StreamResolutionResultsCard(
+    report: StreamResolutionDiagnosticReport,
+    onCopyLog: () -> Unit,
+) {
     MidnightGlassSurface(
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier
@@ -857,7 +914,11 @@ private fun StreamResolutionResultsCard(report: StreamResolutionDiagnosticReport
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            StreamResolutionResultsList(report = report)
+            StreamResolutionResultsList(
+                report = report,
+                scrollable = true,
+                onCopyLog = onCopyLog,
+            )
         }
     }
 }
@@ -865,6 +926,8 @@ private fun StreamResolutionResultsCard(report: StreamResolutionDiagnosticReport
 @Composable
 private fun StreamResolutionResultsList(
     report: StreamResolutionDiagnosticReport,
+    scrollable: Boolean = false,
+    onCopyLog: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val summaryColor = when {
@@ -894,7 +957,7 @@ private fun StreamResolutionResultsList(
                 border = BorderStroke(1.dp, summaryColor.copy(alpha = 0.45f)),
             ) {
                 Text(
-                    text = "${report.totalVerifiedPlayable} Verified / ${report.totalRawCandidates} Raw",
+                    text = "${report.passingProviderCount}/${report.rows.size} OK • ${report.totalVerifiedPlayable} Playable",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = summaryColor,
@@ -909,20 +972,58 @@ private fun StreamResolutionResultsList(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
-        report.rows.forEachIndexed { index, row ->
-            StreamResolutionProviderRow(row = row)
-            if (index < report.rows.lastIndex) {
-                HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+
+        val rowsModifier = if (scrollable && report.rows.size > 4) {
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(rememberScrollState())
+                .testTag("provider_health_breakdown_scroll")
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .testTag("provider_health_breakdown_scroll")
+        }
+
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = rowsModifier,
+        ) {
+            report.rows.forEachIndexed { index, row ->
+                StreamResolutionProviderRow(row = row)
+                if (index < report.rows.lastIndex) {
+                    HorizontalDivider(thickness = 0.5.dp, color = HairlineDivider)
+                }
             }
+        }
+
+        OutlinedButton(
+            onClick = onCopyLog,
+            border = BorderStroke(1.dp, BrandElectricBlue.copy(alpha = 0.65f)),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("provider_health_copy_log_button"),
+        ) {
+            Text(
+                text = stringResource(R.string.provider_health_copy_log),
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
     }
 }
 
 @Composable
 private fun StreamResolutionProviderRow(row: ProviderStreamResolutionRow) {
-    val badgeColor = when {
-        row.verifiedPlayableCount > 0 -> StatusHealthyColor
-        row.rawCandidatesCount > 0 -> StatusDegradedColor
+    val badge = row.statusBadge
+    val badgeColor = when (badge) {
+        "OK" -> StatusHealthyColor
+        "Timeout" -> StatusDegradedColor
+        "403", "Blocked" -> StatusBlockedColor
+        "JS Error" -> StatusOfflineColor
+        "Disabled" -> StatusDisabledColor
         else -> StatusOfflineColor
     }
     Column(
@@ -946,13 +1047,20 @@ private fun StreamResolutionProviderRow(row: ProviderStreamResolutionRow) {
                 modifier = Modifier.weight(1f),
             )
             Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "${row.latencyMs}ms",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+            )
+            Spacer(modifier = Modifier.width(6.dp))
             Surface(
                 shape = RoundedCornerShape(999.dp),
                 color = badgeColor.copy(alpha = 0.16f),
                 border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f)),
+                modifier = Modifier.testTag("stream_resolution_badge_${row.providerId}"),
             ) {
                 Text(
-                    text = "Raw ${row.rawCandidatesCount} • Verified ${row.verifiedPlayableCount}",
+                    text = badge,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = badgeColor,
@@ -960,37 +1068,13 @@ private fun StreamResolutionProviderRow(row: ProviderStreamResolutionRow) {
                 )
             }
         }
-        if (row.queriedTargets.isNotEmpty()) {
-            Text(
-                text = "Queried: ${row.queriedTargets.joinToString(", ")} • ${row.latencyMs}ms",
-                style = MaterialTheme.typography.labelSmall,
-                color = BrandElectricBlue.copy(alpha = 0.85f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        } else {
-            Text(
-                text = "Latency: ${row.latencyMs}ms",
-                style = MaterialTheme.typography.labelSmall,
-                color = TextMuted,
-            )
-        }
-        row.sampleStreamSummary?.let { summary ->
-            Text(
-                text = "Playable: $summary",
-                style = MaterialTheme.typography.labelSmall,
-                color = StatusHealthyColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        row.failureReason?.let { reason ->
-            Text(
-                text = reason,
-                style = MaterialTheme.typography.bodySmall,
-                color = StatusOfflineColor.copy(alpha = 0.92f),
-            )
-        }
+        Text(
+            text = row.oneLineReason,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (badge == "OK") StatusHealthyColor else TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

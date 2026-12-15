@@ -979,6 +979,7 @@ internal fun AdvancedDeveloperSubScreen(
                         onToast("Reset to default GitHub providers.json")
                     }
                 },
+                onDiagnosticLogCopied = { msg -> onToast(msg) },
             )
         }
 

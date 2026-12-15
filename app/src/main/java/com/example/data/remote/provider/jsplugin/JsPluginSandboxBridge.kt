@@ -2,6 +2,8 @@ package com.example.data.remote.provider.jsplugin
 
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
+import com.example.data.remote.provider.awaitCancellable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -156,15 +158,19 @@ internal class JsoupDomRegistry {
  */
 internal class JsPluginHttpBridge(
     baseHttpClient: OkHttpClient,
-    private val perRequestTimeoutMs: Long = 8_000L,
+    private val perRequestTimeoutMs: Long = 4_500L,
 ) {
     private val followClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(perRequestTimeoutMs.coerceAtMost(6_000L), TimeUnit.MILLISECONDS)
+        .apply {
+            interceptors().removeAll { it.javaClass.simpleName.contains("Retry", ignoreCase = true) }
+        }
+        .connectTimeout(perRequestTimeoutMs.coerceAtMost(3_500L), TimeUnit.MILLISECONDS)
         .readTimeout(perRequestTimeoutMs, TimeUnit.MILLISECONDS)
-        .writeTimeout(5_000L, TimeUnit.MILLISECONDS)
+        .writeTimeout(3_500L, TimeUnit.MILLISECONDS)
         .callTimeout(perRequestTimeoutMs, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val manualRedirectClient: OkHttpClient = followClient.newBuilder()
@@ -236,7 +242,7 @@ internal class JsPluginHttpBridge(
 
         val client = if (redirectMode == "manual") manualRedirectClient else followClient
         try {
-            client.newCall(reqBuilder.build()).execute().use { response ->
+            client.newCall(reqBuilder.build()).awaitCancellable().use { response ->
                 val rawBytes = response.body?.byteStream()?.use { stream ->
                     val baos = java.io.ByteArrayOutputStream()
                     val buf = ByteArray(8192)
@@ -270,6 +276,8 @@ internal class JsPluginHttpBridge(
                     put("body", String(rawBytes, StandardCharsets.UTF_8))
                 }.toString()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             AppLogger.d("JsPluginHttpBridge", "fetch($safeUrl) failed: ${e.message}")
             JSONObject().apply {
@@ -475,6 +483,29 @@ internal object JsPluginBootstrapScript {
 
           g.atob = function(s) { return __omniAtob(String(s || '')); };
           g.btoa = function(s) { return __omniBtoa(String(s || '')); };
+
+          // Safe timer & AbortController shims so plugins using AbortController/setTimeout never crash or hang
+          var _timerSeq = 1;
+          var _activeTimers = {};
+          g.setTimeout = function(fn, ms) {
+            var id = _timerSeq++;
+            _activeTimers[id] = true;
+            if (typeof fn === 'function') {
+              Promise.resolve().then(function() {
+                if (_activeTimers[id]) {
+                  delete _activeTimers[id];
+                  try { fn(); } catch (_) {}
+                }
+              });
+            }
+            return id;
+          };
+          g.clearTimeout = function(id) { delete _activeTimers[id]; };
+          g.AbortController = function() {
+            this.signal = { aborted: false, addEventListener: function() {}, removeEventListener: function() {} };
+            this.abort = function() { this.signal.aborted = true; };
+          };
+          g.AbortSignal = { timeout: function() { return { aborted: false }; } };
 
           function HeadersShim(init) {
             this._map = {};

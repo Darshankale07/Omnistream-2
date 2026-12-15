@@ -507,6 +507,8 @@
     <string name="provider_health_remove_js_repo">Remove</string>
     <string name="provider_health_show_all_plugins">Show all %1$d plugins</string>
     <string name="provider_health_show_fewer_plugins">Show fewer plugins</string>
+    <string name="provider_health_copy_log">Copy Diagnostic Log</string>
+    <string name="provider_health_log_copied">Diagnostic log copied</string>
 
     <!-- In-App GitHub Releases Updater -->
     <string name="update_banner_title">Update available • %1$s</string>

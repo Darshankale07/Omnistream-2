@@ -26,6 +26,7 @@ import com.example.data.local.entity.EpisodeProgressEntity
 import com.example.data.local.entity.PlaybackHistoryEntity
 import com.example.data.repository.AnimeThemePreview
 import com.example.data.repository.DeepMetadataHydrator
+import com.example.data.repository.HydratedAnimeSeasons
 import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackProgressCtaHelper
@@ -191,27 +192,44 @@ class AnimeRepository(
         }
     }
 
+    suspend fun getAnimeSeasons(item: AnimeItem): HydratedAnimeSeasons? =
+        deepMetadataHydrator?.hydrateAnimeSeasons(
+            anilistId = item.anilistId,
+            malId = item.malId,
+            title = item.title,
+        )
+
+    suspend fun getAnimeSeasonEpisodes(
+        tmdbId: Long?,
+        imdbId: String?,
+        anilistId: Int,
+        seasonNumber: Int,
+    ): List<AnimeEpisode> =
+        deepMetadataHydrator?.hydrateAnimeSeasonEpisodes(
+            tmdbId = tmdbId,
+            imdbId = imdbId,
+            anilistId = anilistId,
+            seasonNumber = seasonNumber,
+        ).orEmpty()
+
     suspend fun getEpisodes(
         anilistId: Int,
         audioTrack: AnimeAudioTrack = AnimeAudioTrack.SUB,
         malId: Int? = null,
         title: String? = null,
     ): AnimeServiceResult<List<AnimeEpisode>> {
-        val primary = streamCoordinator.getEpisodes(anilistId = anilistId, audioTrack = audioTrack)
-        if (primary is AnimeServiceResult.Success && primary.data.isNotEmpty()) {
-            return primary
+        val hydrator = deepMetadataHydrator
+        if (hydrator != null) {
+            val hydrated = hydrator.hydrateAnimeEpisodes(
+                anilistId = anilistId,
+                malId = malId,
+                title = title,
+            )
+            if (hydrated.isNotEmpty()) {
+                return AnimeServiceResult.Success(hydrated, fromCache = false)
+            }
         }
-        val hydrator = deepMetadataHydrator ?: return primary
-        val hydrated = hydrator.hydrateAnimeEpisodes(
-            anilistId = anilistId,
-            malId = malId,
-            title = title,
-        )
-        return if (hydrated.isNotEmpty()) {
-            AnimeServiceResult.Success(hydrated, fromCache = false)
-        } else {
-            primary
-        }
+        return streamCoordinator.getEpisodes(anilistId = anilistId, audioTrack = audioTrack)
     }
 
     suspend fun getAnimeThemePreviews(anilistId: Int): List<AnimeThemePreview> =

@@ -28,7 +28,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -397,8 +400,11 @@ class FallbackAnimeStreamCoordinator(
         episodeId: String,
         audioTrack: AnimeAudioTrack,
     ): Pair<List<VerifiedAnimeCandidate>, AnimeErrorReason?> = coroutineScope {
-        val settled = batch.map { provider ->
-            async(Dispatchers.IO) {
+        val channel = Channel<Pair<AnimeStreamProvider, Pair<VerifiedAnimeCandidate?, AnimeErrorReason?>>>(
+            capacity = batch.size.coerceAtLeast(1),
+        )
+        val jobs = batch.map { provider ->
+            launch(Dispatchers.IO) {
                 val timed = withTimeoutOrNull(perProviderTimeoutMs) {
                     invokeAndVerifyAnimeProvider(
                         provider = provider,
@@ -408,25 +414,53 @@ class FallbackAnimeStreamCoordinator(
                         audioTrack = audioTrack,
                     )
                 }
-                timed ?: (provider to (null to AnimeErrorReason.NETWORK_ERROR))
+                channel.trySend(timed ?: (provider to (null to AnimeErrorReason.NETWORK_ERROR)))
             }
-        }.awaitAll()
+        }
 
         val verified = mutableListOf<VerifiedAnimeCandidate>()
         var lastError: AnimeErrorReason? = null
+        var received = 0
+        var graceDeadlineMs: Long? = null
 
-        settled.forEach { (provider, pair) ->
+        while (received < batch.size) {
+            val waitMs = graceDeadlineMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
+            val next = if (waitMs != null) {
+                withTimeoutOrNull(waitMs) { channel.receive() }
+            } else {
+                channel.receive()
+            }
+            if (next == null) {
+                break
+            }
+            received++
+            val (provider, pair) = next
             val cand = pair.first
             val err = pair.second
             if (cand != null) {
                 circuitBreaker.recordSuccess(provider.providerId, cand.latencyMs)
                 verified += cand
+                val hindiSatisfied = audioTrack != AnimeAudioTrack.HINDI ||
+                    cand.stream.audioLanguages.any {
+                        it.equals("Hindi", true) || it.equals("Dual Audio", true) || it.equals("Multi Audio", true)
+                    } ||
+                    !cand.stream.standaloneAudioUrl.isNullOrBlank()
+                if (hindiSatisfied || batch.size == 1) {
+                    break
+                }
+                if (graceDeadlineMs == null) {
+                    graceDeadlineMs = System.currentTimeMillis() + PROGRESSIVE_WIN_GRACE_MS
+                }
             } else {
                 val reason = err ?: AnimeErrorReason.NO_PLAYABLE_STREAM
                 recordAnimeFailure(ProviderResult.Failure(provider.providerId, reason))
                 lastError = reason
             }
         }
+
+        jobs.forEach { it.cancel() }
+        channel.close()
+        coroutineContext.cancelChildren()
 
         val ranked = verified.sortedWith(
             compareByDescending<VerifiedAnimeCandidate> { cand ->
@@ -714,6 +748,7 @@ class FallbackAnimeStreamCoordinator(
         const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 6_000L
         const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
+        private const val PROGRESSIVE_WIN_GRACE_MS: Long = 350L
         private const val DEFAULT_ANIME_EPISODE_DURATION_SEC: Long = 1_440L
     }
 }

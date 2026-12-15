@@ -184,7 +184,7 @@ internal fun TvSeasonsAndEpisodesSection(
             modifier = Modifier.testTag("details_season_selector"),
         )
 
-        // Episodes header + compact audio preference toggle pill on the right
+        // Episodes header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -195,7 +195,7 @@ internal fun TvSeasonsAndEpisodesSection(
             Column(modifier = Modifier.weight(1f)) {
                 val epCount = episodes.size.takeIf { it > 0 } ?: activeSeason?.episodeCount?.takeIf { it > 0 }
                 Text(
-                    text = if (epCount != null) "Episodes $seasonLabel ($epCount)" else "Episodes $seasonLabel",
+                    text = if (epCount != null) "Episodes • $seasonLabel ($epCount)" else "Episodes • $seasonLabel",
                     style = MaterialTheme.typography.titleMedium.copy(
                         fontWeight = FontWeight.Bold,
                         fontSize = 16.sp,
@@ -203,33 +203,6 @@ internal fun TvSeasonsAndEpisodesSection(
                     color = Color.White,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            // Compact audio / dub preference chip on right
-            Box(
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 36.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(DetailsPillSurface)
-                    .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(999.dp))
-                    .clickable(role = Role.Button, onClick = onOpenLanguageSheet)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .testTag("details_episodes_audio_toggle"),
-                contentAlignment = Alignment.Center,
-            ) {
-                val audioLabel = if (preferredAudioLanguage == AudioLanguagePreference.AUTO) {
-                    "SUB / DUB"
-                } else {
-                    preferredAudioLanguage.label
-                }
-                Text(
-                    text = audioLabel,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    color = Color(0xFFD8B4FE),
-                    maxLines = 1,
                 )
             }
         }
@@ -296,37 +269,28 @@ internal fun TvSeasonsAndEpisodesSection(
                     } else {
                         0f
                     }
-                    val durationBadge = buildString {
-                        episode.runtimeMinutes?.takeIf { it > 0 }?.let { mins ->
-                            append("${mins}m • ")
-                        }
-                        append("1080p")
-                    }
-                    val audioSummary = if (preferredAudioLanguage != AudioLanguagePreference.AUTO) {
-                        "${preferredAudioLanguage.label} • English"
-                    } else {
-                        "Hindi • English"
-                    }
+                    val durationBadge = episode.runtimeMinutes
+                        ?.takeIf { it > 0 }
+                        ?.let { "${it}m" }
+                        .orEmpty()
                     val bottomMeta = buildList {
-                        add("1080p")
-                        add(audioSummary)
+                        episode.airDate?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        episode.imdbRating?.takeIf { it > 0.0 }?.let {
+                            add("★ ${String.format(java.util.Locale.US, "%.1f", it)}")
+                        }
                         if (hasPartialProgress && progress != null && progress.durationMs > 0L) {
                             val minsLeft = PlaybackProgressCtaHelper.remainingMinutes(
                                 progress.positionMs,
                                 progress.durationMs,
                             )
                             add("${minsLeft}m left")
-                        } else if (!episode.airDate.isNullOrBlank()) {
-                            add(episode.airDate)
                         }
                     }.joinToString(" • ")
 
                     RichEpisodeCard(
                         episodeNumber = episode.episodeNumber,
                         title = episode.title,
-                        description = episode.overview.ifBlank {
-                            "Stream Season ${episode.seasonNumber}, Episode ${episode.episodeNumber} in HD."
-                        },
+                        description = episode.overview.trim(),
                         thumbnailUrl = episode.stillUrl ?: fallbackBackdropUrl,
                         durationBadge = durationBadge,
                         bottomMetaLine = bottomMeta,

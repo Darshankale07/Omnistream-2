@@ -294,27 +294,22 @@ private fun DetailsContent(
         }
     }
 
-    val audioQualityBadges = remember(item, preferredAudioLanguage) {
-        if (item.source.isLive) {
-            listOf("LIVE", "HD")
-        } else {
-            val langBadge = buildAudioLanguagesLabel(item.originalLanguage, preferredAudioLanguage)
-            buildList {
-                add(langBadge)
-                if (item.source.isSeries) {
-                    add("SUB / DUB")
-                }
-                add("1080p")
+    val audioQualityBadges = remember(item) {
+        buildList {
+            if (item.source.isLive) {
+                add("LIVE")
+            } else {
+                mapIsoToDisplayLanguage(item.originalLanguage)?.let { add(it) }
             }
         }
     }
 
-    val availabilitySummary = remember(item, details, preferredAudioLanguage) {
+    val availabilitySummary = remember(item, details) {
         when {
             item.source.isLive -> listOfNotNull(
                 details.channelCountry?.takeIf { it.isNotBlank() },
                 details.channelCategory?.takeIf { it.isNotBlank() },
-                "Live HD Stream",
+                "Live TV",
             ).joinToString(" • ")
 
             item.source.isSeries -> {
@@ -324,14 +319,16 @@ private fun DetailsContent(
                     seasonCount == 1 -> "Season 1"
                     else -> "TV Series"
                 }
-                val langs = buildAudioLanguagesCommaList(item.originalLanguage, preferredAudioLanguage)
-                "$seasonRange • $langs • 720p | 1080p"
+                listOfNotNull(
+                    seasonRange,
+                    mapIsoToDisplayLanguage(item.originalLanguage),
+                ).joinToString(" • ")
             }
 
-            else -> {
-                val langs = buildAudioLanguagesCommaList(item.originalLanguage, preferredAudioLanguage)
-                "Full Movie • $langs • 720p | 1080p"
-            }
+            else -> listOfNotNull(
+                "Movie",
+                mapIsoToDisplayLanguage(item.originalLanguage),
+            ).joinToString(" • ")
         }
     }
 
@@ -524,34 +521,6 @@ private fun DetailsContent(
             }
         }
     }
-}
-
-private fun buildAudioLanguagesLabel(
-    originalLanguage: String?,
-    preferredAudio: AudioLanguagePreference,
-): String {
-    val langs = linkedSetOf<String>()
-    if (preferredAudio != AudioLanguagePreference.AUTO) {
-        langs.add(preferredAudio.label)
-    }
-    langs.add("Hindi")
-    langs.add("English")
-    mapIsoToDisplayLanguage(originalLanguage)?.let { langs.add(it) }
-    return langs.take(3).joinToString(" + ")
-}
-
-private fun buildAudioLanguagesCommaList(
-    originalLanguage: String?,
-    preferredAudio: AudioLanguagePreference,
-): String {
-    val langs = linkedSetOf<String>()
-    if (preferredAudio != AudioLanguagePreference.AUTO) {
-        langs.add(preferredAudio.label)
-    }
-    langs.add("Hindi")
-    langs.add("English")
-    mapIsoToDisplayLanguage(originalLanguage)?.let { langs.add(it) }
-    return langs.take(3).joinToString(", ")
 }
 
 private fun mapIsoToDisplayLanguage(code: String?): String? = when (code?.trim()?.lowercase(Locale.US)) {

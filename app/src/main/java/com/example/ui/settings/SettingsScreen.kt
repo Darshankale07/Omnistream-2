@@ -279,6 +279,7 @@ fun SettingsScreen(
                     onToggleJsPluginEnabled = { qualifiedId, enabled ->
                         viewModel.toggleJsPluginEnabled(qualifiedId, enabled)
                     },
+                    onDiagnosticLogCopied = { msg -> showToast(msg) },
                 )
 
                 MoreSubView.ADVANCED_TECH -> AdvancedDeveloperSubScreen(

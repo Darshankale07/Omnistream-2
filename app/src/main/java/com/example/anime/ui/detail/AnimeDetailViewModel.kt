@@ -20,6 +20,7 @@ import com.example.data.repository.RecommendationRepository
 import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
 import com.example.domain.model.TvEpisodeProgress
+import com.example.domain.model.TvSeasonSummary
 import com.example.ui.download.DownloadSheetUiState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class AnimeDetailUiState(
     val item: AnimeItem? = null,
@@ -37,6 +39,9 @@ data class AnimeDetailUiState(
     val rateLimitNoticeSeconds: Int? = null,
     val isInWatchlist: Boolean = false,
     val episodeProgress: Map<Int, TvEpisodeProgress> = emptyMap(),
+    val seasons: List<TvSeasonSummary> = emptyList(),
+    val selectedSeasonNumber: Int = 1,
+    val isUsingMultiSeasonLayout: Boolean = false,
     val episodes: List<AnimeEpisode> = emptyList(),
     val isLoadingEpisodes: Boolean = false,
     val usingFallbackEpisodes: Boolean = false,
@@ -49,9 +54,9 @@ data class AnimeDetailUiState(
 
 /**
  * Anime Detail ViewModel combining AniList metadata (6h Room cache + HTTP 429 fallback),
+ * real multi-season & per-episode hydration (TMDB -> Cinemeta -> TVmaze -> Jikan v4 -> Kitsu),
  * automatic per-episode playback progress (`episode_progress` + `playback_history`),
- * explicit My List toggle (`anime_collection`), live Sub/Dub/Hindi episode catalogs from
- * Anivexa-API with automatic metadata fallback (`1..episodes`), and offline episode downloads.
+ * explicit My List toggle (`anime_collection`), and timeout-bounded offline downloads.
  */
 class AnimeDetailViewModel(
     private val anilistId: Int,
@@ -66,6 +71,9 @@ class AnimeDetailViewModel(
     private val detailLoadingFlow = MutableStateFlow(true)
     private val detailErrorFlow = MutableStateFlow<AnimeErrorReason?>(null)
     private val rateLimitNoticeFlow = MutableStateFlow<Int?>(null)
+    private val seasonsFlow = MutableStateFlow<List<TvSeasonSummary>>(emptyList())
+    private val selectedSeasonNumberFlow = MutableStateFlow(1)
+    private val isUsingMultiSeasonLayoutFlow = MutableStateFlow(false)
     private val episodesFlow = MutableStateFlow<List<AnimeEpisode>>(emptyList())
     private val episodesLoadingFlow = MutableStateFlow(false)
     private val usingFallbackEpisodesFlow = MutableStateFlow(false)
@@ -73,7 +81,13 @@ class AnimeDetailViewModel(
     private val downloadSheetFlow = MutableStateFlow<DownloadSheetUiState>(DownloadSheetUiState.Hidden)
     private val snackbarMessageFlow = MutableStateFlow<String?>(null)
 
+    private val episodesBySeasonCache = linkedMapOf<Int, List<AnimeEpisode>>()
+    private var hydratedImdbId: String? = null
+    private var hydratedTmdbId: Long? = null
+
     private var episodesJob: Job? = null
+    private var seasonLoadJob: Job? = null
+    private var downloadResolveJob: Job? = null
 
     private val metaFlow = combine(
         itemFlow,
@@ -84,13 +98,30 @@ class AnimeDetailViewModel(
         AnimeDetailMeta(item, loading, err, retryAfter)
     }
 
+    private val seasonMetaFlow = combine(
+        seasonsFlow,
+        selectedSeasonNumberFlow,
+        isUsingMultiSeasonLayoutFlow,
+    ) { seasons, selectedSeason, isMultiSeason ->
+        AnimeSeasonMeta(seasons, selectedSeason, isMultiSeason)
+    }
+
     private val episodesStateFlow = combine(
         episodesFlow,
         episodesLoadingFlow,
         usingFallbackEpisodesFlow,
         selectedAudioTrackFlow,
-    ) { episodes, isLoading, usingFallback, audioTrack ->
-        AnimeEpisodesMeta(episodes, isLoading, usingFallback, audioTrack)
+        seasonMetaFlow,
+    ) { episodes, isLoading, usingFallback, audioTrack, seasonMeta ->
+        AnimeEpisodesMeta(
+            episodes = episodes,
+            isLoading = isLoading,
+            usingFallback = usingFallback,
+            audioTrack = audioTrack,
+            seasons = seasonMeta.seasons,
+            selectedSeasonNumber = seasonMeta.selectedSeasonNumber,
+            isUsingMultiSeasonLayout = seasonMeta.isUsingMultiSeasonLayout,
+        )
     }
 
     private val userProgressAndListFlow = combine(
@@ -122,6 +153,9 @@ class AnimeDetailViewModel(
             rateLimitNoticeSeconds = meta.rateLimitSeconds,
             isInWatchlist = userMeta.inWatchlist,
             episodeProgress = userMeta.episodeProgress,
+            seasons = epMeta.seasons,
+            selectedSeasonNumber = epMeta.selectedSeasonNumber,
+            isUsingMultiSeasonLayout = epMeta.isUsingMultiSeasonLayout,
             episodes = epMeta.episodes,
             isLoadingEpisodes = epMeta.isLoading,
             usingFallbackEpisodes = epMeta.usingFallback,
@@ -158,11 +192,7 @@ class AnimeDetailViewModel(
                     itemFlow.value = item
                     rateLimitNoticeFlow.value = res.rateLimitedRetryAfterSeconds
                     detailLoadingFlow.value = false
-                    if (episodesFlow.value.isEmpty()) {
-                        episodesFlow.value = buildFallbackEpisodes(item)
-                        usingFallbackEpisodesFlow.value = true
-                    }
-                    loadEpisodes(item = item, audioTrack = selectedAudioTrackFlow.value)
+                    loadSeasonsAndEpisodes(item = item, audioTrack = selectedAudioTrackFlow.value)
                 }
 
                 is AnimeServiceResult.Failure -> {
@@ -176,12 +206,51 @@ class AnimeDetailViewModel(
         }
     }
 
+    /**
+     * Switches the active season in-place, cancelling any prior in-flight season fetch so tapping
+     * Season 1 (or any season pill) immediately updates the selected pill and loads that season's
+     * real episodes cleanly.
+     */
+    fun selectSeason(seasonNumber: Int) {
+        if (seasonNumber <= 0) return
+        val item = itemFlow.value ?: return
+        seasonLoadJob?.cancel()
+        selectedSeasonNumberFlow.value = seasonNumber
+        val cached = episodesBySeasonCache[seasonNumber]
+        if (!cached.isNullOrEmpty()) {
+            episodesFlow.value = cached
+            episodesLoadingFlow.value = false
+            usingFallbackEpisodesFlow.value = false
+            return
+        }
+        episodesFlow.value = emptyList()
+        seasonLoadJob = viewModelScope.launch {
+            episodesLoadingFlow.value = true
+            val fetched = runCatching {
+                animeRepository.getAnimeSeasonEpisodes(
+                    tmdbId = hydratedTmdbId,
+                    imdbId = hydratedImdbId,
+                    anilistId = item.anilistId,
+                    seasonNumber = seasonNumber,
+                )
+            }.getOrDefault(emptyList())
+            // Ignore stale result if user already tapped another season while loading.
+            if (selectedSeasonNumberFlow.value != seasonNumber) return@launch
+            if (fetched.isNotEmpty()) {
+                episodesBySeasonCache[seasonNumber] = fetched
+                episodesFlow.value = fetched
+                usingFallbackEpisodesFlow.value = false
+            } else {
+                episodesFlow.value = emptyList()
+            }
+            episodesLoadingFlow.value = false
+        }
+    }
+
     fun selectAudioTrack(track: AnimeAudioTrack) {
         if (selectedAudioTrackFlow.value == track) return
         selectedAudioTrackFlow.value = track
         viewModelScope.launch { settingsStore?.saveAnimeAudioMode(track) }
-        val item = itemFlow.value ?: return
-        loadEpisodes(item = item, audioTrack = track)
     }
 
     fun toggleWatchlist() {
@@ -217,19 +286,32 @@ class AnimeDetailViewModel(
         }
         val audioTrack = selectedAudioTrackFlow.value
         val epTitle = episode.title.ifBlank { "Episode ${episode.number}" }
-        val label = "${item.title} — Ep ${episode.number}"
-        viewModelScope.launch {
+        val label = if (episode.seasonNumber != null && isUsingMultiSeasonLayoutFlow.value) {
+            "${item.title} — S${episode.seasonNumber} E${episode.number}"
+        } else {
+            "${item.title} — Ep ${episode.number}"
+        }
+        downloadResolveJob?.cancel()
+        downloadResolveJob = viewModelScope.launch {
             downloadSheetFlow.value = DownloadSheetUiState.Resolving(label)
-            when (
-                val res = animeRepository.getEpisodeStream(
+            val resolved = withTimeoutOrNull(DOWNLOAD_RESOLVE_TIMEOUT_MS) {
+                animeRepository.getEpisodeStream(
                     anilistId = item.anilistId,
                     episodeNumber = episode.number,
                     episodeId = episode.episodeId,
                     audioTrack = audioTrack,
                 )
-            ) {
+            }
+            when (resolved) {
+                null -> {
+                    downloadSheetFlow.value = DownloadSheetUiState.Error(
+                        title = label,
+                        message = OfflineDownloadRepository.TIMEOUT_STREAM_MESSAGE,
+                    )
+                }
+
                 is AnimeServiceResult.Success -> {
-                    if (!repo.isDownloadableStream(res.data.primaryUrl, label)) {
+                    if (!repo.isDownloadableStream(resolved.data.primaryUrl, label)) {
                         downloadSheetFlow.value = DownloadSheetUiState.Error(
                             title = label,
                             message = OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE,
@@ -237,7 +319,7 @@ class AnimeDetailViewModel(
                         return@launch
                     }
                     val options = repo.inspectAndBuildOptionsFromAnimeStream(
-                        stream = res.data,
+                        stream = resolved.data,
                         animeTitle = item.title,
                         episodeTitle = epTitle,
                         posterUrl = episode.thumbnailUrl ?: item.coverImageUrl ?: item.bannerImageUrl,
@@ -249,7 +331,7 @@ class AnimeDetailViewModel(
                 is AnimeServiceResult.Failure -> {
                     downloadSheetFlow.value = DownloadSheetUiState.Error(
                         title = label,
-                        message = OfflineDownloadRepository.NO_PLAYABLE_STREAMS_MESSAGE,
+                        message = formatAnimeFailureReason(resolved.reason),
                     )
                 }
             }
@@ -277,18 +359,58 @@ class AnimeDetailViewModel(
     }
 
     fun dismissDownloadSheet() {
+        downloadResolveJob?.cancel()
         downloadSheetFlow.value = DownloadSheetUiState.Hidden
     }
 
     fun retryLoadEpisodes() {
         val item = itemFlow.value ?: return
-        loadEpisodes(item = item, audioTrack = selectedAudioTrackFlow.value)
+        loadSeasonsAndEpisodes(item = item, audioTrack = selectedAudioTrackFlow.value)
     }
 
-    private fun loadEpisodes(item: AnimeItem, audioTrack: AnimeAudioTrack) {
+    private fun loadSeasonsAndEpisodes(item: AnimeItem, audioTrack: AnimeAudioTrack) {
         episodesJob?.cancel()
+        seasonLoadJob?.cancel()
         episodesJob = viewModelScope.launch {
             episodesLoadingFlow.value = true
+
+            // 1. Real multi-season + per-episode metadata (TMDB -> Cinemeta -> TVmaze -> IMDb GraphQL)
+            val hydratedSeasons = runCatching { animeRepository.getAnimeSeasons(item) }.getOrNull()
+            if (hydratedSeasons != null && hydratedSeasons.seasons.isNotEmpty()) {
+                hydratedImdbId = hydratedSeasons.imdbId
+                hydratedTmdbId = hydratedSeasons.tmdbId
+                episodesBySeasonCache.clear()
+                episodesBySeasonCache.putAll(hydratedSeasons.episodesBySeason)
+
+                val defaultSeason = hydratedSeasons.seasons.firstOrNull { it.seasonNumber == 1 }?.seasonNumber
+                    ?: hydratedSeasons.seasons.first().seasonNumber
+                seasonsFlow.value = hydratedSeasons.seasons
+                selectedSeasonNumberFlow.value = defaultSeason
+                isUsingMultiSeasonLayoutFlow.value = true
+
+                val initialEpisodes = episodesBySeasonCache[defaultSeason]
+                    ?: runCatching {
+                        animeRepository.getAnimeSeasonEpisodes(
+                            tmdbId = hydratedTmdbId,
+                            imdbId = hydratedImdbId,
+                            anilistId = item.anilistId,
+                            seasonNumber = defaultSeason,
+                        )
+                    }.getOrDefault(emptyList()).also { fetched ->
+                        if (fetched.isNotEmpty()) {
+                            episodesBySeasonCache[defaultSeason] = fetched
+                        }
+                    }
+
+                episodesFlow.value = initialEpisodes
+                usingFallbackEpisodesFlow.value = false
+                episodesLoadingFlow.value = false
+                return@launch
+            }
+
+            // 2. Real single-cour episode metadata (Jikan v4 -> Kitsu -> stream coordinator)
+            isUsingMultiSeasonLayoutFlow.value = false
+            seasonsFlow.value = emptyList()
             when (
                 val res = animeRepository.getEpisodes(
                     anilistId = item.anilistId,
@@ -299,7 +421,7 @@ class AnimeDetailViewModel(
             ) {
                 is AnimeServiceResult.Success -> {
                     if (res.data.isNotEmpty()) {
-                        episodesFlow.value = mergeWithExpectedEpisodeCount(item, res.data)
+                        episodesFlow.value = res.data.distinctBy { it.number }.sortedBy { it.number }
                         usingFallbackEpisodesFlow.value = false
                     } else {
                         val fallback = buildFallbackEpisodes(item)
@@ -326,47 +448,17 @@ class AnimeDetailViewModel(
         snackbarMessageFlow.value = null
     }
 
-    private fun mergeWithExpectedEpisodeCount(
-        item: AnimeItem,
-        liveEpisodes: List<AnimeEpisode>,
-    ): List<AnimeEpisode> {
-        val sortedLive = liveEpisodes.distinctBy { it.number }.sortedBy { it.number }
-        val expectedCount = resolveTotalEpisodeCount(item) ?: return sortedLive
-        val maxLive = sortedLive.maxOfOrNull { it.number } ?: 0
-        if (maxLive >= expectedCount) return sortedLive
-
-        val byNum = sortedLive.associateBy { it.number }.toMutableMap()
-        val anyHindi = sortedLive.any { it.hasHindiDub }
-        val anyDub = sortedLive.any { it.hasDub }
-        val prefix = sortedLive.firstOrNull()?.episodeId?.substringBeforeLast('-', "hianime")
-            ?.takeIf { it.isNotBlank() } ?: "hianime"
-        for (epNum in 1..expectedCount) {
-            if (!byNum.containsKey(epNum)) {
-                byNum[epNum] = AnimeEpisode(
-                    episodeId = "$prefix-$epNum",
-                    number = epNum,
-                    title = "Episode $epNum",
-                    thumbnailUrl = item.bannerImageUrl ?: item.coverImageUrl,
-                    hasSub = true,
-                    hasDub = anyDub,
-                    hasHindiDub = anyHindi,
-                )
-            }
-        }
-        return byNum.values.sortedBy { it.number }
-    }
-
     private fun buildFallbackEpisodes(item: AnimeItem): List<AnimeEpisode> {
         val count = resolveTotalEpisodeCount(item) ?: return emptyList()
         return (1..count).map { epNum ->
             AnimeEpisode(
-                episodeId = "hianime-$epNum",
+                episodeId = "ep:${item.anilistId}:1:$epNum",
                 number = epNum,
                 title = "Episode $epNum",
                 thumbnailUrl = item.bannerImageUrl ?: item.coverImageUrl,
                 hasSub = true,
-                hasDub = true,
-                hasHindiDub = item.hasHindiDub,
+                hasDub = false,
+                hasHindiDub = false,
             )
         }
     }
@@ -375,6 +467,21 @@ class AnimeDetailViewModel(
         item.episodeCount?.takeIf { it > 0 }
             ?: item.airedEpisodeCount?.takeIf { it > 0 }
 
+    private fun formatAnimeFailureReason(reason: AnimeErrorReason): String = when (reason) {
+        AnimeErrorReason.NETWORK_ERROR ->
+            "Network error while querying providers. Check your connection or Private DNS in Settings → Provider Health."
+        AnimeErrorReason.RATE_LIMITED ->
+            "Streaming providers are temporarily rate-limited. Please retry in a moment."
+        AnimeErrorReason.NON_HTTPS_BLOCKED ->
+            OfflineDownloadRepository.BLOCKED_STREAM_MESSAGE
+        AnimeErrorReason.PROVIDER_NOT_CONFIGURED ->
+            "No streaming providers are enabled. Check Settings → Advanced → Provider Health."
+        AnimeErrorReason.NOT_FOUND,
+        AnimeErrorReason.NO_PLAYABLE_STREAM,
+        AnimeErrorReason.INVALID_RESPONSE,
+        -> OfflineDownloadRepository.NO_PLAYABLE_STREAMS_MESSAGE
+    }
+
     private data class AnimeDetailMeta(
         val item: AnimeItem?,
         val loading: Boolean,
@@ -382,11 +489,20 @@ class AnimeDetailViewModel(
         val rateLimitSeconds: Int?,
     )
 
+    private data class AnimeSeasonMeta(
+        val seasons: List<TvSeasonSummary>,
+        val selectedSeasonNumber: Int,
+        val isUsingMultiSeasonLayout: Boolean,
+    )
+
     private data class AnimeEpisodesMeta(
         val episodes: List<AnimeEpisode>,
         val isLoading: Boolean,
         val usingFallback: Boolean,
         val audioTrack: AnimeAudioTrack,
+        val seasons: List<TvSeasonSummary>,
+        val selectedSeasonNumber: Int,
+        val isUsingMultiSeasonLayout: Boolean,
     )
 
     private data class AnimeUserMeta(
@@ -417,5 +533,9 @@ class AnimeDetailViewModel(
                 recommendationRepository = recommendationRepository,
                 settingsStore = settingsStore,
             ) as T
+    }
+
+    companion object {
+        private const val DOWNLOAD_RESOLVE_TIMEOUT_MS = 12_500L
     }
 }

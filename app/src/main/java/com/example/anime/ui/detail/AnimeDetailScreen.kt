@@ -237,7 +237,11 @@ fun AnimeDetailScreen(
                         }
                     }
 
-                    val seasonsCount = item.relatedSeasons.size.coerceAtLeast(1)
+                    val seasonsCount = if (state.isUsingMultiSeasonLayout) {
+                        state.seasons.size.coerceAtLeast(1)
+                    } else {
+                        item.relatedSeasons.size.coerceAtLeast(1)
+                    }
                     val runtimeOrSeasonsText = remember(item, seasonsCount) {
                         when {
                             seasonsCount > 1 -> "$seasonsCount Seasons"
@@ -248,51 +252,87 @@ fun AnimeDetailScreen(
                         }
                     }
 
-                    val hasAnyHindi = remember(item.hasHindiDub, state.episodes) {
-                        item.hasHindiDub || state.episodes.any { it.hasHindiDub }
-                    }
-
-                    val audioQualityBadges = remember(hasAnyHindi) {
+                    val audioQualityBadges = remember(item.format, item.status) {
                         buildList {
-                            add(if (hasAnyHindi) "Hindi + English + Japanese" else "English + Japanese")
-                            add("SUB / DUB")
-                            add("1080p")
+                            item.format?.replace('_', ' ')?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            if (item.status == com.example.anime.domain.model.AnimeStatus.RELEASING) {
+                                add("Airing")
+                            }
                         }
                     }
 
-                    val availabilitySummary = remember(seasonsCount, hasAnyHindi, item.episodeCount) {
-                        val seasonPart = if (seasonsCount > 1) "Seasons 1–$seasonsCount" else "Season 1"
-                        val langs = if (hasAnyHindi) "Hindi, English, Japanese" else "Japanese, English"
-                        "$seasonPart • $langs • 720p | 1080p"
+                    val availabilitySummary = remember(seasonsCount, item.episodeCount, item.airedEpisodeCount, item.status) {
+                        buildList {
+                            if (seasonsCount > 1) {
+                                add("Seasons 1–$seasonsCount")
+                            } else {
+                                val epTotal = item.episodeCount ?: item.airedEpisodeCount
+                                if (epTotal != null && epTotal > 0) add("$epTotal Episodes")
+                            }
+                            item.status?.apiValue?.replace('_', ' ')?.lowercase(Locale.US)
+                                ?.replaceFirstChar { it.uppercase() }
+                                ?.let { add(it) }
+                        }.joinToString(" • ")
                     }
 
                     val studioLine = remember(item.studio, item.format) {
                         item.studio?.takeIf { it.isNotBlank() }?.let { "Studio: $it" }
                     }
 
-                    val seasonPills = remember(item.relatedSeasons, item.anilistId) {
-                        if (item.relatedSeasons.size > 1) {
-                            item.relatedSeasons.map { season ->
-                                SeasonPillItem(
-                                    id = "anime_season_${season.anilistId}",
-                                    label = season.seasonLabel,
-                                    selected = season.anilistId == item.anilistId,
-                                    testTag = "anime_season_tab_${season.anilistId}",
+                    val seasonPills = remember(
+                        state.isUsingMultiSeasonLayout,
+                        state.seasons,
+                        state.selectedSeasonNumber,
+                        item.relatedSeasons,
+                        item.anilistId,
+                    ) {
+                        when {
+                            state.isUsingMultiSeasonLayout && state.seasons.isNotEmpty() -> {
+                                state.seasons.map { season ->
+                                    SeasonPillItem(
+                                        id = "multi_season_${season.seasonNumber}",
+                                        label = "Season ${season.seasonNumber}",
+                                        selected = season.seasonNumber == state.selectedSeasonNumber,
+                                        testTag = "anime_season_tab_${season.seasonNumber}",
+                                    )
+                                }
+                            }
+                            item.relatedSeasons.size > 1 -> {
+                                item.relatedSeasons.map { season ->
+                                    SeasonPillItem(
+                                        id = "anime_season_${season.anilistId}",
+                                        label = season.seasonLabel,
+                                        selected = season.anilistId == item.anilistId,
+                                        testTag = "anime_season_tab_${season.anilistId}",
+                                    )
+                                }
+                            }
+                            else -> {
+                                listOf(
+                                    SeasonPillItem(
+                                        id = "multi_season_1",
+                                        label = "Season 1",
+                                        selected = true,
+                                        testTag = "anime_season_tab_1",
+                                    ),
                                 )
                             }
-                        } else {
-                            listOf(
-                                SeasonPillItem(
-                                    id = "anime_season_${item.anilistId}",
-                                    label = "Season 1",
-                                    selected = true,
-                                    testTag = "anime_season_tab_${item.anilistId}",
-                                ),
-                            )
                         }
                     }
-                    val activeSeasonLabel = remember(item.relatedSeasons, item.anilistId) {
-                        item.relatedSeasons.firstOrNull { it.anilistId == item.anilistId }?.seasonLabel ?: "Season 1"
+                    val activeSeasonLabel = remember(
+                        state.isUsingMultiSeasonLayout,
+                        state.seasons,
+                        state.selectedSeasonNumber,
+                        item.relatedSeasons,
+                        item.anilistId,
+                    ) {
+                        if (state.isUsingMultiSeasonLayout) {
+                            state.seasons.firstOrNull { it.seasonNumber == state.selectedSeasonNumber }?.name
+                                ?.takeIf { it.isNotBlank() }
+                                ?: "Season ${state.selectedSeasonNumber}"
+                        } else {
+                            item.relatedSeasons.firstOrNull { it.anilistId == item.anilistId }?.seasonLabel ?: "Season 1"
+                        }
                     }
 
                     val episodePages = remember(state.episodes) {
@@ -303,7 +343,7 @@ fun AnimeDetailScreen(
                             state.episodes.chunked(pageSize)
                         }
                     }
-                    var selectedPageIndex by remember(state.episodes.size, state.selectedAudioTrack) {
+                    var selectedPageIndex by remember(state.selectedSeasonNumber, state.episodes.size) {
                         mutableIntStateOf(0)
                     }
                     val safePageIndex = selectedPageIndex.coerceIn(0, (episodePages.size - 1).coerceAtLeast(0))
@@ -428,7 +468,7 @@ fun AnimeDetailScreen(
                             )
                         }
 
-                        // 5. Season Selector Pills + Episodes Header + SUB/DUB/Hindi Toggle + Range Tabs
+                        // 5. Season Selector Pills + Episodes Header + Optional 100-Episode Range Tabs
                         item(key = "anime_episodes_section") {
                             AnimeSeasonsAndEpisodesHeader(
                                 seasonPills = seasonPills,
@@ -436,24 +476,29 @@ fun AnimeDetailScreen(
                                 totalEpisodeCount = state.episodes.size,
                                 episodePages = episodePages,
                                 selectedPageIndex = safePageIndex,
-                                selectedAudioTrack = state.selectedAudioTrack,
                                 isLoadingEpisodes = state.isLoadingEpisodes,
                                 onSelectSeason = { pill ->
-                                    val targetId = pill.id.removePrefix("anime_season_").toIntOrNull()
-                                    if (targetId != null && targetId != item.anilistId) {
-                                        onSelectSeason(targetId)
+                                    if (pill.id.startsWith("multi_season_")) {
+                                        val seasonNum = pill.id.removePrefix("multi_season_").toIntOrNull()
+                                        if (seasonNum != null) {
+                                            viewModel.selectSeason(seasonNum)
+                                        }
+                                    } else {
+                                        val targetId = pill.id.removePrefix("anime_season_").toIntOrNull()
+                                        if (targetId != null && targetId != item.anilistId) {
+                                            onSelectSeason(targetId)
+                                        }
                                     }
                                 },
-                                onSelectAudioTrack = { viewModel.selectAudioTrack(it) },
                                 onSelectPage = { selectedPageIndex = it },
                             )
                         }
 
-                        // Rich 16:9 Episode Cards
+                        // Rich 16:9 Episode Cards (real metadata only — no fake quality/dub badges or repeated synopsis)
                         if (visibleEpisodes.isNotEmpty()) {
                             items(
                                 items = visibleEpisodes,
-                                key = { ep -> "ep_${state.selectedAudioTrack.name}_${ep.number}_${ep.episodeId}" },
+                                key = { ep -> "ep_s${state.selectedSeasonNumber}_${ep.number}_${ep.episodeId}" },
                             ) { episode ->
                                 val progress = state.episodeProgress[episode.number]
                                 val dlItem = downloadsByEpisode[episode.number]
@@ -473,13 +518,11 @@ fun AnimeDetailScreen(
                                 } else {
                                     0f
                                 }
-                                val durationMin = item.durationMinutes ?: 24
-                                val durationBadge = "${durationMin}m • 1080p"
+                                val durationMin = episode.runtimeMinutes?.takeIf { it > 0 }
+                                    ?: item.durationMinutes?.takeIf { it > 0 }
+                                val durationBadge = durationMin?.let { "${it}m" }.orEmpty()
                                 val bottomMeta = buildList {
-                                    add("1080p")
-                                    if (episode.hasHindiDub || item.hasHindiDub) add("Hindi Dub")
-                                    if (episode.hasDub) add("English")
-                                    add("Japanese")
+                                    episode.airDate?.takeIf { it.isNotBlank() }?.let { add(it) }
                                     if (episode.isFiller) add("Filler")
                                     if (hasPartialProgress && progress != null && progress.durationMs > 0L) {
                                         val minsLeft = PlaybackProgressCtaHelper.remainingMinutes(
@@ -490,14 +533,7 @@ fun AnimeDetailScreen(
                                     }
                                 }.joinToString(" • ")
 
-                                val epDesc = remember(episode, item.synopsis) {
-                                    if (episode.isFiller) {
-                                        "Filler episode • Watch in ${state.selectedAudioTrack.displayLabel}."
-                                    } else {
-                                        item.synopsis.takeIf { it.isNotBlank() }
-                                            ?: "Stream Episode ${episode.number} in HD (${state.selectedAudioTrack.displayLabel})."
-                                    }
-                                }
+                                val epDesc = episode.overview.trim()
 
                                 Box(modifier = Modifier.padding(horizontal = 18.dp)) {
                                     RichEpisodeCard(
@@ -605,10 +641,8 @@ private fun AnimeSeasonsAndEpisodesHeader(
     totalEpisodeCount: Int,
     episodePages: List<List<AnimeEpisode>>,
     selectedPageIndex: Int,
-    selectedAudioTrack: AnimeAudioTrack,
     isLoadingEpisodes: Boolean,
     onSelectSeason: (SeasonPillItem) -> Unit,
-    onSelectAudioTrack: (AnimeAudioTrack) -> Unit,
     onSelectPage: (Int) -> Unit,
 ) {
     Column(
@@ -624,7 +658,7 @@ private fun AnimeSeasonsAndEpisodesHeader(
             modifier = Modifier.testTag("anime_season_selector_section"),
         )
 
-        // Episodes Season X header on left + compact SUB / DUB / Hindi toggle on right
+        // Episodes header (clean, no fabricated SUB / DUB / Hindi toggle)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -634,9 +668,9 @@ private fun AnimeSeasonsAndEpisodesHeader(
         ) {
             Text(
                 text = if (totalEpisodeCount > 0) {
-                    "Episodes $activeSeasonLabel ($totalEpisodeCount)"
+                    "Episodes • $activeSeasonLabel ($totalEpisodeCount)"
                 } else {
-                    "Episodes $activeSeasonLabel"
+                    "Episodes • $activeSeasonLabel"
                 },
                 style = MaterialTheme.typography.titleMedium.copy(
                     fontWeight = FontWeight.Bold,
@@ -647,37 +681,6 @@ private fun AnimeSeasonsAndEpisodesHeader(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-
-            Spacer(modifier = Modifier.width(8.dp))
-
-            // Compact SUB / DUB / Hindi segmented toggle
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(DetailsPillSurface)
-                    .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(999.dp))
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                AnimeCompactAudioPill(
-                    label = stringResource(R.string.anime_audio_sub),
-                    selected = selectedAudioTrack == AnimeAudioTrack.SUB,
-                    onClick = { onSelectAudioTrack(AnimeAudioTrack.SUB) },
-                    modifier = Modifier.testTag("anime_audio_sub"),
-                )
-                AnimeCompactAudioPill(
-                    label = stringResource(R.string.anime_audio_dub),
-                    selected = selectedAudioTrack == AnimeAudioTrack.DUB,
-                    onClick = { onSelectAudioTrack(AnimeAudioTrack.DUB) },
-                    modifier = Modifier.testTag("anime_audio_dub"),
-                )
-                AnimeCompactAudioPill(
-                    label = "Hindi",
-                    selected = selectedAudioTrack == AnimeAudioTrack.HINDI,
-                    onClick = { onSelectAudioTrack(AnimeAudioTrack.HINDI) },
-                    modifier = Modifier.testTag("anime_audio_hindi"),
-                )
-            }
         }
 
         if (isLoadingEpisodes) {
@@ -692,7 +695,7 @@ private fun AnimeSeasonsAndEpisodesHeader(
             )
         }
 
-        // Fast range tabs for 100+ episode series (1-100, 101-200, etc.)
+        // Fast range tabs ONLY when a single season/list exceeds 100 episodes
         if (episodePages.size > 1) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 18.dp),
@@ -710,40 +713,6 @@ private fun AnimeSeasonsAndEpisodesHeader(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun AnimeCompactAudioPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val shape = RoundedCornerShape(999.dp)
-    Box(
-        modifier = modifier
-            .defaultMinSize(minWidth = 44.dp, minHeight = 36.dp)
-            .clip(shape)
-            .then(
-                if (selected) {
-                    Modifier.background(DetailsPurplePinkGradient)
-                } else {
-                    Modifier.background(Color.Transparent)
-                },
-            )
-            .clickable(role = Role.RadioButton, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            ),
-            color = if (selected) Color.White else DetailsSecondaryText,
-            maxLines = 1,
-        )
     }
 }
 

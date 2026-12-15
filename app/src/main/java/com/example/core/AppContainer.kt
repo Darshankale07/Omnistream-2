@@ -398,6 +398,11 @@ class AppContainer(context: Context) {
         moshi = networkModule.moshi,
         cinemetaRepository = cinemetaRepository,
         tvMazeApi = networkModule.tvMazeApi,
+        tmdbApi = networkModule.tmdbApi,
+        isTmdbConfigured = {
+            !settingsStore.getTmdbApiKey().isNullOrBlank() ||
+                remoteProviderConfigRepository.getTmdbProxyBaseUrl().isNotBlank()
+        },
     )
 
     val progressiveSearchEngine: ProgressiveSearchEngine = ProgressiveSearchEngine.createDefault(

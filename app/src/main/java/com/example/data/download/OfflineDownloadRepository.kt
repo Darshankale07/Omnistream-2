@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Repository coordinating offline downloads in Room and Media3 [OmniDownloadEngine].
@@ -76,12 +77,16 @@ class OfflineDownloadRepository(
             season = season,
             episode = episode,
         )
-        val inspected = trackInspector?.inspectAdaptiveManifest(
-            streamUrl = playback.streamUrl,
-            mimeType = playback.mimeType,
-            headers = playback.effectiveHeadersMap(),
-            expectedDurationSeconds = playback.durationSeconds,
-        ) ?: return base
+        val inspected = withTimeoutOrNull(TRACK_INSPECT_TIMEOUT_MS) {
+            runCatching {
+                trackInspector?.inspectAdaptiveManifest(
+                    streamUrl = playback.streamUrl,
+                    mimeType = playback.mimeType,
+                    headers = playback.effectiveHeadersMap(),
+                    expectedDurationSeconds = playback.durationSeconds,
+                )
+            }.getOrNull()
+        } ?: return base
 
         return mergeInspectedTracks(base, inspected)
     }
@@ -100,12 +105,20 @@ class OfflineDownloadRepository(
             posterUrl = posterUrl,
             audioTrack = audioTrack,
         )
-        val inspected = trackInspector?.inspectAdaptiveManifest(
-            streamUrl = stream.primaryUrl,
-            mimeType = "application/x-mpegURL",
-            headers = stream.headers.toRequestProperties(),
-            expectedDurationSeconds = 1_440L,
-        ) ?: return base
+        val inspected = withTimeoutOrNull(TRACK_INSPECT_TIMEOUT_MS) {
+            runCatching {
+                trackInspector?.inspectAdaptiveManifest(
+                    streamUrl = stream.primaryUrl,
+                    mimeType = if (stream.primaryUrl.contains(".m3u8", ignoreCase = true)) {
+                        "application/x-mpegURL"
+                    } else {
+                        "video/mp4"
+                    },
+                    headers = stream.requestHeaders.ifEmpty { stream.headers.toRequestProperties() },
+                    expectedDurationSeconds = 1_440L,
+                )
+            }.getOrNull()
+        } ?: return base
 
         return mergeInspectedTracks(base, inspected)
     }
@@ -261,13 +274,14 @@ class OfflineDownloadRepository(
     }
 
     companion object {
-        const val BLOCKED_STREAM_MESSAGE = "This stream cannot be saved offline. Try another quality."
+        const val BLOCKED_STREAM_MESSAGE = "This stream cannot be saved offline. Try another source."
         const val NO_PLAYABLE_STREAMS_MESSAGE = "No playable streams found from active sources."
+        const val TIMEOUT_STREAM_MESSAGE = "Stream resolution timed out after 12s — no active source responded."
+        private const val TRACK_INSPECT_TIMEOUT_MS = 3_500L
 
         /**
-         * Builds clean [DownloadPickerOptions] for Movies and TV Series from a [ResolvedPlayback],
-         * offering standard `1080p`, `720p`, `480p (Data Saver)` tiers plus Hindi-first audio tracks
-         * (including standalone `hindi.aac` audio URLs when present).
+         * Builds honest [DownloadPickerOptions] for Movies and TV Series from a [ResolvedPlayback],
+         * only listing quality tiers and audio tracks actually reported by the resolved stream.
          */
         fun buildOptionsFromPlayback(
             playback: ResolvedPlayback,
@@ -302,26 +316,11 @@ class OfflineDownloadRepository(
             } else {
                 listOf(
                     DownloadQualityChoice(
-                        id = "q_1080p",
-                        label = "1080p",
+                        id = "q_auto",
+                        label = "Auto (Original)",
                         streamUrl = playback.streamUrl,
                         mimeType = playback.mimeType,
-                        resolutionHeight = 1080,
-                    ),
-                    DownloadQualityChoice(
-                        id = "q_720p",
-                        label = "720p",
-                        streamUrl = playback.streamUrl,
-                        mimeType = playback.mimeType,
-                        resolutionHeight = 720,
-                    ),
-                    DownloadQualityChoice(
-                        id = "q_480p",
-                        label = "480p (Data Saver)",
-                        streamUrl = playback.streamUrl,
-                        mimeType = playback.mimeType,
-                        isDataSaver = true,
-                        resolutionHeight = 480,
+                        resolutionHeight = null,
                     ),
                 )
             }
@@ -432,7 +431,13 @@ class OfflineDownloadRepository(
         ): DownloadPickerOptions {
             val qualities = if (stream.sources.isNotEmpty()) {
                 stream.sources.mapIndexed { idx, src ->
-                    val label = src.quality.takeIf { it.isNotBlank() } ?: "720p"
+                    val rawQuality = src.quality.trim()
+                    val label = when {
+                        rawQuality.isBlank() ||
+                            rawQuality.equals("auto", ignoreCase = true) ||
+                            rawQuality.equals("default", ignoreCase = true) -> "Auto (Original)"
+                        else -> rawQuality
+                    }
                     val isSaver = label.contains("480", ignoreCase = true) ||
                         label.contains("360", ignoreCase = true)
                     DownloadQualityChoice(
@@ -450,26 +455,15 @@ class OfflineDownloadRepository(
             } else {
                 listOf(
                     DownloadQualityChoice(
-                        id = "anime_1080p",
-                        label = "1080p",
+                        id = "anime_auto",
+                        label = "Auto (Original)",
                         streamUrl = stream.primaryUrl,
-                        mimeType = "application/x-mpegURL",
-                        resolutionHeight = 1080,
-                    ),
-                    DownloadQualityChoice(
-                        id = "anime_720p",
-                        label = "720p",
-                        streamUrl = stream.primaryUrl,
-                        mimeType = "application/x-mpegURL",
-                        resolutionHeight = 720,
-                    ),
-                    DownloadQualityChoice(
-                        id = "anime_480p",
-                        label = "480p (Data Saver)",
-                        streamUrl = stream.primaryUrl,
-                        mimeType = "application/x-mpegURL",
-                        isDataSaver = true,
-                        resolutionHeight = 480,
+                        mimeType = if (stream.primaryUrl.contains(".m3u8", ignoreCase = true)) {
+                            "application/x-mpegURL"
+                        } else {
+                            "video/mp4"
+                        },
+                        resolutionHeight = null,
                     ),
                 )
             }
@@ -493,35 +487,78 @@ class OfflineDownloadRepository(
                             label = if (isHindi) "Hindi" else label,
                             languageCode = if (isHindi) "hi" else null,
                             streamUrl = stream.primaryUrl,
-                            mimeType = "application/x-mpegURL",
+                            mimeType = if (stream.primaryUrl.contains(".m3u8", ignoreCase = true)) {
+                                "application/x-mpegURL"
+                            } else {
+                                "video/mp4"
+                            },
                             headers = stream.headers,
                             standaloneAudioUrl = stream.standaloneAudioUrl,
                             isHindi = isHindi,
                         ),
                     )
                 }
-                val isPrimaryHindi = audioTrack == AnimeAudioTrack.HINDI ||
-                    stream.audioLanguages.any { it.contains("hindi", ignoreCase = true) }
-                val primaryLabel = when {
-                    isPrimaryHindi -> "Hindi"
-                    audioTrack == AnimeAudioTrack.DUB -> "English Dub"
-                    else -> "Japanese Sub"
+                stream.availableAudioVariants.forEach { variant ->
+                    val isHindi = variant.languageCode.equals("hi", ignoreCase = true) ||
+                        variant.label.contains("hindi", ignoreCase = true)
+                    if (none { it.label.equals(variant.label, ignoreCase = true) }) {
+                        add(
+                            DownloadAudioChoice(
+                                id = variant.id,
+                                label = variant.label,
+                                languageCode = variant.languageCode,
+                                streamUrl = variant.streamUrl,
+                                mimeType = if (variant.streamUrl.contains(".m3u8", ignoreCase = true)) {
+                                    "application/x-mpegURL"
+                                } else {
+                                    "video/mp4"
+                                },
+                                headers = variant.headers,
+                                isHindi = isHindi,
+                            ),
+                        )
+                    }
                 }
-                val primaryCode = when {
-                    isPrimaryHindi -> "hi"
-                    audioTrack == AnimeAudioTrack.DUB -> "en"
-                    else -> "ja"
+                if (isEmpty() && stream.audioLanguages.isNotEmpty()) {
+                    stream.audioLanguages.forEachIndexed { idx, lang ->
+                        val isHindi = lang.contains("hindi", ignoreCase = true) ||
+                            lang.contains("dual", ignoreCase = true)
+                        add(
+                            DownloadAudioChoice(
+                                id = "anime_lang_${idx}_${lang.lowercase()}",
+                                label = lang,
+                                languageCode = when {
+                                    isHindi -> "hi"
+                                    lang.contains("english", ignoreCase = true) -> "en"
+                                    lang.contains("japanese", ignoreCase = true) -> "ja"
+                                    else -> null
+                                },
+                                streamUrl = stream.primaryUrl,
+                                mimeType = if (stream.primaryUrl.contains(".m3u8", ignoreCase = true)) {
+                                    "application/x-mpegURL"
+                                } else {
+                                    "video/mp4"
+                                },
+                                headers = stream.headers,
+                                isHindi = isHindi,
+                            ),
+                        )
+                    }
                 }
-                if (none { it.label.equals(primaryLabel, ignoreCase = true) }) {
+                if (isEmpty()) {
                     add(
                         DownloadAudioChoice(
-                            id = audioTrack.name,
-                            label = primaryLabel,
-                            languageCode = primaryCode,
+                            id = "anime_original",
+                            label = "Original Audio",
+                            languageCode = null,
                             streamUrl = stream.primaryUrl,
-                            mimeType = "application/x-mpegURL",
+                            mimeType = if (stream.primaryUrl.contains(".m3u8", ignoreCase = true)) {
+                                "application/x-mpegURL"
+                            } else {
+                                "video/mp4"
+                            },
                             headers = stream.headers,
-                            isHindi = isPrimaryHindi,
+                            isHindi = false,
                         ),
                     )
                 }
@@ -540,7 +577,7 @@ class OfflineDownloadRepository(
                 qualities = qualities,
                 audioChoices = audioChoices,
                 defaultHeaders = stream.headers,
-                customHeaders = stream.headers.toRequestProperties(),
+                customHeaders = stream.requestHeaders.ifEmpty { stream.headers.toRequestProperties() },
                 subtitles = subs,
             )
         }
