@@ -1076,7 +1076,7 @@ private fun StreamResolutionProviderRow(row: ProviderStreamResolutionRow) {
             overflow = TextOverflow.Ellipsis,
         )
         val snippet = row.errorDetailSnippet?.takeIf { it.isNotBlank() && it != row.oneLineReason }
-        if (snippet != null) {
+        if (snippet != null && !snippet.startsWith("console:", ignoreCase = true)) {
             Text(
                 text = snippet,
                 style = MaterialTheme.typography.labelSmall,
@@ -1084,6 +1084,17 @@ private fun StreamResolutionProviderRow(row: ProviderStreamResolutionRow) {
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (row.verifiedPlayableCount == 0 && row.consoleLogs.isNotEmpty()) {
+            row.consoleLogs.takeLast(3).forEach { logLine ->
+                Text(
+                    text = "console: $logLine",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

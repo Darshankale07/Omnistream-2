@@ -1045,7 +1045,7 @@ class PlayerViewModel(
                 val friendly = when (result.reason) {
                     PlaybackErrorReason.DURATION_MISMATCH -> FriendlyError.DURATION_MISMATCH
                     PlaybackErrorReason.NON_HTTPS_STREAM -> FriendlyError.STREAM_NOT_HTTPS
-                    PlaybackErrorReason.NETWORK_ERROR -> FriendlyError.NETWORK
+                    PlaybackErrorReason.NETWORK_ERROR -> FriendlyError.STREAM_UNVERIFIED
                     else -> FriendlyError.STREAM_UNVERIFIED
                 }
                 handleUnavailableDirectStream(
@@ -1080,6 +1080,11 @@ class PlayerViewModel(
         defaultError: FriendlyError,
     ) {
         val offline = !isNetworkAvailableProvider()
+        val effectiveError = when {
+            offline -> FriendlyError.NETWORK
+            defaultError == FriendlyError.NETWORK -> FriendlyError.STREAM_UNVERIFIED
+            else -> defaultError
+        }
         _playerFlow.value?.pause()
 
         _uiState.update {
@@ -1095,7 +1100,7 @@ class PlayerViewModel(
                 fallbackTrailerYoutubeId = null,
                 embedWebUrl = null,
                 isOfflineError = offline,
-                error = if (offline) FriendlyError.NETWORK else defaultError,
+                error = effectiveError,
             )
         }
         refreshServerStatuses()
@@ -3912,7 +3917,8 @@ class PlayerViewModel(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     val network = cm.activeNetwork ?: return false
                     val caps = cm.getNetworkCapabilities(network) ?: return false
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 } else {
                     cm.activeNetworkInfo?.isConnected == true
                 }

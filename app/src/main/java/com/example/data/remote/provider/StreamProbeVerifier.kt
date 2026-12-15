@@ -376,14 +376,16 @@ sealed interface StreamProbeResult {
         val httpStatus: Int? = null,
         val errorBodySnippet: String? = null,
         val isHtmlErrorPage: Boolean = false,
+        val isJsonOrErrorPayload: Boolean = false,
     ) : StreamProbeResult {
         /**
          * Some streaming CDNs (e.g. DesiFlix / protected HLS proxies) return HTTP 403 to lightweight
          * pre-probe requests while still playing cleanly in ExoPlayer with full session headers.
-         * Keep non-HTML 403 rejections eligible for soft-fallback when 0 strictly verified streams pass.
+         * Keep non-HTML, non-JSON/error 403 rejections eligible for soft-fallback when 0 strictly
+         * verified streams pass.
          */
         val isSoftFallback403Eligible: Boolean
-            get() = httpStatus == 403 && !isHtmlErrorPage
+            get() = httpStatus == 403 && !isHtmlErrorPage && !isJsonOrErrorPayload
     }
 }
 
@@ -770,6 +772,7 @@ class HttpStreamProbeVerifier(
             .trim()
             .take(MAX_ERROR_SNIPPET_CHARS)
             .ifBlank { null }
+        val trimmedBody = rawBody.trimStart()
         val lowerBody = rawBody.lowercase()
         val isHtmlPage = contentType.startsWith("text/html") ||
             contentType.startsWith("application/xhtml") ||
@@ -779,16 +782,22 @@ class HttpStreamProbeVerifier(
             lowerBody.contains("just a moment") ||
             lowerBody.contains("cf-challenge") ||
             lowerBody.contains("captcha")
-        val reason = if (response.code == 403 && isHtmlPage) {
-            "HTTP 403 (HTML/login challenge page)"
-        } else {
-            "HTTP ${response.code}"
+        val isJsonOrErrorPayload = contentType.startsWith("application/json") ||
+            trimmedBody.startsWith("{") ||
+            lowerBody.contains("invalid or expired") ||
+            lowerBody.contains("\"error\"") ||
+            lowerBody.contains("error")
+        val reason = when {
+            response.code == 403 && isHtmlPage -> "HTTP 403 (HTML/login challenge page)"
+            response.code == 403 && isJsonOrErrorPayload -> "HTTP 403 (JSON/error payload)"
+            else -> "HTTP ${response.code}"
         }
         return StreamProbeResult.Rejected(
             reason = reason,
             httpStatus = response.code,
             errorBodySnippet = normalizedSnippet,
             isHtmlErrorPage = isHtmlPage,
+            isJsonOrErrorPayload = isJsonOrErrorPayload,
         )
     }
 

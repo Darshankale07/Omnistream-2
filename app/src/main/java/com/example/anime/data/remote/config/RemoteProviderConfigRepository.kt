@@ -1745,10 +1745,10 @@ class RemoteProviderConfigRepository(
                 priority = 1,
             ),
             ResolvedProviderEndpoint(
-                id = "hindi_nuvio",
+                id = "all_in_one_nuvio",
                 type = "js_plugin_repo",
-                baseUrl = "https://raw.githubusercontent.com/D3adlyRocket/Hindi-Nuvio/refs/heads/main/manifest.json",
-                name = "Hindi-Nuvio (Nuvio JS)",
+                baseUrl = "https://raw.githubusercontent.com/NuvioPlugin/All-in-One-Nuvio/refs/heads/main/manifest.json",
+                name = "All-in-One Nuvio (Nuvio JS)",
                 priority = 2,
             ),
         )

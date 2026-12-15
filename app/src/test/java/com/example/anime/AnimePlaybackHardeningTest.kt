@@ -86,7 +86,7 @@ class AnimePlaybackHardeningTest {
     @Test
     fun `anivexa routes parse multi-provider episodes failover across upstream providers and propagate headers and English subtitles`() =
         runTest {
-            val requestedUrls = mutableListOf<String>()
+            val requestedUrls = CopyOnWriteArrayList<String>()
 
             val episodesJson = """
                 {
@@ -370,7 +370,7 @@ class AnimePlaybackHardeningTest {
     @Test
     fun `miruro fallback resolves GET episodes anilistId and strictly matches exact episodeNumber without silent mismatch`() =
         runTest {
-            val requestedUrls = mutableListOf<String>()
+            val requestedUrls = CopyOnWriteArrayList<String>()
             val episodesJson = """
                 {
                   "providers": {

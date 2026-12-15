@@ -577,44 +577,96 @@ class FallbackAnimeStreamCoordinator(
                 )
         }
 
-        // Verify primary + up to 2 alternate source URLs concurrently
+        // Gather all non-blocked source URLs, pre-sort by audio/quality, probe in parallel batches of 6,
+        // and stop early as soon as 3 verified playable streams pass.
         val headersMap = resolved.headers.toRequestProperties()
-        val candidates = buildList {
-            add(safePrimary to (resolved.sources.firstOrNull { it.url == resolved.primaryUrl }?.quality ?: "Auto"))
-            resolved.sources.forEach { src ->
-                val safe = UrlSecurity.sanitizeHttpsUrlOrNull(src.url) ?: return@forEach
-                if (safe != safePrimary && !StreamContentFilter.isBlockedAddonHost(safe) && none { it.first == safe } && size < 3) {
-                    add(safe to src.quality)
-                }
+        data class AnimeProbeCandidate(
+            val url: String,
+            val quality: String,
+            val resolutionHeight: Int,
+            val audioPriority: Int,
+            val order: Int,
+        )
+
+        fun animeCandidateAudioScore(quality: String): Int {
+            val lower = quality.lowercase()
+            return when (audioTrack) {
+                AnimeAudioTrack.HINDI -> if (lower.contains("hindi") || lower.contains("dual") || lower.contains("multi")) 10 else 0
+                AnimeAudioTrack.DUB -> if (lower.contains("dub") || lower.contains("eng")) 10 else 0
+                AnimeAudioTrack.SUB -> if (lower.contains("sub") || lower.contains("jpn") || lower.contains("japanese")) 10 else 0
             }
         }
 
-        val probeResults = coroutineScope {
-            candidates.map { (url, quality) ->
-                async(Dispatchers.IO) {
-                    Triple(
-                        url,
-                        quality,
-                        verifier.verify(
-                            streamUrl = url,
-                            headers = headersMap,
-                            expectedDurationSeconds = DEFAULT_ANIME_EPISODE_DURATION_SEC,
-                            isLive = false,
+        fun parseAnimeHeight(label: String): Int =
+            Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE).find(label)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ?: if (label.contains("4k", ignoreCase = true) || label.contains("uhd", ignoreCase = true)) 2160 else 0
+
+        val primaryQuality = resolved.sources.firstOrNull { it.url == resolved.primaryUrl }?.quality ?: "Auto"
+        val candidates = buildList {
+            var order = 0
+            add(
+                AnimeProbeCandidate(
+                    url = safePrimary,
+                    quality = primaryQuality,
+                    resolutionHeight = parseAnimeHeight(primaryQuality),
+                    audioPriority = animeCandidateAudioScore(primaryQuality),
+                    order = order++,
+                ),
+            )
+            resolved.sources.forEach { src ->
+                val safe = UrlSecurity.sanitizeHttpsUrlOrNull(src.url) ?: return@forEach
+                if (safe != safePrimary && !StreamContentFilter.isBlockedAddonHost(safe) && none { it.url == safe }) {
+                    add(
+                        AnimeProbeCandidate(
+                            url = safe,
+                            quality = src.quality,
+                            resolutionHeight = parseAnimeHeight(src.quality),
+                            audioPriority = animeCandidateAudioScore(src.quality),
+                            order = order++,
                         ),
                     )
                 }
-            }.awaitAll()
-        }
+            }
+        }.sortedWith(
+            compareByDescending<AnimeProbeCandidate> { it.audioPriority }
+                .thenByDescending { it.resolutionHeight }
+                .thenBy { it.order },
+        )
 
-        val verifiedSources = probeResults.mapNotNull { (url, quality, res) ->
-            when (res) {
-                is StreamProbeResult.Verified -> Triple(url, quality, res)
-                is StreamProbeResult.Rejected -> {
-                    AppLogger.d("StreamCoordinator", "Rejected anime stream $url (${provider.providerId}): ${res.reason}")
-                    null
+        val probeResults = mutableListOf<Triple<String, String, StreamProbeResult>>()
+        val verifiedAccumulator = mutableListOf<Triple<String, String, StreamProbeResult.Verified>>()
+
+        for (batch in candidates.chunked(ANIME_PROBE_BATCH_SIZE)) {
+            if (verifiedAccumulator.size >= ANIME_EARLY_STOP_VERIFIED_COUNT) break
+            val batchResults = coroutineScope {
+                batch.map { cand ->
+                    async(Dispatchers.IO) {
+                        Triple(
+                            cand.url,
+                            cand.quality,
+                            verifier.verify(
+                                streamUrl = cand.url,
+                                headers = headersMap,
+                                expectedDurationSeconds = DEFAULT_ANIME_EPISODE_DURATION_SEC,
+                                isLive = false,
+                            ),
+                        )
+                    }
+                }.awaitAll()
+            }
+            probeResults += batchResults
+            batchResults.forEach { (url, quality, res) ->
+                when (res) {
+                    is StreamProbeResult.Verified -> verifiedAccumulator += Triple(url, quality, res)
+                    is StreamProbeResult.Rejected -> {
+                        AppLogger.d("StreamCoordinator", "Rejected anime stream $url (${provider.providerId}): ${res.reason}")
+                    }
                 }
             }
-        }.sortedBy { it.third.latencyMs }
+            if (verifiedAccumulator.size >= ANIME_EARLY_STOP_VERIFIED_COUNT) break
+        }
+
+        val verifiedSources = verifiedAccumulator.sortedBy { it.third.latencyMs }
 
         if (verifiedSources.isEmpty()) {
             val soft403Sources = probeResults.mapNotNull { (url, quality, res) ->
@@ -817,6 +869,8 @@ class FallbackAnimeStreamCoordinator(
         const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 15_000L
         const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
+        const val ANIME_PROBE_BATCH_SIZE: Int = 6
+        const val ANIME_EARLY_STOP_VERIFIED_COUNT: Int = 3
         private const val PROGRESSIVE_WIN_GRACE_MS: Long = 350L
         private const val DEFAULT_ANIME_EPISODE_DURATION_SEC: Long = 1_440L
     }

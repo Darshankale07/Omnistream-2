@@ -125,12 +125,24 @@ class JsPluginRepository(
             val repoStatuses = mutableListOf<JsPluginRepoStatus>()
             val allPlugins = mutableListOf<LoadedJsPluginInfo>()
             val seenScriptUrls = HashSet<String>()
+            val seenPluginIds = HashSet<String>()
+            val seenPluginNames = HashSet<String>()
 
             results.forEach { (status, manifest) ->
                 val manifestPlugins = manifest?.plugins.orEmpty()
                 var enabledCount = 0
                 manifestPlugins.forEach { desc ->
-                    if (!seenScriptUrls.add(desc.scriptUrl)) return@forEach
+                    val idKey = desc.normalizedIdKey()
+                    val nameKey = desc.normalizedNameKey()
+                    if (desc.scriptUrl in seenScriptUrls ||
+                        (idKey.isNotEmpty() && idKey in seenPluginIds) ||
+                        (nameKey.isNotEmpty() && nameKey in seenPluginNames)
+                    ) {
+                        return@forEach
+                    }
+                    seenScriptUrls.add(desc.scriptUrl)
+                    if (idKey.isNotEmpty()) seenPluginIds.add(idKey)
+                    if (nameKey.isNotEmpty()) seenPluginNames.add(nameKey)
                     val enabledByUser = !isPluginDisabled(desc, disabledIds)
                     if (desc.enabledInManifest && enabledByUser) enabledCount++
                     allPlugins += LoadedJsPluginInfo(

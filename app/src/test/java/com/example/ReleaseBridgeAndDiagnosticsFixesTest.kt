@@ -482,6 +482,8 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
         val disabledIds = setOf(
             "direct_embed_primary",
             "direct_embed_mirror",
+            "allanime_sub_dub",
+            "hindi_anime_primary",
             "hindi_anime_secondary",
             "anime_sub_dub_fallback",
             "hindi_movies_primary",
@@ -493,7 +495,7 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
             assertFalse("Dead extractor $id must be disabled in providers.json", entry!!.enabled)
         }
         assertTrue(config.pluginRepositories.any { it.id == "cb_providers" })
-        assertTrue(config.pluginRepositories.any { it.id == "hindi_nuvio" })
+        assertTrue(config.pluginRepositories.any { it.id == "all_in_one_nuvio" })
         assertTrue(config.stremioAddons.any { it.id == "webstreamr_mbg" })
         assertTrue(config.stremioAddons.any { it.id == "desiflix" })
 

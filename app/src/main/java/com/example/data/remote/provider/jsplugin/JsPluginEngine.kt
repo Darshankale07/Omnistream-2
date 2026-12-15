@@ -36,6 +36,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -43,6 +44,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import org.json.JSONObject
+
+data class JsPluginScriptOutcome(
+    val rawOutput: String?,
+    val consoleLogs: List<String> = emptyList(),
+    val errorMessage: String? = null,
+)
 
 /**
  * Executes a single Nuvio-compatible JS scraper script's `getStreams(tmdbId, mediaType, season, episode)`
@@ -58,6 +65,26 @@ interface JsPluginScriptExecutor {
         episode: Int?,
         timeoutMs: Long,
     ): String?
+
+    suspend fun executeGetStreamsWithLogs(
+        plugin: NuvioPluginDescriptor,
+        scriptSource: String,
+        tmdbId: String,
+        mediaType: String,
+        season: Int?,
+        episode: Int?,
+        timeoutMs: Long,
+    ): JsPluginScriptOutcome = JsPluginScriptOutcome(
+        rawOutput = executeGetStreams(
+            plugin = plugin,
+            scriptSource = scriptSource,
+            tmdbId = tmdbId,
+            mediaType = mediaType,
+            season = season,
+            episode = episode,
+            timeoutMs = timeoutMs,
+        ),
+    )
 }
 
 /**
@@ -79,225 +106,323 @@ class QuickJsPluginExecutor(
         season: Int?,
         episode: Int?,
         timeoutMs: Long,
-    ): String? = withContext(Dispatchers.IO) {
+    ): String? {
+        val outcome = executeGetStreamsWithLogs(
+            plugin = plugin,
+            scriptSource = scriptSource,
+            tmdbId = tmdbId,
+            mediaType = mediaType,
+            season = season,
+            episode = episode,
+            timeoutMs = timeoutMs,
+        )
+        if (outcome.errorMessage != null) {
+            throw RuntimeException(outcome.errorMessage)
+        }
+        return outcome.rawOutput
+    }
+
+    override suspend fun executeGetStreamsWithLogs(
+        plugin: NuvioPluginDescriptor,
+        scriptSource: String,
+        tmdbId: String,
+        mediaType: String,
+        season: Int?,
+        episode: Int?,
+        timeoutMs: Long,
+    ): JsPluginScriptOutcome = withContext(Dispatchers.IO) {
         val domRegistry = JsoupDomRegistry()
+        val callTracker = JsPluginCallTracker()
+        val consoleLogBuffer = ArrayDeque<String>(MAX_CAPTURED_CONSOLE_LOGS + 1)
+
+        fun recordConsoleLog(level: String, rawMsg: String) {
+            val cleaned = rawMsg.replace(Regex("\\s+"), " ").trim().take(160)
+            if (cleaned.isEmpty()) return
+            val formatted = when (level) {
+                "E" -> "[ERR] $cleaned"
+                "W" -> "[WARN] $cleaned"
+                else -> cleaned
+            }
+            synchronized(consoleLogBuffer) {
+                if (consoleLogBuffer.size >= MAX_CAPTURED_CONSOLE_LOGS) {
+                    consoleLogBuffer.removeFirst()
+                }
+                consoleLogBuffer.addLast(formatted)
+            }
+        }
+
+        fun snapshotConsoleLogs(): List<String> = synchronized(consoleLogBuffer) {
+            consoleLogBuffer.toList()
+        }
+
         try {
-            withTimeoutOrNull(timeoutMs) {
-                quickJs(Dispatchers.IO) {
-                    asyncFunction("__nativeFetch") { args ->
-                        val requestJson = args.getOrNull(0)?.toString().orEmpty()
-                        httpBridge.fetchFromRequestJson(requestJson)
-                    }
-
-                    asyncFunction("__omniFetch") { args ->
-                        val url = args.getOrNull(0)?.toString().orEmpty()
-                        val opts = args.getOrNull(1)?.toString()
-                        httpBridge.fetch(url, opts)
-                    }
-
-                    function("__nativeHtmlQuery") { args ->
-                        val html = args.getOrNull(0)?.toString().orEmpty()
-                        val selector = args.getOrNull(1)?.toString().orEmpty()
-                        val op = args.getOrNull(2)?.toString().orEmpty()
-                        val arg = args.getOrNull(3)?.toString().orEmpty()
-                        domRegistry.queryHtmlJson(html, selector, op, arg)
-                    }
-
-                    function("__omniLog") { args ->
-                        val level = args.getOrNull(0)?.toString().orEmpty()
-                        val msg = args.getOrNull(1)?.toString().orEmpty()
-                        when (level) {
-                            "E" -> AppLogger.w("JsPlugin[${plugin.id}]", msg)
-                            "W" -> AppLogger.w("JsPlugin[${plugin.id}]", msg)
-                            else -> AppLogger.d("JsPlugin[${plugin.id}]", msg)
-                        }
-                        true
-                    }
-
-                    function("__omniAtob") { args ->
-                        runCatching { JsPluginCryptoBridge.atob(args.getOrNull(0)?.toString().orEmpty()) }.getOrDefault("")
-                    }
-                    function("__omniBtoa") { args ->
-                        runCatching { JsPluginCryptoBridge.btoa(args.getOrNull(0)?.toString().orEmpty()) }.getOrDefault("")
-                    }
-                    function("__omniB64Enc") { args ->
-                        runCatching { JsPluginCryptoBridge.base64EncodeUtf8(args.getOrNull(0)?.toString().orEmpty()) }.getOrDefault("")
-                    }
-                    function("__omniB64Dec") { args ->
-                        runCatching { JsPluginCryptoBridge.base64DecodeUtf8(args.getOrNull(0)?.toString().orEmpty()) }.getOrDefault("")
-                    }
-                    function("__omniHashHex") { args ->
-                        val alg = args.getOrNull(0)?.toString().orEmpty()
-                        val input = args.getOrNull(1)?.toString().orEmpty()
-                        runCatching { JsPluginCryptoBridge.hashHex(alg, input) }.getOrDefault("")
-                    }
-                    function("__omniAesDecrypt") { args ->
-                        val ct = args.getOrNull(0)?.toString().orEmpty()
-                        val key = args.getOrNull(1)?.toString().orEmpty()
-                        val isRaw = (args.getOrNull(2) as? Boolean) == true
-                        val iv = args.getOrNull(3)?.toString()
-                        val mode = args.getOrNull(4)?.toString() ?: "CBC"
-                        val pad = args.getOrNull(5)?.toString() ?: "PKCS5Padding"
-                        JsPluginCryptoBridge.aesDecrypt(ct, key, isRaw, iv, mode, pad)
-                    }
-                    function("__omniAesEncrypt") { args ->
-                        val pt = args.getOrNull(0)?.toString().orEmpty()
-                        val key = args.getOrNull(1)?.toString().orEmpty()
-                        val isRaw = (args.getOrNull(2) as? Boolean) == true
-                        val iv = args.getOrNull(3)?.toString()
-                        val mode = args.getOrNull(4)?.toString() ?: "CBC"
-                        val pad = args.getOrNull(5)?.toString() ?: "PKCS5Padding"
-                        JsPluginCryptoBridge.aesEncrypt(pt, key, isRaw, iv, mode, pad)
-                    }
-
-                    // Jsoup-backed Cheerio bridge functions
-                    function("__omniCheerioLoad") { args ->
-                        domRegistry.load(args.getOrNull(0)?.toString().orEmpty())
-                    }
-                    function("__omniCheerioSelect") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val ctxId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        val sel = args.getOrNull(2)?.toString().orEmpty()
-                        domRegistry.select(docId, ctxId, sel)
-                    }
-                    function("__omniCheerioAttr") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        val name = args.getOrNull(2)?.toString().orEmpty()
-                        domRegistry.attr(docId, nodeId, name)
-                    }
-                    function("__omniCheerioText") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        domRegistry.text(docId, nodeId)
-                    }
-                    function("__omniCheerioHtml") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        domRegistry.html(docId, nodeId)
-                    }
-                    function("__omniCheerioChildren") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        val sel = args.getOrNull(2)?.toString()
-                        domRegistry.children(docId, nodeId, sel)
-                    }
-                    function("__omniCheerioParent") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        domRegistry.parent(docId, nodeId)
-                    }
-                    function("__omniCheerioClosest") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        val sel = args.getOrNull(2)?.toString().orEmpty()
-                        domRegistry.closest(docId, nodeId, sel)
-                    }
-                    function("__omniCheerioFilter") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val idsJson = args.getOrNull(1)?.toString().orEmpty()
-                        val sel = args.getOrNull(2)?.toString().orEmpty()
-                        domRegistry.filter(docId, idsJson, sel)
-                    }
-                    function("__omniCheerioHasClass") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        val cls = args.getOrNull(2)?.toString().orEmpty()
-                        domRegistry.hasClass(docId, nodeId, cls)
-                    }
-                    function("__omniCheerioNext") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        domRegistry.next(docId, nodeId)
-                    }
-                    function("__omniCheerioPrev") { args ->
-                        val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                        val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
-                        domRegistry.prev(docId, nodeId)
-                    }
-
-                    val resultDeferred = CompletableDeferred<Result<String>>()
-                    function("__omniResolve") { args ->
-                        resultDeferred.complete(Result.success(args.getOrNull(0)?.toString() ?: "[]"))
-                        true
-                    }
-                    function("__omniReject") { args ->
-                        val errMsg = args.getOrNull(0)?.toString()?.trim()?.take(240)
-                            ?: "JS plugin execution failed"
-                        resultDeferred.complete(Result.failure(RuntimeException(errMsg)))
-                        true
-                    }
-
-                    // 1. Install sandbox runtime shims (returns primitive String 'ok')
-                    evaluate<String?>(JsPluginBootstrapScript.SOURCE)
-
-                    // 2. Load plugin in CommonJS scope and invoke getStreams(tmdbId, mediaType, season, episode)
-                    val safeTmdbArg = JSONObject.quote(tmdbId)
-                    val safeTypeArg = JSONObject.quote(mediaType)
-                    val seasonArg = season?.toString() ?: "null"
-                    val episodeArg = episode?.toString() ?: "null"
-
-                    val runnerScript =
-                        "(function() {\n" +
-                            "  (async function() {\n" +
-                            "    try {\n" +
-                            "      var module = { exports: {} };\n" +
-                            "      var exports = module.exports;\n" +
-                            "      (function(module, exports, require) {\n" +
-                            scriptSource + "\n" +
-                            "        if (typeof getStreams === 'function' && !module.exports.getStreams) {\n" +
-                            "          module.exports.getStreams = getStreams;\n" +
-                            "        }\n" +
-                            "      })(module, exports, globalThis.require);\n" +
-                            "      var fn = null;\n" +
-                            "      if (module.exports && typeof module.exports.getStreams === 'function') {\n" +
-                            "        fn = module.exports.getStreams;\n" +
-                            "      } else if (module.exports && module.exports.default && typeof module.exports.default.getStreams === 'function') {\n" +
-                            "        fn = module.exports.default.getStreams;\n" +
-                            "      } else if (typeof module.exports === 'function') {\n" +
-                            "        fn = module.exports;\n" +
-                            "      } else if (typeof globalThis.getStreams === 'function') {\n" +
-                            "        fn = globalThis.getStreams;\n" +
-                            "      }\n" +
-                            "      if (!fn) {\n" +
-                            "        throw new Error('Plugin does not export getStreams(tmdbId, mediaType, season, episode)');\n" +
-                            "      }\n" +
-                            "      var result = await fn($safeTmdbArg, $safeTypeArg, $seasonArg, $episodeArg);\n" +
-                            "      __omniResolve(JSON.stringify(result || []));\n" +
-                            "    } catch (err) {\n" +
-                            "      var baseMsg = (err && err.message) ? String(err.message) : String(err);\n" +
-                            "      var stackTxt = (err && err.stack) ? String(err.stack).replace(/\\s+/g, ' ').trim() : '';\n" +
-                            "      var combined = stackTxt && stackTxt.indexOf(baseMsg) === -1 ? (baseMsg + ' | ' + stackTxt) : (stackTxt || baseMsg);\n" +
-                            "      __omniReject(combined.slice(0, 200));\n" +
-                            "    }\n" +
-                            "  })();\n" +
-                            "  return 'started';\n" +
-                            "})();"
-
-                    try {
-                        evaluate<String?>(runnerScript)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (evalErr: Throwable) {
-                        val trace = buildString {
-                            append(evalErr.message?.trim().orEmpty().ifBlank { evalErr.javaClass.simpleName })
-                            val causeMsg = evalErr.cause?.message?.trim()
-                            if (!causeMsg.isNullOrBlank() && !contains(causeMsg)) {
-                                append(" | ").append(causeMsg)
+            val rawOutput = coroutineScope {
+                val watchdog = launch(Dispatchers.IO) {
+                    delay(timeoutMs)
+                    callTracker.cancelAll()
+                }
+                try {
+                    withTimeoutOrNull(timeoutMs) {
+                        quickJs(Dispatchers.IO) {
+                            asyncFunction("__nativeFetch") { args ->
+                                val requestJson = args.getOrNull(0)?.toString().orEmpty()
+                                httpBridge.fetchFromRequestJson(requestJson, callTracker)
                             }
-                        }.take(200)
-                        resultDeferred.complete(
-                            Result.failure(
-                                RuntimeException(trace, evalErr),
-                            ),
-                        )
+
+                            asyncFunction("__omniFetch") { args ->
+                                val url = args.getOrNull(0)?.toString().orEmpty()
+                                val opts = args.getOrNull(1)?.toString()
+                                httpBridge.fetch(url, opts, callTracker)
+                            }
+
+                            asyncFunction("__omniDelay") { args ->
+                                val ms = ((args.getOrNull(0) as? Number)?.toLong() ?: 0L)
+                                    .coerceIn(0L, timeoutMs.coerceAtMost(15_000L))
+                                delay(ms)
+                                true
+                            }
+
+                            function("__omniAbortFetch") { args ->
+                                val reqId = args.getOrNull(0)?.toString().orEmpty()
+                                callTracker.cancelByRequestId(reqId)
+                                true
+                            }
+
+                            function("__nativeHtmlQuery") { args ->
+                                val html = args.getOrNull(0)?.toString().orEmpty()
+                                val selector = args.getOrNull(1)?.toString().orEmpty()
+                                val op = args.getOrNull(2)?.toString().orEmpty()
+                                val arg = args.getOrNull(3)?.toString().orEmpty()
+                                domRegistry.queryHtmlJson(html, selector, op, arg)
+                            }
+
+                            function("__omniLog") { args ->
+                                val level = args.getOrNull(0)?.toString().orEmpty()
+                                val msg = args.getOrNull(1)?.toString().orEmpty()
+                                recordConsoleLog(level, msg)
+                                when (level) {
+                                    "E" -> AppLogger.w("JsPlugin[${plugin.id}]", msg)
+                                    "W" -> AppLogger.w("JsPlugin[${plugin.id}]", msg)
+                                    else -> AppLogger.d("JsPlugin[${plugin.id}]", msg)
+                                }
+                                true
+                            }
+
+                            function("__omniAtob") { args ->
+                                runCatching { JsPluginCryptoBridge.atob(args.getOrNull(0)?.toString().orEmpty()) }.getOrDefault("")
+                            }
+                            function("__omniBtoa") { args ->
+                                runCatching { JsPluginCryptoBridge.btoa(args.getOrNull(0)?.toString().orEmpty()) }.getOrDefault("")
+                            }
+                            function("__omniB64Enc") { args ->
+                                runCatching { JsPluginCryptoBridge.base64EncodeUtf8(args.getOrNull(0)?.toString().orEmpty()) }.getOrDefault("")
+                            }
+                            function("__omniB64Dec") { args ->
+                                runCatching { JsPluginCryptoBridge.base64DecodeUtf8(args.getOrNull(0)?.toString().orEmpty()) }.getOrDefault("")
+                            }
+                            function("__omniHashHex") { args ->
+                                val alg = args.getOrNull(0)?.toString().orEmpty()
+                                val input = args.getOrNull(1)?.toString().orEmpty()
+                                runCatching { JsPluginCryptoBridge.hashHex(alg, input) }.getOrDefault("")
+                            }
+                            function("__omniAesDecrypt") { args ->
+                                val ct = args.getOrNull(0)?.toString().orEmpty()
+                                val key = args.getOrNull(1)?.toString().orEmpty()
+                                val isRaw = (args.getOrNull(2) as? Boolean) == true
+                                val iv = args.getOrNull(3)?.toString()
+                                val mode = args.getOrNull(4)?.toString() ?: "CBC"
+                                val pad = args.getOrNull(5)?.toString() ?: "PKCS5Padding"
+                                JsPluginCryptoBridge.aesDecrypt(ct, key, isRaw, iv, mode, pad)
+                            }
+                            function("__omniAesEncrypt") { args ->
+                                val pt = args.getOrNull(0)?.toString().orEmpty()
+                                val key = args.getOrNull(1)?.toString().orEmpty()
+                                val isRaw = (args.getOrNull(2) as? Boolean) == true
+                                val iv = args.getOrNull(3)?.toString()
+                                val mode = args.getOrNull(4)?.toString() ?: "CBC"
+                                val pad = args.getOrNull(5)?.toString() ?: "PKCS5Padding"
+                                JsPluginCryptoBridge.aesEncrypt(pt, key, isRaw, iv, mode, pad)
+                            }
+
+                            // Jsoup-backed Cheerio bridge functions
+                            function("__omniCheerioLoad") { args ->
+                                domRegistry.load(args.getOrNull(0)?.toString().orEmpty())
+                            }
+                            function("__omniCheerioSelect") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val ctxId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val sel = args.getOrNull(2)?.toString().orEmpty()
+                                domRegistry.select(docId, ctxId, sel)
+                            }
+                            function("__omniCheerioAttr") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val name = args.getOrNull(2)?.toString().orEmpty()
+                                domRegistry.attr(docId, nodeId, name)
+                            }
+                            function("__omniCheerioText") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                domRegistry.text(docId, nodeId)
+                            }
+                            function("__omniCheerioHtml") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                domRegistry.html(docId, nodeId)
+                            }
+                            function("__omniCheerioChildren") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val sel = args.getOrNull(2)?.toString()
+                                domRegistry.children(docId, nodeId, sel)
+                            }
+                            function("__omniCheerioParent") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                domRegistry.parent(docId, nodeId)
+                            }
+                            function("__omniCheerioClosest") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val sel = args.getOrNull(2)?.toString().orEmpty()
+                                domRegistry.closest(docId, nodeId, sel)
+                            }
+                            function("__omniCheerioFilter") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val idsJson = args.getOrNull(1)?.toString().orEmpty()
+                                val sel = args.getOrNull(2)?.toString().orEmpty()
+                                domRegistry.filter(docId, idsJson, sel)
+                            }
+                            function("__omniCheerioHasClass") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val cls = args.getOrNull(2)?.toString().orEmpty()
+                                domRegistry.hasClass(docId, nodeId, cls)
+                            }
+                            function("__omniCheerioNext") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                domRegistry.next(docId, nodeId)
+                            }
+                            function("__omniCheerioPrev") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                domRegistry.prev(docId, nodeId)
+                            }
+
+                            val resultDeferred = CompletableDeferred<Result<String>>()
+                            function("__omniResolve") { args ->
+                                resultDeferred.complete(Result.success(args.getOrNull(0)?.toString() ?: "[]"))
+                                true
+                            }
+                            function("__omniReject") { args ->
+                                val errMsg = args.getOrNull(0)?.toString()?.trim()?.take(240)
+                                    ?: "JS plugin execution failed"
+                                resultDeferred.complete(Result.failure(RuntimeException(errMsg)))
+                                true
+                            }
+
+                            // 1. Install sandbox runtime shims (returns primitive String 'ok')
+                            evaluate<String?>(JsPluginBootstrapScript.SOURCE)
+
+                            // 2. Load plugin in CommonJS scope and invoke getStreams(tmdbId, mediaType, season, episode)
+                            val safeTmdbArg = JSONObject.quote(tmdbId)
+                            val safeTypeArg = JSONObject.quote(mediaType)
+                            val seasonArg = season?.toString() ?: "null"
+                            val episodeArg = episode?.toString() ?: "null"
+
+                            val runnerScript =
+                                "(function() {\n" +
+                                    "  (async function() {\n" +
+                                    "    try {\n" +
+                                    "      var module = { exports: {} };\n" +
+                                    "      var exports = module.exports;\n" +
+                                    "      (function(module, exports, require) {\n" +
+                                    scriptSource + "\n" +
+                                    "        if (typeof getStreams === 'function' && !module.exports.getStreams) {\n" +
+                                    "          module.exports.getStreams = getStreams;\n" +
+                                    "        }\n" +
+                                    "      })(module, exports, globalThis.require);\n" +
+                                    "      var fn = null;\n" +
+                                    "      if (module.exports && typeof module.exports.getStreams === 'function') {\n" +
+                                    "        fn = module.exports.getStreams;\n" +
+                                    "      } else if (module.exports && module.exports.default && typeof module.exports.default.getStreams === 'function') {\n" +
+                                    "        fn = module.exports.default.getStreams;\n" +
+                                    "      } else if (typeof module.exports === 'function') {\n" +
+                                    "        fn = module.exports;\n" +
+                                    "      } else if (typeof globalThis.getStreams === 'function') {\n" +
+                                    "        fn = globalThis.getStreams;\n" +
+                                    "      }\n" +
+                                    "      if (!fn) {\n" +
+                                    "        throw new Error('Plugin does not export getStreams(tmdbId, mediaType, season, episode)');\n" +
+                                    "      }\n" +
+                                    "      var result = await fn($safeTmdbArg, $safeTypeArg, $seasonArg, $episodeArg);\n" +
+                                    "      __omniResolve(JSON.stringify(result || []));\n" +
+                                    "    } catch (err) {\n" +
+                                    "      var baseMsg = (err && err.message) ? String(err.message) : String(err);\n" +
+                                    "      var stackTxt = (err && err.stack) ? String(err.stack).replace(/\\s+/g, ' ').trim() : '';\n" +
+                                    "      var combined = stackTxt && stackTxt.indexOf(baseMsg) === -1 ? (baseMsg + ' | ' + stackTxt) : (stackTxt || baseMsg);\n" +
+                                    "      __omniReject(combined.slice(0, 200));\n" +
+                                    "    }\n" +
+                                    "  })();\n" +
+                                    "  return 'started';\n" +
+                                    "})();"
+
+                            try {
+                                evaluate<String?>(runnerScript)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (evalErr: Throwable) {
+                                val trace = buildString {
+                                    append(evalErr.message?.trim().orEmpty().ifBlank { evalErr.javaClass.simpleName })
+                                    val causeMsg = evalErr.cause?.message?.trim()
+                                    if (!causeMsg.isNullOrBlank() && !contains(causeMsg)) {
+                                        append(" | ").append(causeMsg)
+                                    }
+                                }.take(200)
+                                resultDeferred.complete(
+                                    Result.failure(
+                                        RuntimeException(trace, evalErr),
+                                    ),
+                                )
+                            }
+                            resultDeferred.await().getOrThrow()
+                        }
                     }
-                    resultDeferred.await().getOrThrow()
+                } finally {
+                    watchdog.cancel()
+                    callTracker.cancelAll()
                 }
             }
+            JsPluginScriptOutcome(
+                rawOutput = rawOutput,
+                consoleLogs = snapshotConsoleLogs(),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            if (callTracker.isCancelled) {
+                return@withContext JsPluginScriptOutcome(
+                    rawOutput = null,
+                    consoleLogs = snapshotConsoleLogs(),
+                    errorMessage = null,
+                )
+            }
+            val detail = e.message?.replace(Regex("\\s+"), " ")?.trim()?.take(200)?.takeIf { it.isNotEmpty() }
+                ?: e.javaClass.simpleName
+            JsPluginScriptOutcome(
+                rawOutput = null,
+                consoleLogs = snapshotConsoleLogs(),
+                errorMessage = detail,
+            )
         } finally {
+            callTracker.cancelAll()
             domRegistry.clear()
         }
+    }
+
+    companion object {
+        private const val MAX_CAPTURED_CONSOLE_LOGS: Int = 3
     }
 }
 
@@ -311,6 +436,7 @@ data class JsPluginDiagnosticResult(
     val errorMessage: String? = null,
     val softFallbackCount: Int = 0,
     val errorDetailSnippet: String? = null,
+    val consoleLogs: List<String> = emptyList(),
     val statusBadge: String = classifyPluginStatus(verifiedCount, rawCandidateCount, errorMessage, softFallbackCount),
 ) {
     companion object {
@@ -473,7 +599,7 @@ class JsPluginEngine(
                     errorMessage = "Script download failed",
                 )
             }
-            val rawOutput = scriptExecutor.executeGetStreams(
+            val outcome = scriptExecutor.executeGetStreamsWithLogs(
                 plugin = plugin,
                 scriptSource = script,
                 tmdbId = tmdbId,
@@ -483,11 +609,21 @@ class JsPluginEngine(
                 timeoutMs = perPluginTimeoutMs,
             )
             val latency = (clock() - started).coerceAtLeast(1L)
+            if (outcome.errorMessage != null) {
+                return@withContext JsPluginExecutionResult(
+                    plugin = plugin,
+                    latencyMs = latency,
+                    errorMessage = "JS Error: ${outcome.errorMessage}",
+                    consoleLogs = outcome.consoleLogs,
+                )
+            }
+            val rawOutput = outcome.rawOutput
             if (rawOutput == null) {
                 return@withContext JsPluginExecutionResult(
                     plugin = plugin,
                     latencyMs = latency,
                     errorMessage = "Timed out after ${perPluginTimeoutMs / 1000}s",
+                    consoleLogs = outcome.consoleLogs,
                 )
             }
             val candidates = NuvioManifestParser.parseJsStreamOutput(rawOutput, plugin)
@@ -496,6 +632,7 @@ class JsPluginEngine(
                 candidates = candidates,
                 latencyMs = latency,
                 errorMessage = if (candidates.isEmpty()) "0 playable streams returned" else null,
+                consoleLogs = outcome.consoleLogs,
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -587,6 +724,15 @@ class JsPluginEngine(
                         verifiedCount = exec.candidates.size
                     }
 
+                    val capturedLogs = if (verifiedCount == 0 || exec.candidates.isEmpty()) {
+                        exec.consoleLogs.takeLast(3)
+                    } else {
+                        emptyList()
+                    }
+                    if (detailSnippet == null && capturedLogs.isNotEmpty()) {
+                        detailSnippet = "console: ${capturedLogs.joinToString(" | ")}".take(200)
+                    }
+
                     val softFallbackSuffix = if (verifiedCount == 0 && softFallbackCount > 0) {
                         " ($softFallbackCount soft-fallback queued)"
                     } else {
@@ -606,6 +752,7 @@ class JsPluginEngine(
                         },
                         softFallbackCount = softFallbackCount,
                         errorDetailSnippet = detailSnippet?.take(200),
+                        consoleLogs = capturedLogs,
                     )
                 }
             }.awaitAll()
@@ -755,7 +902,7 @@ class JsPluginEngine(
                 return ProviderResult.Failure(providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
             }
             val primary = candidates.first()
-            val sources = candidates.take(6).map { c ->
+            val sources = candidates.take(36).map { c ->
                 AnimeStreamQualitySource(
                     url = c.url,
                     quality = c.quality,

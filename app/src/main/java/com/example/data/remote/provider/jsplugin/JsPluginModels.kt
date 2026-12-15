@@ -31,6 +31,14 @@ data class NuvioPluginDescriptor(
     val qualifiedId: String
         get() = "${repoId.lowercase()}:${id.lowercase()}"
 
+    /** Normalized plugin identifier for cross-repository deduplication (e.g. `vega-movies` == `VegaMovies`). */
+    fun normalizedIdKey(): String =
+        id.trim().lowercase().replace(NON_ALNUM_REGEX, "")
+
+    /** Normalized plugin display name for cross-repository deduplication (e.g. `Vega Movies` == `VegaMovies`). */
+    fun normalizedNameKey(): String =
+        name.trim().lowercase().replace(NON_ALNUM_REGEX, "")
+
     fun supportsMediaSource(source: MediaSource): Boolean {
         if (supportedTypes.isEmpty()) return true
         val normalized = supportedTypes.map { it.trim().lowercase() }
@@ -129,6 +137,8 @@ data class NuvioPluginDescriptor(
             "animepahe",
             "anime",
         )
+
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]")
     }
 }
 
@@ -171,6 +181,7 @@ data class JsPluginExecutionResult(
     val candidates: List<StreamCandidate> = emptyList(),
     val latencyMs: Long = 0L,
     val errorMessage: String? = null,
+    val consoleLogs: List<String> = emptyList(),
 )
 
 /**

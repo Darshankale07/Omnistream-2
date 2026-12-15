@@ -120,6 +120,7 @@ data class ProviderStreamResolutionRow(
     val explicitStatusBadge: String? = null,
     val softFallbackCount: Int = 0,
     val errorDetailSnippet: String? = null,
+    val consoleLogs: List<String> = emptyList(),
 ) {
     val statusBadge: String
         get() = explicitStatusBadge?.takeIf { it.isNotBlank() }
@@ -210,6 +211,14 @@ data class StreamResolutionDiagnosticReport(
                 ?.takeIf { it.isNotBlank() && it != row.oneLineReason }
             if (detail != null) {
                 appendLine("  detail: $detail")
+            }
+            if (row.verifiedPlayableCount == 0 && row.consoleLogs.isNotEmpty()) {
+                row.consoleLogs.takeLast(3).forEach { logLine ->
+                    val clean = logLine.replace('\n', ' ').replace(Regex("\\s+"), " ").trim().take(160)
+                    if (clean.isNotEmpty()) {
+                        appendLine("  console: $clean")
+                    }
+                }
             }
         }
     }.trimEnd()
@@ -1114,6 +1123,7 @@ class ProviderHealthDiagnosticsService(
                         explicitStatusBadge = d.statusBadge,
                         softFallbackCount = d.softFallbackCount,
                         errorDetailSnippet = d.errorDetailSnippet,
+                        consoleLogs = d.consoleLogs,
                     )
                 }
                 animeDiag.forEach { d ->
@@ -1133,6 +1143,7 @@ class ProviderHealthDiagnosticsService(
                             explicitStatusBadge = d.statusBadge,
                             softFallbackCount = d.softFallbackCount,
                             errorDetailSnippet = d.errorDetailSnippet,
+                            consoleLogs = d.consoleLogs,
                         )
                     }
                 }

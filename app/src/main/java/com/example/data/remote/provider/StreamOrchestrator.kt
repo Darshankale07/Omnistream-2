@@ -572,6 +572,7 @@ class StreamOrchestrator(
                             isSeries = isSeries,
                             seasonNumber = seasonNumber,
                             episodeNumber = episodeNumber,
+                            preferredAudioLanguage = preferredAudioLanguage,
                             expectedDurationSeconds = expectedDurationSeconds,
                             nowMs = nowMs,
                             softFallbackPool = softFallbackPool,
@@ -782,6 +783,7 @@ class StreamOrchestrator(
         isSeries: Boolean,
         seasonNumber: Int,
         episodeNumber: Int,
+        preferredAudioLanguage: AudioLanguagePreference,
         expectedDurationSeconds: Long?,
         nowMs: Long,
         softFallbackPool: MutableList<VerifiedProviderCandidate>? = null,
@@ -874,16 +876,54 @@ class StreamOrchestrator(
                 )
         }
 
-        // Build candidate URLs from this provider (primary + up to 2 quality/mirror alternates) and verify concurrently
+        // Build all candidate URLs from this provider, pre-sorted by preferred audio & resolution quality,
+        // and probe in parallel batches of 6, stopping early as soon as 3 verified playable streams pass.
         data class UrlCandidate(
             val url: String,
             val mimeType: String,
             val headers: AnimeStreamHeaders,
             val headersMap: Map<String, String>,
             val label: String,
+            val resolutionHeight: Int,
+            val audioPriority: Int,
+            val originalOrder: Int,
         )
 
+        val audioLangByUrl = filteredAudioVariants.groupBy { it.streamUrl }
+
+        fun audioScoreForCandidate(url: String, label: String): Int {
+            val lowerLabel = label.lowercase()
+            val variantTags = audioLangByUrl[url].orEmpty()
+                .flatMap { listOfNotNull(it.languageCode, it.label, it.id) }
+                .map { it.trim().lowercase() }
+            val allTags = (variantTags + lowerLabel).filter { it.isNotEmpty() }
+            return when (preferredAudioLanguage) {
+                AudioLanguagePreference.AUTO -> {
+                    val dynamicLangs = StreamContentFilter.activePreferredAudioLanguages()
+                    val idx = dynamicLangs.indexOfFirst { pref ->
+                        allTags.any { tag -> tag == pref || tag.contains(pref) }
+                    }
+                    if (idx >= 0) (dynamicLangs.size - idx).coerceAtLeast(1) else 0
+                }
+                else -> {
+                    val matched = allTags.any { tag ->
+                        preferredAudioLanguage.matchesLanguage(tag) ||
+                            (preferredAudioLanguage == AudioLanguagePreference.HINDI &&
+                                (tag.contains("hindi") || tag.contains("dual audio") || tag.contains("multi audio")))
+                    }
+                    if (matched) 10 else 0
+                }
+            }
+        }
+
+        val primaryHeight = playback.availableQualities
+            .firstOrNull { it.streamUrl == safePrimaryUrl }
+            ?.resolutionHeight
+            ?: StreamLanguageDetector.parseResolutionHeight(primaryQualityLabel.orEmpty())
+            ?: 0
+
         val candidatesToProbe = buildList {
+            var order = 0
             add(
                 UrlCandidate(
                     url = safePrimaryUrl,
@@ -891,6 +931,9 @@ class StreamOrchestrator(
                     headers = playback.headers,
                     headersMap = playback.effectiveHeadersMap(),
                     label = primaryQualityLabel ?: "Auto",
+                    resolutionHeight = primaryHeight,
+                    audioPriority = audioScoreForCandidate(safePrimaryUrl, primaryQualityLabel ?: "Auto"),
+                    originalOrder = order++,
                 ),
             )
             filteredQualities.forEach { q ->
@@ -898,38 +941,66 @@ class StreamOrchestrator(
                 if (qSafe != safePrimaryUrl &&
                     !StreamContentFilter.isBlockedAddonHost(qSafe) &&
                     !StreamContentFilter.hasBlockedStreamMetadata(q.label, null, null) &&
-                    none { it.url == qSafe } &&
-                    size < 3
+                    none { it.url == qSafe }
                 ) {
                     val qHeaders = if (q.effectiveHeadersMap().isNotEmpty()) q.headers else playback.headers
                     val qMap = if (q.effectiveHeadersMap().isNotEmpty()) q.effectiveHeadersMap() else playback.effectiveHeadersMap()
-                    add(UrlCandidate(qSafe, q.mimeType, qHeaders, qMap, q.label))
-                }
-            }
-        }
-
-        val probeResults = coroutineScope {
-            candidatesToProbe.map { candidate ->
-                async(Dispatchers.IO) {
-                    candidate to verifier.verify(
-                        streamUrl = candidate.url,
-                        headers = candidate.headersMap,
-                        expectedDurationSeconds = expectedDurationSeconds,
-                        isLive = playback.isLive,
+                    val qHeight = q.resolutionHeight ?: StreamLanguageDetector.parseResolutionHeight(q.label) ?: 0
+                    add(
+                        UrlCandidate(
+                            url = qSafe,
+                            mimeType = q.mimeType,
+                            headers = qHeaders,
+                            headersMap = qMap,
+                            label = q.label,
+                            resolutionHeight = qHeight,
+                            audioPriority = audioScoreForCandidate(qSafe, q.label),
+                            originalOrder = order++,
+                        ),
                     )
                 }
-            }.awaitAll()
-        }
+            }
+        }.sortedWith(
+            compareByDescending<UrlCandidate> { it.audioPriority }
+                .thenByDescending { it.resolutionHeight }
+                .thenBy { it.originalOrder },
+        )
 
-        val verifiedCandidates = probeResults.mapNotNull { (cand, res) ->
-            when (res) {
-                is StreamProbeResult.Verified -> cand to res
-                is StreamProbeResult.Rejected -> {
-                    AppLogger.d("StreamOrchestrator", "Rejected candidate ${cand.url} from ${provider.providerId}: ${res.reason}")
-                    null
+        val probeResults = mutableListOf<Pair<UrlCandidate, StreamProbeResult>>()
+        val verifiedAccumulator = mutableListOf<Pair<UrlCandidate, StreamProbeResult.Verified>>()
+
+        for (batch in candidatesToProbe.chunked(CANDIDATE_PROBE_BATCH_SIZE)) {
+            if (verifiedAccumulator.size >= EARLY_STOP_VERIFIED_COUNT) break
+            val batchResults = coroutineScope {
+                batch.map { candidate ->
+                    async(Dispatchers.IO) {
+                        candidate to verifier.verify(
+                            streamUrl = candidate.url,
+                            headers = candidate.headersMap,
+                            expectedDurationSeconds = expectedDurationSeconds,
+                            isLive = playback.isLive,
+                        )
+                    }
+                }.awaitAll()
+            }
+            probeResults += batchResults
+            batchResults.forEach { (cand, res) ->
+                when (res) {
+                    is StreamProbeResult.Verified -> verifiedAccumulator += (cand to res)
+                    is StreamProbeResult.Rejected -> {
+                        AppLogger.d("StreamOrchestrator", "Rejected candidate ${cand.url} from ${provider.providerId}: ${res.reason}")
+                    }
                 }
             }
-        }.sortedBy { it.second.latencyMs }
+            if (verifiedAccumulator.size >= EARLY_STOP_VERIFIED_COUNT) {
+                break
+            }
+        }
+
+        val verifiedCandidates = verifiedAccumulator.sortedWith(
+            compareByDescending<Pair<UrlCandidate, StreamProbeResult.Verified>> { it.first.audioPriority }
+                .thenBy { it.second.latencyMs },
+        )
 
         if (verifiedCandidates.isEmpty()) {
             val soft403Candidates = probeResults.mapNotNull { (cand, res) ->
@@ -1346,6 +1417,8 @@ class StreamOrchestrator(
         const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 15_000L
         const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
+        const val CANDIDATE_PROBE_BATCH_SIZE: Int = 6
+        const val EARLY_STOP_VERIFIED_COUNT: Int = 3
         private const val PROGRESSIVE_WIN_GRACE_MS: Long = 350L
 
         fun buildCacheKey(

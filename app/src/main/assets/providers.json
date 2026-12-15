@@ -38,9 +38,9 @@
       "priority": 1
     },
     {
-      "id": "hindi_nuvio",
-      "name": "Hindi-Nuvio (Nuvio JS)",
-      "manifestUrl": "https://raw.githubusercontent.com/D3adlyRocket/Hindi-Nuvio/refs/heads/main/manifest.json",
+      "id": "all_in_one_nuvio",
+      "name": "All-in-One Nuvio (Nuvio JS)",
+      "manifestUrl": "https://raw.githubusercontent.com/NuvioPlugin/All-in-One-Nuvio/refs/heads/main/manifest.json",
       "enabled": true,
       "priority": 2
     }
@@ -121,7 +121,7 @@
     {
       "id": "allanime_sub_dub",
       "name": "AllAnime Sub/Dub",
-      "enabled": true,
+      "enabled": false,
       "adapter": "allanime_graphql",
       "baseUrl": "https://api.allanime.day/api",
       "types": ["anime"],
@@ -136,7 +136,7 @@
     {
       "id": "hindi_anime_primary",
       "name": "Hindi Anime (Primary)",
-      "enabled": true,
+      "enabled": false,
       "adapter": "hindi_anime_embed",
       "baseUrl": "https://watchanimeworld.in",
       "searchPath": "/?s={query}",

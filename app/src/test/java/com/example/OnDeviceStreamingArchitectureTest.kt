@@ -160,7 +160,7 @@ class OnDeviceStreamingArchitectureTest {
         assertEquals("", config.primaryBaseUrl)
         assertEquals(2, config.pluginRepositories.size)
         assertTrue(config.pluginRepositories.any { it.id == "cb_providers" })
-        assertTrue(config.pluginRepositories.any { it.id == "hindi_nuvio" })
+        assertTrue(config.pluginRepositories.any { it.id == "all_in_one_nuvio" })
         assertEquals(4, config.stremioAddons.size)
         assertTrue(config.stremioAddons.any { it.id == "webstreamr_mbg" })
         assertTrue(config.stremioAddons.any { it.id == "india_streams" })
@@ -168,10 +168,7 @@ class OnDeviceStreamingArchitectureTest {
         assertTrue(config.stremioAddons.any { it.id == "opensubtitles_v3" })
         assertTrue(config.stremioAddons.none { it.id == "nuvio_streams" || it.id == "webstreamr" })
         assertEquals(8, config.allConfiguredExtractors.size)
-        assertEquals(
-            setOf("allanime_sub_dub", "hindi_anime_primary"),
-            config.allConfiguredExtractors.filter { it.enabled }.map { it.id }.toSet(),
-        )
+        assertTrue(config.allConfiguredExtractors.none { it.enabled })
         assertTrue(config.allConfiguredExtractors.none { it.isPlaceholder })
         assertTrue(config.blacklistedHosts.any { it.contains("pengu.uk") })
 

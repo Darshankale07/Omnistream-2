@@ -5,7 +5,10 @@ import com.example.core.UrlSecurity
 import com.example.data.remote.provider.awaitCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,7 +22,10 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -221,6 +227,64 @@ internal class JsoupDomRegistry {
 }
 
 /**
+ * Per-plugin OkHttp [Call] tracker ensuring that when a plugin hits its hard timeout or a JS
+ * [AbortController] aborts a request, every in-flight socket is cancelled immediately so no
+ * plugin can hang past its timeout limit.
+ */
+internal class JsPluginCallTracker {
+    private val cancelled = AtomicBoolean(false)
+    private val activeCalls = CopyOnWriteArraySet<Call>()
+    private val callsByRequestId = ConcurrentHashMap<String, Call>()
+
+    val isCancelled: Boolean
+        get() = cancelled.get()
+
+    fun register(call: Call, requestId: String? = null): Boolean {
+        if (cancelled.get()) {
+            runCatching { call.cancel() }
+            return false
+        }
+        activeCalls.add(call)
+        if (!requestId.isNullOrBlank()) {
+            callsByRequestId[requestId] = call
+        }
+        if (cancelled.get()) {
+            unregister(call, requestId)
+            runCatching { call.cancel() }
+            return false
+        }
+        return true
+    }
+
+    fun unregister(call: Call, requestId: String? = null) {
+        activeCalls.remove(call)
+        if (!requestId.isNullOrBlank()) {
+            callsByRequestId.remove(requestId, call)
+        }
+    }
+
+    fun cancelByRequestId(requestId: String) {
+        val clean = requestId.trim()
+        if (clean.isEmpty()) return
+        val call = callsByRequestId.remove(clean) ?: return
+        activeCalls.remove(call)
+        runCatching { call.cancel() }
+    }
+
+    fun cancelAll() {
+        cancelled.set(true)
+        val snapshot = ArrayList<Call>(activeCalls.size + callsByRequestId.size)
+        snapshot.addAll(activeCalls)
+        snapshot.addAll(callsByRequestId.values)
+        activeCalls.clear()
+        callsByRequestId.clear()
+        snapshot.forEach { call ->
+            runCatching { call.cancel() }
+        }
+    }
+}
+
+/**
  * Native HTTP `fetch` bridge backed by OmniStream's DoH-enabled [OkHttpClient].
  * Accepts and returns ONLY primitive JSON [String] payloads across the QuickJS bridge.
  */
@@ -249,13 +313,20 @@ internal class JsPluginHttpBridge(
     /**
      * Unified single-JSON-string entry point (`__nativeFetch(requestJson: String): String`).
      */
-    suspend fun fetchFromRequestJson(requestJson: String): String {
+    suspend fun fetchFromRequestJson(
+        requestJson: String,
+        callTracker: JsPluginCallTracker? = null,
+    ): String {
         val parsed = runCatching { JSONObject(requestJson) }.getOrNull()
         val url = parsed?.optString("url").orEmpty().trim()
-        return fetch(url, requestJson)
+        return fetch(url, requestJson, callTracker)
     }
 
-    suspend fun fetch(url: String, optionsJson: String?): String = withContext(Dispatchers.IO) {
+    suspend fun fetch(
+        url: String,
+        optionsJson: String?,
+        callTracker: JsPluginCallTracker? = null,
+    ): String = withContext(Dispatchers.IO) {
         val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(url)
             ?: return@withContext JSONObject().apply {
                 put("ok", false)
@@ -267,6 +338,10 @@ internal class JsPluginHttpBridge(
                 put("error", "Non-HTTPS or unsafe URL rejected: $url")
             }.toString()
 
+        if (callTracker?.isCancelled == true) {
+            return@withContext abortedFetchJson(safeUrl, "Plugin request aborted")
+        }
+
         val opts = if (!optionsJson.isNullOrBlank()) {
             runCatching { JSONObject(optionsJson) }.getOrNull()
         } else {
@@ -274,6 +349,7 @@ internal class JsPluginHttpBridge(
         }
         val method = opts?.optString("method", "GET")?.trim()?.uppercase().orEmpty().ifBlank { "GET" }
         val redirectMode = opts?.optString("redirect", "follow")?.trim()?.lowercase().orEmpty()
+        val requestId = opts?.optString("requestId", "")?.trim()?.takeIf { it.isNotEmpty() }
         val bodyStr = if (opts != null && opts.has("body") && !opts.isNull("body")) {
             opts.optString("body", "")
         } else {
@@ -323,13 +399,20 @@ internal class JsPluginHttpBridge(
         }
 
         val client = if (redirectMode == "manual") manualRedirectClient else followClient
+        val call = client.newCall(reqBuilder.build())
+        if (callTracker != null && !callTracker.register(call, requestId)) {
+            return@withContext abortedFetchJson(safeUrl, "Plugin execution timed out or aborted")
+        }
         try {
-            client.newCall(reqBuilder.build()).awaitCancellable().use { response ->
+            call.awaitCancellable().use { response ->
                 val rawBytes = response.body?.byteStream()?.use { stream ->
                     val baos = java.io.ByteArrayOutputStream()
                     val buf = ByteArray(8192)
                     var total = 0
                     while (total < MAX_FETCH_BODY_BYTES) {
+                        if (!currentCoroutineContext().isActive || call.isCanceled() || callTracker?.isCancelled == true) {
+                            throw CancellationException("Plugin fetch cancelled during body read")
+                        }
                         val read = stream.read(buf, 0, minOf(buf.size, MAX_FETCH_BODY_BYTES - total))
                         if (read <= 0) break
                         baos.write(buf, 0, read)
@@ -359,8 +442,12 @@ internal class JsPluginHttpBridge(
                 }.toString()
             }
         } catch (ce: CancellationException) {
+            runCatching { call.cancel() }
             throw ce
         } catch (e: Exception) {
+            if (call.isCanceled()) {
+                return@withContext abortedFetchJson(safeUrl, e.message ?: "Request aborted")
+            }
             AppLogger.d("JsPluginHttpBridge", "fetch($safeUrl) failed: ${e.message}")
             JSONObject().apply {
                 put("ok", false)
@@ -371,8 +458,21 @@ internal class JsPluginHttpBridge(
                 put("body", "")
                 put("error", e.message ?: "Network error")
             }.toString()
+        } finally {
+            callTracker?.unregister(call, requestId)
         }
     }
+
+    private fun abortedFetchJson(url: String, message: String): String = JSONObject().apply {
+        put("ok", false)
+        put("status", 0)
+        put("statusText", message)
+        put("url", url)
+        put("headers", JSONObject())
+        put("body", "")
+        put("aborted", true)
+        put("error", message)
+    }.toString()
 
     companion object {
         private const val MAX_FETCH_BODY_BYTES = 2 * 1024 * 1024
@@ -566,28 +666,87 @@ internal object JsPluginBootstrapScript {
           g.atob = function(s) { return __omniAtob(String(s || '')); };
           g.btoa = function(s) { return __omniBtoa(String(s || '')); };
 
-          // Safe timer & AbortController shims so plugins using AbortController/setTimeout never crash or hang
+          // Real coroutine-backed setTimeout/clearTimeout & AbortController/AbortSignal shims
           var _timerSeq = 1;
           var _activeTimers = {};
           g.setTimeout = function(fn, ms) {
             var id = _timerSeq++;
+            var delayMs = Number(ms);
+            if (!isFinite(delayMs) || delayMs < 0) delayMs = 0;
+            var extraArgs = Array.prototype.slice.call(arguments, 2);
             _activeTimers[id] = true;
             if (typeof fn === 'function') {
-              Promise.resolve().then(function() {
+              var waitPromise = (delayMs > 0 && typeof __omniDelay === 'function')
+                ? __omniDelay(delayMs)
+                : Promise.resolve(true);
+              waitPromise.then(function() {
                 if (_activeTimers[id]) {
                   delete _activeTimers[id];
-                  try { fn(); } catch (_) {}
+                  try { fn.apply(g, extraArgs); } catch (_) {}
                 }
               });
             }
             return id;
           };
           g.clearTimeout = function(id) { delete _activeTimers[id]; };
-          g.AbortController = function() {
-            this.signal = { aborted: false, addEventListener: function() {}, removeEventListener: function() {} };
-            this.abort = function() { this.signal.aborted = true; };
+          g.queueMicrotask = function(fn) {
+            if (typeof fn === 'function') {
+              Promise.resolve().then(fn);
+            }
           };
-          g.AbortSignal = { timeout: function() { return { aborted: false }; } };
+
+          function AbortSignalShim() {
+            this.aborted = false;
+            this.reason = undefined;
+            this._listeners = [];
+          }
+          AbortSignalShim.prototype.addEventListener = function(type, fn) {
+            if (type === 'abort' && typeof fn === 'function') {
+              if (this.aborted) {
+                try { fn({ type: 'abort', target: this }); } catch (_) {}
+              } else {
+                this._listeners.push(fn);
+              }
+            }
+          };
+          AbortSignalShim.prototype.removeEventListener = function(type, fn) {
+            if (type === 'abort') {
+              this._listeners = this._listeners.filter(function(cb) { return cb !== fn; });
+            }
+          };
+          AbortSignalShim.prototype._triggerAbort = function(reason) {
+            if (this.aborted) return;
+            this.aborted = true;
+            var abortErr = reason !== undefined ? reason : new Error('The operation was aborted');
+            if (abortErr && typeof abortErr === 'object' && !abortErr.name) abortErr.name = 'AbortError';
+            this.reason = abortErr;
+            var listeners = this._listeners.slice();
+            this._listeners = [];
+            for (var i = 0; i < listeners.length; i++) {
+              try { listeners[i]({ type: 'abort', target: this }); } catch (_) {}
+            }
+          };
+          g.AbortController = function() {
+            this.signal = new AbortSignalShim();
+            var sig = this.signal;
+            this.abort = function(reason) { sig._triggerAbort(reason); };
+          };
+          g.AbortSignal = {
+            timeout: function(ms) {
+              var ac = new g.AbortController();
+              g.setTimeout(function() {
+                var err = new Error('Signal timed out after ' + Number(ms || 0) + 'ms');
+                err.name = 'TimeoutError';
+                ac.abort(err);
+              }, ms);
+              return ac.signal;
+            },
+            abort: function(reason) {
+              var ac = new g.AbortController();
+              ac.abort(reason);
+              return ac.signal;
+            }
+          };
 
           function HeadersShim(init) {
             this._map = {};
@@ -663,9 +822,26 @@ internal object JsPluginBootstrapScript {
           };
           g.Response = ResponseShim;
 
+          var _fetchReqSeq = 1;
           g.fetch = async function(input, init) {
             var url = typeof input === 'string' ? input : (input && input.url ? String(input.url) : String(input));
             var opts = init || {};
+            var signal = opts.signal || (input && input.signal) || null;
+            if (signal && signal.aborted) {
+              var preAbortErr = (signal.reason instanceof Error) ? signal.reason : new Error('The operation was aborted');
+              preAbortErr.name = preAbortErr.name || 'AbortError';
+              throw preAbortErr;
+            }
+            var reqId = 'req_' + (_fetchReqSeq++);
+            var onAbort = null;
+            if (signal && typeof signal.addEventListener === 'function') {
+              onAbort = function() {
+                if (typeof __omniAbortFetch === 'function') {
+                  try { __omniAbortFetch(reqId); } catch (_) {}
+                }
+              };
+              signal.addEventListener('abort', onAbort);
+            }
             var normalizedHeaders = opts.headers instanceof HeadersShim
               ? opts.headers._map
               : (opts.headers ? new HeadersShim(opts.headers)._map : {});
@@ -674,19 +850,37 @@ internal object JsPluginBootstrapScript {
               method: opts.method || 'GET',
               headers: normalizedHeaders,
               body: opts.body !== undefined && opts.body !== null ? String(opts.body) : null,
-              redirect: opts.redirect || 'follow'
+              redirect: opts.redirect || 'follow',
+              requestId: reqId
             });
-            var rawJson = typeof __nativeFetch === 'function'
-              ? await __nativeFetch(requestJson)
-              : await __omniFetch(url, requestJson);
-            var res = JSON.parse(rawJson);
-            return new ResponseShim(res.body || '', {
-              ok: !!res.ok,
-              status: res.status || 0,
-              statusText: res.statusText || '',
-              url: res.url || url,
-              headers: res.headers || {}
-            });
+            try {
+              var rawJson = typeof __nativeFetch === 'function'
+                ? await __nativeFetch(requestJson)
+                : await __omniFetch(url, requestJson);
+              if (signal && signal.aborted) {
+                var postAbortErr = (signal.reason instanceof Error) ? signal.reason : new Error('The operation was aborted');
+                postAbortErr.name = postAbortErr.name || 'AbortError';
+                throw postAbortErr;
+              }
+              var res = JSON.parse(rawJson);
+              if (res.aborted) {
+                var abortedErr = new Error(res.error || 'The operation was aborted');
+                abortedErr.name = 'AbortError';
+                throw abortedErr;
+              }
+              return new ResponseShim(res.body || '', {
+                ok: !!res.ok,
+                status: res.status || 0,
+                statusText: res.statusText || '',
+                url: res.url || url,
+                headers: res.headers || {},
+                redirected: !!(res.url && res.url !== url)
+              });
+            } finally {
+              if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+                signal.removeEventListener('abort', onAbort);
+              }
+            }
           };
 
           function URLSearchParamsShim(init) {
@@ -962,9 +1156,10 @@ internal object JsPluginBootstrapScript {
               return dollar;
             }
           };
+          cheerioModule.default = cheerioModule;
           g.cheerio = cheerioModule;
 
-          // Axios wrapper over fetch
+          // Axios wrapper over fetch with redirect URL metadata, signal & timeout support
           async function axiosRequest(configOrUrl, maybeConfig) {
             var cfg = typeof configOrUrl === 'string'
               ? Object.assign({ url: configOrUrl }, maybeConfig || {})
@@ -985,12 +1180,29 @@ internal object JsPluginBootstrapScript {
                 headers['Content-Type'] = 'application/json';
               }
             }
-            var resp = await g.fetch(url, {
-              method: (cfg.method || 'GET').toUpperCase(),
-              headers: headers,
-              body: body !== undefined && body !== null ? String(body) : null,
-              redirect: cfg.maxRedirects === 0 ? 'manual' : 'follow'
-            });
+            var signal = cfg.signal || null;
+            var timeoutTimer = null;
+            if (!signal && typeof cfg.timeout === 'number' && cfg.timeout > 0) {
+              var ac = new g.AbortController();
+              signal = ac.signal;
+              timeoutTimer = g.setTimeout(function() {
+                var tErr = new Error('timeout of ' + cfg.timeout + 'ms exceeded');
+                tErr.name = 'TimeoutError';
+                ac.abort(tErr);
+              }, cfg.timeout);
+            }
+            var resp;
+            try {
+              resp = await g.fetch(url, {
+                method: (cfg.method || 'GET').toUpperCase(),
+                headers: headers,
+                body: body !== undefined && body !== null ? String(body) : null,
+                redirect: cfg.maxRedirects === 0 ? 'manual' : 'follow',
+                signal: signal
+              });
+            } finally {
+              if (timeoutTimer !== null) g.clearTimeout(timeoutTimer);
+            }
             var text = await resp.text();
             var data = text;
             if (cfg.responseType !== 'text') {
@@ -1000,7 +1212,18 @@ internal object JsPluginBootstrapScript {
               }
             }
             var plainHeaders = resp.headers ? resp.headers._map : {};
-            var result = { data: data, status: resp.status, statusText: resp.statusText, headers: plainHeaders, config: cfg, request: { responseURL: resp.url } };
+            var finalUrl = resp.url || url;
+            var result = {
+              data: data,
+              status: resp.status,
+              statusText: resp.statusText,
+              headers: plainHeaders,
+              config: cfg,
+              request: {
+                responseURL: finalUrl,
+                res: { responseUrl: finalUrl }
+              }
+            };
             if (!resp.ok && (!cfg.validateStatus || !cfg.validateStatus(resp.status))) {
               var err = new Error('Request failed with status code ' + resp.status);
               err.response = result;
@@ -1008,14 +1231,34 @@ internal object JsPluginBootstrapScript {
             }
             return result;
           }
+          function mergeAxiosConfig(defaults, overrides) {
+            var d = defaults || {};
+            var c = overrides || {};
+            var merged = Object.assign({}, d, c);
+            if (d.headers || c.headers) {
+              merged.headers = Object.assign({}, d.headers || {}, c.headers || {});
+            }
+            return merged;
+          }
           axiosRequest.get = function(url, cfg) { return axiosRequest(Object.assign({}, cfg || {}, { method: 'GET', url: url })); };
           axiosRequest.post = function(url, data, cfg) { return axiosRequest(Object.assign({}, cfg || {}, { method: 'POST', url: url, data: data })); };
+          axiosRequest.put = function(url, data, cfg) { return axiosRequest(Object.assign({}, cfg || {}, { method: 'PUT', url: url, data: data })); };
+          axiosRequest.patch = function(url, data, cfg) { return axiosRequest(Object.assign({}, cfg || {}, { method: 'PATCH', url: url, data: data })); };
+          axiosRequest.delete = function(url, cfg) { return axiosRequest(Object.assign({}, cfg || {}, { method: 'DELETE', url: url })); };
           axiosRequest.head = function(url, cfg) { return axiosRequest(Object.assign({}, cfg || {}, { method: 'HEAD', url: url })); };
           axiosRequest.create = function(defaults) {
             var d = defaults || {};
-            var inst = function(c) { return axiosRequest(Object.assign({}, d, c || {})); };
-            inst.get = function(u, c) { return axiosRequest(Object.assign({}, d, c || {}, { method: 'GET', url: u })); };
-            inst.post = function(u, data, c) { return axiosRequest(Object.assign({}, d, c || {}, { method: 'POST', url: u, data: data })); };
+            var inst = function(c, maybeCfg) {
+              var extra = typeof c === 'string' ? Object.assign({ url: c }, maybeCfg || {}) : (c || {});
+              return axiosRequest(mergeAxiosConfig(d, extra));
+            };
+            inst.get = function(u, c) { return axiosRequest(mergeAxiosConfig(d, Object.assign({}, c || {}, { method: 'GET', url: u }))); };
+            inst.post = function(u, data, c) { return axiosRequest(mergeAxiosConfig(d, Object.assign({}, c || {}, { method: 'POST', url: u, data: data }))); };
+            inst.put = function(u, data, c) { return axiosRequest(mergeAxiosConfig(d, Object.assign({}, c || {}, { method: 'PUT', url: u, data: data }))); };
+            inst.patch = function(u, data, c) { return axiosRequest(mergeAxiosConfig(d, Object.assign({}, c || {}, { method: 'PATCH', url: u, data: data }))); };
+            inst.delete = function(u, c) { return axiosRequest(mergeAxiosConfig(d, Object.assign({}, c || {}, { method: 'DELETE', url: u }))); };
+            inst.head = function(u, c) { return axiosRequest(mergeAxiosConfig(d, Object.assign({}, c || {}, { method: 'HEAD', url: u }))); };
+            inst.defaults = d;
             return inst;
           };
           axiosRequest.default = axiosRequest;
@@ -1087,6 +1330,7 @@ internal object JsPluginBootstrapScript {
               }
             }
           };
+          CryptoJSModule.default = CryptoJSModule;
           g.CryptoJS = CryptoJSModule;
 
           // CommonJS require(...) shim for Nuvio plugins

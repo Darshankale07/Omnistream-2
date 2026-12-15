@@ -638,11 +638,11 @@ class JsPluginEngineAndOrchestratorTest {
                         "application/json",
                         """{"name":"CB Providers","scrapers":[{"id":"hdhub4u","name":"HDHub4u","filename":"providers/hdhub4u.js","enabled":true}]}""",
                     )
-                    url.contains("D3adlyRocket/Hindi-Nuvio") -> buildResponse(
+                    url.contains("NuvioPlugin/All-in-One-Nuvio") -> buildResponse(
                         chain.request(),
                         200,
                         "application/json",
-                        """{"name":"Hindi-Nuvio","scrapers":[{"id":"animesalt","name":"AnimeSalt","filename":"providers/animesalt.js","enabled":true}]}""",
+                        """{"name":"All-in-One Nuvio","scrapers":[{"id":"animesalt","name":"AnimeSalt","filename":"providers/animesalt.js","enabled":true}]}""",
                     )
                     url.contains("manifest.json") -> buildResponse(
                         chain.request(),
@@ -675,6 +675,6 @@ class JsPluginEngineAndOrchestratorTest {
         assertEquals(2, pluginRepoItems.size)
         assertTrue(pluginRepoItems.all { it.status == ProviderHealthItemStatus.HEALTHY || it.status == ProviderHealthItemStatus.DEGRADED })
         assertTrue(pluginRepoItems.any { it.id == "cb_providers" && it.detail.contains("1 JS plugin") })
-        assertTrue(pluginRepoItems.any { it.id == "hindi_nuvio" && it.detail.contains("1 JS plugin") })
+        assertTrue(pluginRepoItems.any { it.id == "all_in_one_nuvio" && it.detail.contains("1 JS plugin") })
     }
 }

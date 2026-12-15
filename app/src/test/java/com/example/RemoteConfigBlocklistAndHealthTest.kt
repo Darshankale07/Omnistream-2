@@ -127,8 +127,8 @@ class RemoteConfigBlocklistAndHealthTest {
             config.pluginRepositories.first { it.id == "cb_providers" }.baseUrl,
         )
         assertEquals(
-            "https://raw.githubusercontent.com/D3adlyRocket/Hindi-Nuvio/refs/heads/main/manifest.json",
-            config.pluginRepositories.first { it.id == "hindi_nuvio" }.baseUrl,
+            "https://raw.githubusercontent.com/NuvioPlugin/All-in-One-Nuvio/refs/heads/main/manifest.json",
+            config.pluginRepositories.first { it.id == "all_in_one_nuvio" }.baseUrl,
         )
 
         // Enabled Stremio addons (4 active; nuviostreams.hayd.uk and webstreamr.hayd.uk removed)
@@ -143,18 +143,14 @@ class RemoteConfigBlocklistAndHealthTest {
         val streamCapable = repo.getStreamCapableStremioAddonEndpoints()
         assertEquals(listOf("webstreamr_mbg", "desiflix"), streamCapable.map { it.id })
 
-        // Active on-device extractors: dead hardcoded movie/embed/HiAnime/AnimeSalt scrapers disabled
-        // in favor of JS plugins + Stremio addons; AllAnime + WatchAnimeWorld remain active.
+        // All 8 legacy hardcoded extractors disabled in favor of JS plugins + Stremio addons
         assertEquals(0, config.directEmbedMovieDomains.size)
         assertEquals(0, config.hindiMovieDomains.size)
-        assertEquals(1, config.hindiAnimeDomains.size)
-        assertEquals(1, config.animeMirrorDomains.size)
+        assertEquals(0, config.hindiAnimeDomains.size)
+        assertEquals(0, config.animeMirrorDomains.size)
         assertEquals(4, config.allConfiguredStremioAddons.size)
         assertEquals(8, config.allConfiguredExtractors.size)
-        assertEquals(
-            setOf("allanime_sub_dub", "hindi_anime_primary"),
-            config.allConfiguredExtractors.filter { it.enabled }.map { it.id }.toSet(),
-        )
+        assertTrue(config.allConfiguredExtractors.none { it.enabled })
         assertTrue(config.allConfiguredExtractors.none { it.isPlaceholder })
 
         assertTrue(UrlSecurity.isPlaceholderProviderUrl("https://YOUR-ACTIVE-HTTP-ADDON-DOMAIN/manifest.json"))
