@@ -461,6 +461,74 @@ class SecureSettingsStore(
         .distinct()
         .toList()
 
+    // --- Custom JS Plugin Repository Manifests & Per-Plugin Toggles ---
+
+    val customJsPluginRepoUrls: Flow<List<String>> = dataStore.data.map { prefs ->
+        decodeManifestUrls(prefs[KEY_CUSTOM_JS_PLUGIN_REPOS])
+    }
+
+    suspend fun getCustomJsPluginRepoUrls(): List<String> = withContext(Dispatchers.IO) {
+        customJsPluginRepoUrls.first()
+    }
+
+    suspend fun addCustomJsPluginRepoUrl(rawUrl: String): Boolean = withContext(Dispatchers.IO) {
+        val safe = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(rawUrl)?.trimEnd('/')
+            ?: return@withContext false
+        dataStore.edit { prefs ->
+            val current = decodeManifestUrls(prefs[KEY_CUSTOM_JS_PLUGIN_REPOS]).toMutableList()
+            if (current.none { it.equals(safe, ignoreCase = true) }) {
+                current.add(safe)
+            }
+            prefs[KEY_CUSTOM_JS_PLUGIN_REPOS] = current.joinToString("\n")
+        }
+        true
+    }
+
+    suspend fun removeCustomJsPluginRepoUrl(url: String) = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs ->
+            val remaining = decodeManifestUrls(prefs[KEY_CUSTOM_JS_PLUGIN_REPOS])
+                .filterNot { it.equals(url.trim(), ignoreCase = true) }
+            if (remaining.isEmpty()) {
+                prefs.remove(KEY_CUSTOM_JS_PLUGIN_REPOS)
+            } else {
+                prefs[KEY_CUSTOM_JS_PLUGIN_REPOS] = remaining.joinToString("\n")
+            }
+        }
+    }
+
+    val disabledJsPluginIds: Flow<Set<String>> = dataStore.data.map { prefs ->
+        decodePluginIdSet(prefs[KEY_DISABLED_JS_PLUGIN_IDS])
+    }
+
+    suspend fun getDisabledJsPluginIds(): Set<String> = withContext(Dispatchers.IO) {
+        disabledJsPluginIds.first()
+    }
+
+    suspend fun setJsPluginEnabled(pluginId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        val cleanId = pluginId.trim().lowercase()
+        if (cleanId.isEmpty()) return@withContext
+        dataStore.edit { prefs ->
+            val current = decodePluginIdSet(prefs[KEY_DISABLED_JS_PLUGIN_IDS]).toMutableSet()
+            if (enabled) {
+                current.remove(cleanId)
+            } else {
+                current.add(cleanId)
+            }
+            if (current.isEmpty()) {
+                prefs.remove(KEY_DISABLED_JS_PLUGIN_IDS)
+            } else {
+                prefs[KEY_DISABLED_JS_PLUGIN_IDS] = current.sorted().joinToString("\n")
+            }
+        }
+    }
+
+    private fun decodePluginIdSet(raw: String?): Set<String> = raw
+        .orEmpty()
+        .lineSequence()
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .toSet()
+
     val providersConfigUrlOverride: Flow<String?> = dataStore.data.map { prefs ->
         UrlSecurity.sanitizeConfiguredProviderUrlOrNull(prefs[KEY_PROVIDERS_CONFIG_URL])
     }
@@ -492,6 +560,8 @@ class SecureSettingsStore(
             prefs.remove(KEY_ENRICHMENT_PROXY_BASE_URL)
             prefs.remove(KEY_STREMIO_ADDONS)
             prefs.remove(KEY_PROVIDERS_CONFIG_URL)
+            prefs.remove(KEY_CUSTOM_JS_PLUGIN_REPOS)
+            prefs.remove(KEY_DISABLED_JS_PLUGIN_IDS)
         }
     }
 
@@ -790,5 +860,7 @@ class SecureSettingsStore(
         private val KEY_MOBILE_DATA_SAVER_MAX_QUALITY = stringPreferencesKey("mobile_data_saver_max_quality")
         private val KEY_LAST_UPDATE_CHECK_MS = stringPreferencesKey("github_updater_last_check_ms")
         private val KEY_DISMISSED_UPDATE_TAG = stringPreferencesKey("github_updater_dismissed_tag")
+        private val KEY_CUSTOM_JS_PLUGIN_REPOS = stringPreferencesKey("custom_js_plugin_repo_urls")
+        private val KEY_DISABLED_JS_PLUGIN_IDS = stringPreferencesKey("disabled_js_plugin_ids")
     }
 }

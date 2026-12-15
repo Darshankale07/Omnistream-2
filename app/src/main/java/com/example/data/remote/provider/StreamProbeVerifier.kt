@@ -141,6 +141,8 @@ object StreamContentFilter {
 
     private val PLAYABLE_CONTENT_TYPE_PREFIXES = listOf(
         "video/",
+        "application/mp4",
+        "application/x-matroska",
         "application/vnd.apple.mpegurl",
         "application/x-mpegurl",
         "audio/mpegurl",
@@ -643,29 +645,72 @@ class HttpStreamProbeVerifier(
 
             val normalizedType = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
             val isBinaryVideoContainer = looksLikeVideoMagicBytes(bytes)
+            val isOctetOrGenericBinary = normalizedType == "application/octet-stream" ||
+                normalizedType == "binary/octet-stream" ||
+                normalizedType.isEmpty()
+            val totalBytes = parseTotalBytesFromRangeOrLength(response)
+            val isTrustedDirectMediaBinary = isOctetOrGenericBinary &&
+                !looksLikeJsonOrXmlText(textPreview) &&
+                (
+                    isBinaryVideoContainer ||
+                        looksLikeDirectVideoUrl(finalUrl) ||
+                        (totalBytes != null && totalBytes >= StreamContentFilter.MIN_PROGRESSIVE_VIDEO_BYTES)
+                    )
+
             if (StreamContentFilter.isPlayableContentType(contentType) ||
-                (isBinaryVideoContainer && (
-                    normalizedType == "application/octet-stream" ||
-                        normalizedType == "binary/octet-stream" ||
-                        normalizedType == "text/plain" ||
-                        normalizedType.isEmpty()
-                    ))
+                isTrustedDirectMediaBinary ||
+                (isBinaryVideoContainer && normalizedType == "text/plain")
             ) {
-                val totalBytes = parseTotalBytesFromRangeOrLength(response)
                 if (!isLive && totalBytes != null && totalBytes in 1L until StreamContentFilter.MIN_PROGRESSIVE_VIDEO_BYTES) {
                     return StreamProbeResult.Rejected("Video file too small ($totalBytes bytes)", response.code)
                 }
                 val latency = (clock() - startedAt).coerceAtLeast(1L)
+                val inferredMime = when {
+                    StreamContentFilter.isPlayableContentType(contentType) -> normalizedType
+                    isMatroskaMagicBytes(bytes) || finalUrl.lowercase().contains(".mkv") -> "video/x-matroska"
+                    finalUrl.lowercase().contains(".webm") -> "video/webm"
+                    else -> "video/mp4"
+                }
                 return StreamProbeResult.Verified(
                     latencyMs = latency,
                     resolvedUrl = finalUrl,
-                    detectedMimeType = if (StreamContentFilter.isPlayableContentType(contentType)) normalizedType else "video/mp4",
+                    detectedMimeType = inferredMime,
                 )
             }
 
             return StreamProbeResult.Rejected("Unrecognized non-media stream payload", response.code)
         }
     }
+
+    private fun looksLikeDirectVideoUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains(".mp4") ||
+            lower.contains(".mkv") ||
+            lower.contains(".webm") ||
+            lower.contains(".ts") ||
+            lower.contains("videoplayback") ||
+            lower.contains("googleusercontent.com") ||
+            lower.contains("googlevideo.com") ||
+            lower.contains("pixeldrain.com/api/file") ||
+            lower.contains("hubcloud") ||
+            lower.contains("fsl-lover") ||
+            lower.contains("r2.dev")
+    }
+
+    private fun looksLikeJsonOrXmlText(snippet: String): Boolean {
+        val trimmed = snippet.trimStart()
+        if (trimmed.isEmpty()) return false
+        return (trimmed.startsWith("{") && trimmed.contains("\":")) ||
+            trimmed.startsWith("<?xml", ignoreCase = true) ||
+            trimmed.startsWith("<error", ignoreCase = true)
+    }
+
+    private fun isMatroskaMagicBytes(bytes: ByteArray): Boolean =
+        bytes.size >= 4 &&
+            bytes[0] == 0x1A.toByte() &&
+            bytes[1] == 0x45.toByte() &&
+            bytes[2] == 0xDF.toByte() &&
+            bytes[3] == 0xA3.toByte()
 
     private fun applySanitizedHeaders(builder: Request.Builder, headers: Map<String, String>) {
         var hasUserAgent = false

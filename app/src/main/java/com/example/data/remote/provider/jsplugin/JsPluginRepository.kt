@@ -1,0 +1,372 @@
+package com.example.data.remote.provider.jsplugin
+
+import android.content.Context
+import com.example.anime.data.remote.config.RemoteProviderConfigRepository
+import com.example.core.AppLogger
+import com.example.core.UrlSecurity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+data class JsPluginRepoEndpoint(
+    val id: String,
+    val manifestUrl: String,
+    val priority: Int = 1,
+    val isUserAdded: Boolean = false,
+)
+
+/**
+ * Fetches Nuvio-compatible JS plugin repository manifests (`SA7ANI/cb-providers`,
+ * `D3adlyRocket/Hindi-Nuvio`, plus custom user-added GitHub repos) and caches downloaded
+ * `.js` scraper scripts locally in `filesDir/js_plugins/` with a 12-hour TTL.
+ */
+class JsPluginRepository(
+    private val cacheRootDir: File,
+    baseHttpClient: OkHttpClient,
+    private val repoEndpointsProvider: suspend () -> List<JsPluginRepoEndpoint>,
+    private val disabledPluginIdsProvider: suspend () -> Set<String> = { emptySet() },
+    private val cacheTtlMs: Long = DEFAULT_CACHE_TTL_MS,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) {
+    constructor(
+        context: Context,
+        httpClient: OkHttpClient,
+        remoteProviderConfigRepository: RemoteProviderConfigRepository,
+        disabledPluginIdsProvider: suspend () -> Set<String>,
+        userAddedRepoUrlsProvider: suspend () -> List<String>,
+    ) : this(
+        cacheRootDir = File(context.filesDir, "js_plugins"),
+        baseHttpClient = httpClient,
+        repoEndpointsProvider = {
+            val userUrls = userAddedRepoUrlsProvider()
+                .mapNotNull { UrlSecurity.sanitizeHttpsUrlOrNull(it) }
+                .toSet()
+            remoteProviderConfigRepository.getPluginRepositoryEndpoints().map { ep ->
+                JsPluginRepoEndpoint(
+                    id = ep.id,
+                    manifestUrl = ep.baseUrl,
+                    priority = ep.priority,
+                    isUserAdded = ep.baseUrl in userUrls || ep.id.startsWith("user_plugin_repo"),
+                )
+            }
+        },
+        disabledPluginIdsProvider = disabledPluginIdsProvider,
+    )
+
+    private val fetchClient: OkHttpClient = baseHttpClient.newBuilder()
+        .connectTimeout(6_000L, TimeUnit.MILLISECONDS)
+        .readTimeout(10_000L, TimeUnit.MILLISECONDS)
+        .callTimeout(12_000L, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private val catalogMutex = Mutex()
+    private val scriptMemoryCache = ConcurrentHashMap<String, CachedTextEntry>()
+
+    @Volatile
+    private var cachedSnapshot: JsPluginCatalogSnapshot? = null
+
+    @Volatile
+    private var lastCatalogLoadedAtMs: Long = 0L
+
+    private data class CachedTextEntry(
+        val content: String,
+        val fetchedAtMs: Long,
+    )
+
+    suspend fun loadCatalog(forceRefresh: Boolean = false): JsPluginCatalogSnapshot = withContext(Dispatchers.IO) {
+        val now = clock()
+        val disabledIds = runCatching { disabledPluginIdsProvider() }.getOrDefault(emptySet())
+            .map { it.trim().lowercase() }
+            .toSet()
+
+        if (!forceRefresh) {
+            val existing = cachedSnapshot
+            if (existing != null && (now - lastCatalogLoadedAtMs) < cacheTtlMs) {
+                return@withContext applyDisabledState(existing, disabledIds)
+            }
+        }
+
+        catalogMutex.withLock {
+            val recheckNow = clock()
+            if (!forceRefresh) {
+                val existing = cachedSnapshot
+                if (existing != null && (recheckNow - lastCatalogLoadedAtMs) < cacheTtlMs) {
+                    return@withLock applyDisabledState(existing, disabledIds)
+                }
+            }
+
+            ensureCacheDir()
+            val endpoints = runCatching { repoEndpointsProvider() }.getOrDefault(emptyList())
+                .sortedBy { it.priority }
+
+            val results = coroutineScope {
+                endpoints.map { endpoint ->
+                    async(Dispatchers.IO) {
+                        fetchRepositoryManifest(endpoint, forceRefresh, recheckNow)
+                    }
+                }.awaitAll()
+            }
+
+            val repoStatuses = mutableListOf<JsPluginRepoStatus>()
+            val allPlugins = mutableListOf<LoadedJsPluginInfo>()
+            val seenScriptUrls = HashSet<String>()
+
+            results.forEach { (status, manifest) ->
+                val manifestPlugins = manifest?.plugins.orEmpty()
+                var enabledCount = 0
+                manifestPlugins.forEach { desc ->
+                    if (!seenScriptUrls.add(desc.scriptUrl)) return@forEach
+                    val enabledByUser = !isPluginDisabled(desc, disabledIds)
+                    if (desc.enabledInManifest && enabledByUser) enabledCount++
+                    allPlugins += LoadedJsPluginInfo(
+                        descriptor = desc,
+                        isEnabledByUser = enabledByUser,
+                        isScriptCached = scriptFileFor(desc.scriptUrl).isFile,
+                    )
+                }
+                repoStatuses += status.copy(
+                    pluginCount = manifestPlugins.size,
+                    enabledPluginCount = enabledCount,
+                )
+            }
+
+            val sortedPlugins = allPlugins.sortedWith(
+                compareBy<LoadedJsPluginInfo> { it.descriptor.priorityRank() }
+                    .thenBy { it.descriptor.name.lowercase() },
+            )
+
+            val snapshot = JsPluginCatalogSnapshot(
+                repositories = repoStatuses,
+                plugins = sortedPlugins,
+            )
+            cachedSnapshot = snapshot
+            lastCatalogLoadedAtMs = recheckNow
+            snapshot
+        }
+    }
+
+    suspend fun getActivePlugins(forceRefresh: Boolean = false): List<NuvioPluginDescriptor> =
+        loadCatalog(forceRefresh = forceRefresh).plugins
+            .filter { it.isActive }
+            .map { it.descriptor }
+
+    suspend fun loadScriptSource(
+        plugin: NuvioPluginDescriptor,
+        forceRefresh: Boolean = false,
+    ): String? = withContext(Dispatchers.IO) {
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(plugin.scriptUrl) ?: return@withContext null
+        val now = clock()
+
+        if (!forceRefresh) {
+            scriptMemoryCache[safeUrl]?.let { mem ->
+                if ((now - mem.fetchedAtMs) < cacheTtlMs && mem.content.isNotBlank()) {
+                    return@withContext mem.content
+                }
+            }
+            val diskFile = scriptFileFor(safeUrl)
+            if (diskFile.isFile && (now - diskFile.lastModified()) < cacheTtlMs) {
+                val cached = runCatching { diskFile.readText() }.getOrNull()
+                if (!cached.isNullOrBlank()) {
+                    scriptMemoryCache[safeUrl] = CachedTextEntry(cached, diskFile.lastModified())
+                    return@withContext cached
+                }
+            }
+        }
+
+        val fetched = downloadText(safeUrl)
+        if (!fetched.isNullOrBlank()) {
+            ensureCacheDir()
+            val diskFile = scriptFileFor(safeUrl)
+            runCatching {
+                diskFile.writeText(fetched)
+                diskFile.setLastModified(now)
+            }
+            scriptMemoryCache[safeUrl] = CachedTextEntry(fetched, now)
+            return@withContext fetched
+        }
+
+        // Offline fallback: return stale cached script if present
+        val staleFile = scriptFileFor(safeUrl)
+        if (staleFile.isFile) {
+            return@withContext runCatching { staleFile.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        scriptMemoryCache[safeUrl]?.content?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun clearCache() = withContext(Dispatchers.IO) {
+        scriptMemoryCache.clear()
+        cachedSnapshot = null
+        lastCatalogLoadedAtMs = 0L
+        runCatching {
+            if (cacheRootDir.exists()) {
+                cacheRootDir.listFiles()?.forEach { it.delete() }
+            }
+        }
+    }
+
+    private fun fetchRepositoryManifest(
+        endpoint: JsPluginRepoEndpoint,
+        forceRefresh: Boolean,
+        nowMs: Long,
+    ): Pair<JsPluginRepoStatus, NuvioRepoManifest?> {
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(endpoint.manifestUrl)
+            ?: return JsPluginRepoStatus(
+                repoId = endpoint.id,
+                displayName = endpoint.id,
+                manifestUrl = endpoint.manifestUrl,
+                isUserAdded = endpoint.isUserAdded,
+                isLoaded = false,
+                errorMessage = "Invalid or non-HTTPS manifest URL",
+            ) to null
+
+        val manifestFile = manifestFileFor(safeUrl)
+        var rawJson: String? = null
+        var syncedAt = nowMs
+        var fetchError: String? = null
+
+        if (!forceRefresh && manifestFile.isFile && (nowMs - manifestFile.lastModified()) < cacheTtlMs) {
+            rawJson = runCatching { manifestFile.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
+            syncedAt = manifestFile.lastModified()
+        }
+
+        if (rawJson == null) {
+            try {
+                rawJson = downloadTextOrThrow(safeUrl)
+                ensureCacheDir()
+                runCatching {
+                    manifestFile.writeText(rawJson)
+                    manifestFile.setLastModified(nowMs)
+                }
+                syncedAt = nowMs
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                fetchError = e.message ?: "Failed to fetch manifest"
+                AppLogger.w("JsPluginRepository", "Manifest fetch failed for $safeUrl", e)
+                // Offline fallback to stale disk manifest
+                if (manifestFile.isFile) {
+                    rawJson = runCatching { manifestFile.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
+                    syncedAt = manifestFile.lastModified()
+                }
+            }
+        }
+
+        if (rawJson.isNullOrBlank()) {
+            return JsPluginRepoStatus(
+                repoId = endpoint.id,
+                displayName = endpoint.id,
+                manifestUrl = safeUrl,
+                isUserAdded = endpoint.isUserAdded,
+                isLoaded = false,
+                errorMessage = fetchError ?: "Empty manifest response",
+            ) to null
+        }
+
+        return try {
+            val parsed = NuvioManifestParser.parseRepositoryManifest(
+                repoId = endpoint.id,
+                manifestUrl = safeUrl,
+                rawJson = rawJson,
+            )
+            JsPluginRepoStatus(
+                repoId = endpoint.id,
+                displayName = parsed.name,
+                manifestUrl = safeUrl,
+                isUserAdded = endpoint.isUserAdded,
+                isLoaded = true,
+                pluginCount = parsed.plugins.size,
+                lastSyncedAtMs = syncedAt,
+                errorMessage = fetchError?.let { "Using cached manifest ($it)" },
+            ) to parsed
+        } catch (e: Exception) {
+            AppLogger.w("JsPluginRepository", "Manifest parse failed for $safeUrl", e)
+            JsPluginRepoStatus(
+                repoId = endpoint.id,
+                displayName = endpoint.id,
+                manifestUrl = safeUrl,
+                isUserAdded = endpoint.isUserAdded,
+                isLoaded = false,
+                errorMessage = "Invalid manifest JSON: ${e.message}",
+            ) to null
+        }
+    }
+
+    private fun downloadText(url: String): String? =
+        runCatching { downloadTextOrThrow(url) }.getOrNull()
+
+    private fun downloadTextOrThrow(url: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json, text/plain, */*")
+            .get()
+            .build()
+        fetchClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}")
+            }
+            val body = resp.body?.string().orEmpty()
+            if (body.isBlank()) throw IllegalStateException("Empty response")
+            return body
+        }
+    }
+
+    private fun applyDisabledState(
+        snapshot: JsPluginCatalogSnapshot,
+        disabledIds: Set<String>,
+    ): JsPluginCatalogSnapshot {
+        val updatedPlugins = snapshot.plugins.map { info ->
+            info.copy(
+                isEnabledByUser = !isPluginDisabled(info.descriptor, disabledIds),
+                isScriptCached = scriptFileFor(info.descriptor.scriptUrl).isFile,
+            )
+        }
+        val enabledPerRepo = updatedPlugins
+            .filter { it.isActive }
+            .groupingBy { it.descriptor.repoId }
+            .eachCount()
+        val updatedRepos = snapshot.repositories.map { repo ->
+            repo.copy(enabledPluginCount = enabledPerRepo[repo.repoId] ?: 0)
+        }
+        return JsPluginCatalogSnapshot(
+            repositories = updatedRepos,
+            plugins = updatedPlugins,
+        )
+    }
+
+    private fun isPluginDisabled(descriptor: NuvioPluginDescriptor, disabledIds: Set<String>): Boolean =
+        descriptor.qualifiedId in disabledIds || descriptor.id.lowercase() in disabledIds
+
+    private fun ensureCacheDir() {
+        if (!cacheRootDir.exists()) {
+            cacheRootDir.mkdirs()
+        }
+    }
+
+    private fun manifestFileFor(url: String): File =
+        File(cacheRootDir, "manifest_${sha256Short(url)}.json")
+
+    private fun scriptFileFor(url: String): File =
+        File(cacheRootDir, "script_${sha256Short(url)}.js")
+
+    private fun sha256Short(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        const val DEFAULT_CACHE_TTL_MS: Long = 12L * 60L * 60L * 1000L
+    }
+}

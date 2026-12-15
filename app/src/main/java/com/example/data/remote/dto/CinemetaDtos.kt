@@ -36,6 +36,7 @@ data class CinemetaTrailerStreamDto(
 data class CinemetaMetaDto(
     val id: String? = null,
     @Json(name = "imdb_id") val imdbId: String? = null,
+    @Json(name = "moviedb_id") val moviedbId: Long? = null,
     val type: String? = null,
     val name: String? = null,
     val poster: String? = null,

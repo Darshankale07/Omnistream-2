@@ -6,6 +6,8 @@ import com.example.anime.data.remote.config.RemoteProviderConfigRepository
 import com.example.anime.data.remote.config.ResolvedFilterRules
 import com.example.anime.data.remote.config.ResolvedProviderDefaults
 import com.example.core.UrlSecurity
+import com.example.data.remote.provider.jsplugin.JsPluginEngine
+import com.example.data.remote.provider.jsplugin.NuvioManifestParser
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.MediaSource
 import kotlinx.coroutines.CancellationException
@@ -34,6 +36,7 @@ enum class ProviderHealthItemStatus {
 enum class ProviderHealthCategory(val displayTitle: String) {
     DNS("Encrypted DNS"),
     METADATA("Metadata Sources"),
+    JS_PLUGIN_REPO("JS Plugin Repositories"),
     STREMIO_ADDON("Stremio Addons"),
     ON_DEVICE_EXTRACTOR("On-Device Extractors"),
 }
@@ -98,7 +101,8 @@ data class ProviderHealthReport(
 
     val providerItems: List<ProviderHealthCheckItem>
         get() = items.filter {
-            it.category == ProviderHealthCategory.STREMIO_ADDON ||
+            it.category == ProviderHealthCategory.JS_PLUGIN_REPO ||
+                it.category == ProviderHealthCategory.STREMIO_ADDON ||
                 it.category == ProviderHealthCategory.ON_DEVICE_EXTRACTOR
         }
 }
@@ -145,6 +149,7 @@ class ProviderHealthDiagnosticsService(
     baseHttpClient: OkHttpClient,
     private val activeDohPresetProvider: suspend () -> String = { "cloudflare" },
     private val mirrorHealthScorer: MirrorHealthScorer? = null,
+    private val jsPluginEngine: JsPluginEngine? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
 
@@ -240,6 +245,19 @@ class ProviderHealthDiagnosticsService(
                             )
                         },
                     )
+
+                    // 2b. Nuvio-compatible JS Plugin Repositories
+                    config.allConfiguredPluginRepos.forEach { entry ->
+                        add(
+                            async {
+                                diagnoseJsPluginRepository(
+                                    client = probeClient,
+                                    entry = entry,
+                                    timeoutMs = timeoutMs,
+                                )
+                            },
+                        )
+                    }
 
                     // 3. Stremio addons (enabled, disabled, placeholder, blocked, and user-added)
                     config.allConfiguredStremioAddons.forEach { entry ->
@@ -548,6 +566,120 @@ class ProviderHealthDiagnosticsService(
         )
     }
 
+    private suspend fun diagnoseJsPluginRepository(
+        client: OkHttpClient,
+        entry: ConfiguredProviderDiagnosticEntry,
+        timeoutMs: Long,
+    ): ProviderHealthCheckItem {
+        if (entry.isBlocked || StreamContentFilter.isBlockedAddonEndpoint(entry.id, entry.url)) {
+            return ProviderHealthCheckItem(
+                id = entry.id,
+                name = entry.name,
+                category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                status = ProviderHealthItemStatus.BLOCKED,
+                url = entry.url,
+                detail = "Blocked by dynamic filter rules",
+                priority = entry.priority,
+                isUserAdded = entry.isUserAdded,
+            )
+        }
+        if (!entry.enabled) {
+            return ProviderHealthCheckItem(
+                id = entry.id,
+                name = entry.name,
+                category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                status = ProviderHealthItemStatus.DISABLED,
+                url = entry.url,
+                detail = "Disabled in providers.json",
+                priority = entry.priority,
+                isUserAdded = entry.isUserAdded,
+            )
+        }
+        val started = clock()
+        return withTimeoutOrNull(timeoutMs) {
+            try {
+                val request = Request.Builder()
+                    .url(entry.url)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val latency = (clock() - started).coerceAtLeast(1L)
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        return@withTimeoutOrNull ProviderHealthCheckItem(
+                            id = entry.id,
+                            name = entry.name,
+                            category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                            status = ProviderHealthItemStatus.OFFLINE,
+                            url = entry.url,
+                            latencyMs = latency,
+                            httpStatus = response.code,
+                            detail = "HTTP ${response.code}",
+                            priority = entry.priority,
+                            isUserAdded = entry.isUserAdded,
+                        )
+                    }
+                    val parsed = runCatching {
+                        NuvioManifestParser.parseRepositoryManifest(entry.id, entry.url, body)
+                    }.getOrNull()
+                    if (parsed == null || parsed.plugins.isEmpty()) {
+                        return@withTimeoutOrNull ProviderHealthCheckItem(
+                            id = entry.id,
+                            name = entry.name,
+                            category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                            status = ProviderHealthItemStatus.OFFLINE,
+                            url = entry.url,
+                            latencyMs = latency,
+                            httpStatus = response.code,
+                            detail = "Invalid or empty JS plugin manifest",
+                            priority = entry.priority,
+                            isUserAdded = entry.isUserAdded,
+                        )
+                    }
+                    ProviderHealthCheckItem(
+                        id = entry.id,
+                        name = parsed.name.ifBlank { entry.name },
+                        category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                        status = if (latency > DEGRADED_LATENCY_MS) ProviderHealthItemStatus.DEGRADED else ProviderHealthItemStatus.HEALTHY,
+                        url = entry.url,
+                        latencyMs = latency,
+                        httpStatus = response.code,
+                        detail = "${parsed.plugins.size} JS plugins available (${latency}ms)",
+                        roles = listOf("js-plugins"),
+                        priority = entry.priority,
+                        isUserAdded = entry.isUserAdded,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val timedOut = e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException
+                ProviderHealthCheckItem(
+                    id = entry.id,
+                    name = entry.name,
+                    category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                    status = ProviderHealthItemStatus.OFFLINE,
+                    url = entry.url,
+                    detail = if (timedOut) "Timed out after ${timeoutMs}ms" else e.message?.take(80) ?: "Unreachable",
+                    priority = entry.priority,
+                    isUserAdded = entry.isUserAdded,
+                    isTimeout = timedOut,
+                )
+            }
+        } ?: ProviderHealthCheckItem(
+            id = entry.id,
+            name = entry.name,
+            category = ProviderHealthCategory.JS_PLUGIN_REPO,
+            status = ProviderHealthItemStatus.OFFLINE,
+            url = entry.url,
+            detail = "Timed out after ${timeoutMs}ms",
+            priority = entry.priority,
+            isUserAdded = entry.isUserAdded,
+            isTimeout = true,
+        )
+    }
+
     private suspend fun diagnoseStremioAddon(
         client: OkHttpClient,
         entry: ConfiguredProviderDiagnosticEntry,
@@ -833,12 +965,56 @@ class ProviderHealthDiagnosticsService(
         val perProviderTimeoutMs = ((config?.defaults?.probeTimeoutMs ?: 6_000L) * 2L).coerceIn(6_000L, 12_000L)
         val movieQuery = testQueries.firstOrNull { !it.source.isSeries && it.source != MediaSource.ANIME }
             ?: testQueries.first()
+        val hindiMovieQuery = testQueries.firstOrNull {
+            !it.source.isSeries && it.source != MediaSource.ANIME && it.preferredAudioLanguage == AudioLanguagePreference.HINDI
+        } ?: movieQuery
         val seriesQuery = testQueries.firstOrNull { it.source.isSeries && it.source != MediaSource.ANIME }
             ?: movieQuery
         val animeQuery = testQueries.firstOrNull { it.source == MediaSource.ANIME }
             ?: seriesQuery
 
         val rows = coroutineScope {
+            val jsPluginRowsDeferred = async {
+                val engine = jsPluginEngine ?: return@async emptyList<ProviderStreamResolutionRow>()
+                val movieDiag = runCatching {
+                    engine.runDiagnosticsForQuery(movieQuery, streamVerifier, maxPluginsToTest = 6)
+                }.getOrDefault(emptyList())
+                val animeDiag = runCatching {
+                    engine.runDiagnosticsForQuery(animeQuery, streamVerifier, maxPluginsToTest = 4)
+                }.getOrDefault(emptyList())
+                val merged = LinkedHashMap<String, ProviderStreamResolutionRow>()
+                movieDiag.forEach { d ->
+                    merged[d.pluginId] = ProviderStreamResolutionRow(
+                        providerId = "js_${d.pluginId}",
+                        providerName = "${d.pluginName} (JS • ${d.repoName})",
+                        category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                        queriedTargets = listOf("movie/tmdb:${movieQuery.effectiveTmdbId ?: movieQuery.exactId}"),
+                        rawCandidatesCount = d.rawCandidateCount,
+                        verifiedPlayableCount = d.verifiedCount,
+                        latencyMs = d.latencyMs,
+                        sampleStreamSummary = if (d.verifiedCount > 0) "${d.verifiedCount} playable (${d.latencyMs}ms)" else null,
+                        failureReason = d.errorMessage,
+                    )
+                }
+                animeDiag.forEach { d ->
+                    val existing = merged[d.pluginId]
+                    val target = "anime/tmdb:${animeQuery.effectiveTmdbId ?: animeQuery.exactId} S1E${animeQuery.episodeNumber ?: 1}"
+                    if (existing == null || d.verifiedCount > existing.verifiedPlayableCount) {
+                        merged[d.pluginId] = ProviderStreamResolutionRow(
+                            providerId = "js_${d.pluginId}",
+                            providerName = "${d.pluginName} (JS • ${d.repoName})",
+                            category = ProviderHealthCategory.JS_PLUGIN_REPO,
+                            queriedTargets = listOf(target),
+                            rawCandidatesCount = d.rawCandidateCount,
+                            verifiedPlayableCount = d.verifiedCount,
+                            latencyMs = d.latencyMs,
+                            sampleStreamSummary = if (d.verifiedCount > 0) "${d.verifiedCount} playable (${d.latencyMs}ms)" else null,
+                            failureReason = d.errorMessage,
+                        )
+                    }
+                }
+                merged.values.toList()
+            }
             val addonJobs = stremioAddons.map { addon ->
                 async {
                     diagnoseStremioStreamResolution(
@@ -857,6 +1033,7 @@ class ProviderHealthDiagnosticsService(
                         is HindiAnimeSiteExtractor,
                         is OnDeviceAnimeMirrorProvider,
                         -> animeQuery
+                        is HindiMovieSiteExtractor -> hindiMovieQuery
                         else -> movieQuery
                     }
                     diagnoseExtractorStreamResolution(
@@ -867,7 +1044,7 @@ class ProviderHealthDiagnosticsService(
                     )
                 }
             }
-            (addonJobs + extractorJobs).awaitAll()
+            jsPluginRowsDeferred.await() + (addonJobs + extractorJobs).awaitAll()
         }
 
         val summary = testQueries.joinToString(" • ") { q ->
@@ -1094,26 +1271,25 @@ class ProviderHealthDiagnosticsService(
                 preferredAudioLanguage = AudioLanguagePreference.AUTO,
             ),
             StreamQuery(
-                exactId = "tt0944947",
-                source = MediaSource.CINEMETA_SERIES,
-                title = "Game of Thrones",
-                imdbId = "tt0944947",
-                tmdbId = "1399",
-                seasonNumber = 1,
-                episodeNumber = 1,
-                preferredAudioLanguage = AudioLanguagePreference.AUTO,
+                exactId = "tt15354916",
+                source = MediaSource.CINEMETA_MOVIE,
+                title = "Jawan",
+                imdbId = "tt15354916",
+                tmdbId = "872906",
+                preferredAudioLanguage = AudioLanguagePreference.HINDI,
             ),
             StreamQuery(
-                exactId = "16498",
+                exactId = "21",
                 source = MediaSource.ANIME,
-                title = "Attack on Titan",
-                imdbId = "tt2560140",
-                anilistId = 16498,
-                malId = 16498,
-                kitsuId = 7442,
+                title = "One Piece",
+                imdbId = "tt0388629",
+                tmdbId = "37854",
+                anilistId = 21,
+                malId = 21,
+                kitsuId = 12,
                 seasonNumber = 1,
                 episodeNumber = 1,
-                preferredAudioLanguage = AudioLanguagePreference.AUTO,
+                preferredAudioLanguage = AudioLanguagePreference.HINDI,
             ),
         )
     }

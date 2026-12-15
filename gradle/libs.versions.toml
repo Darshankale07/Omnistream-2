@@ -44,6 +44,8 @@ media3 = "1.8.0"
 nextlibMedia3Ext = "1.8.0-0.9.0"
 workRuntime = "2.10.0"
 paletteKtx = "1.0.0"
+quickjsKt = "1.0.0-alpha13"
+jsoup = "1.18.3"
 
 
 [libraries]
@@ -110,6 +112,8 @@ androidx-media3-session = { group = "androidx.media3", name = "media3-session", 
 nextlib-media3ext = { group = "io.github.anilbeesetti", name = "nextlib-media3ext", version.ref = "nextlibMedia3Ext" }
 androidx-palette-ktx = { group = "androidx.palette", name = "palette-ktx", version.ref = "paletteKtx" }
 androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workRuntime" }
+quickjs-kt = { group = "io.github.dokar3", name = "quickjs-kt", version.ref = "quickjsKt" }
+jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
 
 
 [plugins]

@@ -132,6 +132,7 @@ data class ResolvedProviderConfig(
     val movieTvProviders: List<ResolvedProviderEndpoint> = emptyList(),
     val movieBoxProviders: List<ResolvedProviderEndpoint> = emptyList(),
     val stremioAddons: List<ResolvedProviderEndpoint> = emptyList(),
+    val pluginRepositories: List<ResolvedProviderEndpoint> = emptyList(),
     val subtitleProviders: List<ResolvedProviderEndpoint> = emptyList(),
     val directEmbedMovieDomains: List<ResolvedProviderEndpoint> = emptyList(),
     val hindiMovieDomains: List<ResolvedProviderEndpoint> = emptyList(),
@@ -149,6 +150,7 @@ data class ResolvedProviderConfig(
     val metadata: ResolvedMetadataEndpoints = ResolvedMetadataEndpoints(),
     val filters: ResolvedFilterRules = ResolvedFilterRules(),
     val allConfiguredStremioAddons: List<ConfiguredProviderDiagnosticEntry> = emptyList(),
+    val allConfiguredPluginRepos: List<ConfiguredProviderDiagnosticEntry> = emptyList(),
     val allConfiguredExtractors: List<ConfiguredProviderDiagnosticEntry> = emptyList(),
 )
 
@@ -239,6 +241,7 @@ data class RemoteProviderConfigDto(
     val animeProviders: List<Any>? = null,
     val movieTvProviders: List<Any>? = null,
     val movieBoxProviders: List<Any>? = null,
+    val pluginRepositories: List<Any>? = null,
     val stremioAddons: List<Any>? = null,
     val subtitleProviders: List<Any>? = null,
     val hindiMovieDomains: List<Any>? = null,
@@ -278,6 +281,7 @@ class RemoteProviderConfigRepository(
     private val developerEnrichmentProxyOverride: suspend () -> String? = { null },
     private val developerStremioAddonsProvider: suspend () -> List<String> = { emptyList() },
     private val developerProvidersConfigUrlOverride: suspend () -> String? = { null },
+    private val developerPluginReposProvider: suspend () -> List<String> = { emptyList() },
     private val configUrl: String = BuildConfig.PROVIDERS_CONFIG_URL,
     private val defaultAnivexaUrl: String = BuildConfig.ANIVEXA_DEFAULT_URL,
     private val defaultMiruroUrl: String = BuildConfig.MIRURO_DEFAULT_URL,
@@ -299,6 +303,7 @@ class RemoteProviderConfigRepository(
         developerEnrichmentProxyOverride: suspend () -> String? = { null },
         developerStremioAddonsProvider: suspend () -> List<String> = { emptyList() },
         developerProvidersConfigUrlOverride: suspend () -> String? = { null },
+        developerPluginReposProvider: suspend () -> List<String> = { emptyList() },
     ) : this(
         dataStore = context.applicationContext.remoteProviderConfigDataStore,
         httpClient = httpClient,
@@ -310,6 +315,7 @@ class RemoteProviderConfigRepository(
         developerEnrichmentProxyOverride = developerEnrichmentProxyOverride,
         developerStremioAddonsProvider = developerStremioAddonsProvider,
         developerProvidersConfigUrlOverride = developerProvidersConfigUrlOverride,
+        developerPluginReposProvider = developerPluginReposProvider,
         bundledAssetJsonLoader = {
             runCatching {
                 context.applicationContext.assets.open(BUNDLED_ASSET_FILENAME).bufferedReader().use { it.readText() }
@@ -447,7 +453,8 @@ class RemoteProviderConfigRepository(
             UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerTmdbProxyOverride()) != null ||
             UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerMoviesAndTvOverride()) != null ||
             UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerEnrichmentProxyOverride()) != null ||
-            developerStremioAddonsProvider().isNotEmpty()
+            developerStremioAddonsProvider().isNotEmpty() ||
+            developerPluginReposProvider().isNotEmpty()
 
     suspend fun getPrimaryAnivexaBaseUrl(): String {
         val devOverride = UrlSecurity.sanitizeHttpsUrlOrNull(developerAnivexaOverride())?.trimEnd('/')
@@ -489,6 +496,9 @@ class RemoteProviderConfigRepository(
 
     suspend fun getStremioAddonEndpoints(): List<ResolvedProviderEndpoint> =
         refreshIfStale(forceRefresh = false).stremioAddons
+
+    suspend fun getPluginRepositoryEndpoints(): List<ResolvedProviderEndpoint> =
+        refreshIfStale(forceRefresh = false).pluginRepositories
 
     suspend fun getStreamCapableStremioAddonEndpoints(): List<ResolvedProviderEndpoint> =
         refreshIfStale(forceRefresh = false).stremioAddons.filter { it.hasRole("stream") }
@@ -542,6 +552,7 @@ class RemoteProviderConfigRepository(
             prefs.remove(KEY_MOVIE_TV_PROVIDERS_JSON)
             prefs.remove(KEY_MOVIEBOX_PROVIDERS_JSON)
             prefs.remove(KEY_STREMIO_ADDONS_JSON)
+            prefs.remove(KEY_PLUGIN_REPOS_JSON)
             prefs.remove(KEY_SUBTITLE_PROVIDERS_JSON)
             prefs.remove(KEY_HINDI_MOVIE_DOMAINS_JSON)
             prefs.remove(KEY_HINDI_ANIME_DOMAINS_JSON)
@@ -586,6 +597,7 @@ class RemoteProviderConfigRepository(
         val sanitizedMovieBoxList = sanitizeFlexibleEndpoints(rawMovieBox, defaultType = "moviebox")
         val rawStremio = (fetched.moviesAndTv?.stremioAddons.orEmpty() + fetched.stremioAddons.orEmpty())
         val sanitizedStremioList = sanitizeFlexibleEndpoints(rawStremio, defaultType = "stremio")
+        val sanitizedPluginRepos = sanitizeFlexibleEndpoints(fetched.pluginRepositories, defaultType = "js_plugin_repo")
         val sanitizedSubList = sanitizeFlexibleEndpoints(fetched.subtitleProviders, defaultType = "subtitles")
 
         val extractorEndpoints = extractActiveEndpointsFromV1(fetched.onDeviceExtractors)
@@ -645,6 +657,7 @@ class RemoteProviderConfigRepository(
             sanitizedMovieTvList.isNotEmpty() ||
             sanitizedMovieBoxList.isNotEmpty() ||
             sanitizedStremioList.isNotEmpty() ||
+            sanitizedPluginRepos.isNotEmpty() ||
             sanitizedSubList.isNotEmpty() ||
             sanitizedHindiMovies.isNotEmpty() ||
             sanitizedHindiAnime.isNotEmpty() ||
@@ -698,6 +711,11 @@ class RemoteProviderConfigRepository(
                 mutable[KEY_STREMIO_ADDONS_JSON] = endpointListAdapter.toJson(sanitizedStremioList)
             } else {
                 mutable.remove(KEY_STREMIO_ADDONS_JSON)
+            }
+            if (sanitizedPluginRepos.isNotEmpty()) {
+                mutable[KEY_PLUGIN_REPOS_JSON] = endpointListAdapter.toJson(sanitizedPluginRepos)
+            } else {
+                mutable.remove(KEY_PLUGIN_REPOS_JSON)
             }
             if (sanitizedSubList.isNotEmpty()) {
                 mutable[KEY_SUBTITLE_PROVIDERS_JSON] = endpointListAdapter.toJson(sanitizedSubList)
@@ -904,6 +922,45 @@ class RemoteProviderConfigRepository(
             }
         }
 
+        val cachedPluginRepoList = parseCachedEndpoints(prefs[KEY_PLUGIN_REPOS_JSON], defaultType = "js_plugin_repo")
+        val activeDtoPluginRepos = resolveEndpointsFromDto(activeDto?.pluginRepositories, defaultType = "js_plugin_repo")
+        val bundledPluginRepos = resolveEndpointsFromDto(bundled?.pluginRepositories, defaultType = "js_plugin_repo")
+
+        val rawUserPluginRepoUrls = developerPluginReposProvider()
+            .mapNotNull { UrlSecurity.sanitizeHttpsUrlOrNull(it)?.trimEnd('/') }
+            .distinct()
+        val allowedUserPluginRepoUrls = rawUserPluginRepoUrls
+            .mapNotNull { UrlSecurity.sanitizeConfiguredProviderUrlOrNull(it)?.trimEnd('/') }
+            .filterNot { StreamContentFilter.isBlockedAddonHost(it) }
+
+        val mergedPluginRepos = buildList {
+            allowedUserPluginRepoUrls.forEachIndexed { idx, manifestUrl ->
+                add(
+                    ResolvedProviderEndpoint(
+                        id = "plugin_repo_user_${idx + 1}",
+                        type = "js_plugin_repo",
+                        baseUrl = manifestUrl,
+                        name = "Custom Plugin Repo #${idx + 1}",
+                        priority = idx,
+                    ),
+                )
+            }
+            val configuredRepos = when {
+                cachedRemoteDto != null && activeDto?.pluginRepositories != null -> activeDtoPluginRepos
+                cachedPluginRepoList.isNotEmpty() -> cachedPluginRepoList
+                bundledPluginRepos.isNotEmpty() -> bundledPluginRepos
+                else -> DEFAULT_PLUGIN_REPOSITORIES
+            }
+            configuredRepos
+                .filterNot { StreamContentFilter.isBlockedAddonEndpoint(it.id, it.baseUrl) }
+                .sortedBy { it.priority }
+                .forEach { ep ->
+                    if (none { it.baseUrl.equals(ep.baseUrl, ignoreCase = true) }) {
+                        add(ep.copy(type = "js_plugin_repo"))
+                    }
+                }
+        }
+
         val streamCapableStremio = mergedStremioAddons.filter { it.hasRole("stream") }
         val movieTvEndpoints = buildList {
             if (devMoviesTv != null) {
@@ -955,6 +1012,11 @@ class RemoteProviderConfigRepository(
             activeDto = activeDto,
             userStremioUrls = rawUserStremioUrls,
         )
+        val diagnosticPluginRepos = buildConfiguredPluginRepoDiagnostics(
+            activeDto = activeDto,
+            bundledDto = bundled,
+            userPluginRepoUrls = rawUserPluginRepoUrls,
+        )
         val diagnosticExtractors = buildConfiguredExtractorDiagnostics(activeDto, bundled)
 
         val hasOverride = devAnivexa != null ||
@@ -963,7 +1025,8 @@ class RemoteProviderConfigRepository(
             devMoviesTv != null ||
             devEnrichment != null ||
             devConfigUrlOverride != null ||
-            allowedUserStremioUrls.isNotEmpty()
+            allowedUserStremioUrls.isNotEmpty() ||
+            allowedUserPluginRepoUrls.isNotEmpty()
         val hasRemote = cachedRemoteDto != null ||
             cachedPrimary != null ||
             cachedFallback != null ||
@@ -1002,6 +1065,7 @@ class RemoteProviderConfigRepository(
             movieTvProviders = movieTvEndpoints,
             movieBoxProviders = cachedMovieBoxList,
             stremioAddons = mergedStremioAddons,
+            pluginRepositories = mergedPluginRepos,
             subtitleProviders = subtitleEndpoints,
             directEmbedMovieDomains = effectiveDirectEmbeds,
             hindiMovieDomains = effectiveHindiMovies,
@@ -1019,6 +1083,7 @@ class RemoteProviderConfigRepository(
             metadata = effectiveMetadata,
             filters = effectiveFilters,
             allConfiguredStremioAddons = diagnosticStremioAddons,
+            allConfiguredPluginRepos = diagnosticPluginRepos,
             allConfiguredExtractors = diagnosticExtractors,
         )
     }
@@ -1326,6 +1391,57 @@ class RemoteProviderConfigRepository(
         }
     }
 
+    private fun buildConfiguredPluginRepoDiagnostics(
+        activeDto: RemoteProviderConfigDto?,
+        bundledDto: RemoteProviderConfigDto?,
+        userPluginRepoUrls: List<String>,
+    ): List<ConfiguredProviderDiagnosticEntry> = buildList {
+        userPluginRepoUrls.forEachIndexed { idx, url ->
+            val id = "plugin_repo_user_${idx + 1}"
+            add(
+                ConfiguredProviderDiagnosticEntry(
+                    id = id,
+                    name = "Custom Plugin Repo #${idx + 1}",
+                    category = "js_plugin_repo",
+                    url = url,
+                    enabled = true,
+                    priority = idx,
+                    isPlaceholder = UrlSecurity.isPlaceholderProviderUrl(url),
+                    isBlocked = StreamContentFilter.isBlockedAddonEndpoint(id, url),
+                    isUserAdded = true,
+                ),
+            )
+        }
+        val rawRepos = activeDto?.pluginRepositories ?: bundledDto?.pluginRepositories.orEmpty()
+        if (rawRepos.isEmpty()) {
+            DEFAULT_PLUGIN_REPOSITORIES.forEachIndexed { idx, ep ->
+                if (none { it.url.equals(ep.baseUrl, ignoreCase = true) }) {
+                    add(
+                        ConfiguredProviderDiagnosticEntry(
+                            id = ep.id,
+                            name = ep.name ?: ep.id,
+                            category = "js_plugin_repo",
+                            url = ep.baseUrl,
+                            enabled = true,
+                            priority = ep.priority.takeIf { it < 100 } ?: (idx + 1),
+                            isPlaceholder = UrlSecurity.isPlaceholderProviderUrl(ep.baseUrl),
+                            isBlocked = StreamContentFilter.isBlockedAddonEndpoint(ep.id, ep.baseUrl),
+                        ),
+                    )
+                }
+            }
+        } else {
+            rawRepos.forEachIndexed { idx, raw ->
+                val parsed = parseDiagnosticStremioEntry(raw, idx)
+                    ?.copy(category = "js_plugin_repo")
+                    ?: return@forEachIndexed
+                if (none { it.url.equals(parsed.url, ignoreCase = true) }) {
+                    add(parsed)
+                }
+            }
+        }
+    }.sortedBy { it.priority }
+
     private fun buildConfiguredExtractorDiagnostics(
         activeDto: RemoteProviderConfigDto?,
         bundledDto: RemoteProviderConfigDto? = null,
@@ -1620,7 +1736,34 @@ class RemoteProviderConfigRepository(
             ),
         )
 
+        val DEFAULT_PLUGIN_REPOSITORIES: List<ResolvedProviderEndpoint> = listOf(
+            ResolvedProviderEndpoint(
+                id = "cb_providers",
+                type = "js_plugin_repo",
+                baseUrl = "https://raw.githubusercontent.com/SA7ANI/cb-providers/main/manifest.json",
+                name = "CB Providers (Nuvio JS)",
+                priority = 1,
+            ),
+            ResolvedProviderEndpoint(
+                id = "hindi_nuvio",
+                type = "js_plugin_repo",
+                baseUrl = "https://raw.githubusercontent.com/D3adlyRocket/Hindi-Nuvio/refs/heads/main/manifest.json",
+                name = "Hindi-Nuvio (Nuvio JS)",
+                priority = 2,
+            ),
+        )
+
         val DEFAULT_STREMIO_ADDON_ENDPOINTS: List<ResolvedProviderEndpoint> = listOf(
+            ResolvedProviderEndpoint(
+                id = "webstreamr_mbg",
+                type = "stremio",
+                baseUrl = "https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json",
+                name = "WebStreamr MBG",
+                languages = listOf("hi", "en", "ja"),
+                roles = listOf("stream"),
+                types = listOf("movie", "series", "anime"),
+                priority = 1,
+            ),
             ResolvedProviderEndpoint(
                 id = "india_streams",
                 type = "stremio",
@@ -1632,26 +1775,6 @@ class RemoteProviderConfigRepository(
                 priority = 1,
             ),
             ResolvedProviderEndpoint(
-                id = "nuvio_streams",
-                type = "stremio",
-                baseUrl = "https://nuviostreams.hayd.uk/manifest.json",
-                name = "Nuvio Streams",
-                languages = listOf("hi", "en", "ja"),
-                roles = listOf("stream"),
-                types = listOf("movie", "series", "anime"),
-                priority = 1,
-            ),
-            ResolvedProviderEndpoint(
-                id = "webstreamr",
-                type = "stremio",
-                baseUrl = "https://webstreamr.hayd.uk/manifest.json",
-                name = "WebStreamr",
-                languages = listOf("hi", "en", "ja"),
-                roles = listOf("stream"),
-                types = listOf("movie", "series", "anime"),
-                priority = 2,
-            ),
-            ResolvedProviderEndpoint(
                 id = "desiflix",
                 type = "stremio",
                 baseUrl = "https://manifest.desitvhub.eu.org/manifest.json",
@@ -1659,7 +1782,7 @@ class RemoteProviderConfigRepository(
                 languages = listOf("hi", "en"),
                 roles = listOf("catalog", "meta", "stream"),
                 types = listOf("movie", "series"),
-                priority = 3,
+                priority = 2,
             ),
             ResolvedProviderEndpoint(
                 id = "opensubtitles_v3",
@@ -1709,6 +1832,7 @@ class RemoteProviderConfigRepository(
         private val KEY_MOVIE_TV_PROVIDERS_JSON = stringPreferencesKey("remote_movie_tv_providers_json")
         private val KEY_MOVIEBOX_PROVIDERS_JSON = stringPreferencesKey("remote_moviebox_providers_json")
         private val KEY_STREMIO_ADDONS_JSON = stringPreferencesKey("remote_stremio_addons_json")
+        private val KEY_PLUGIN_REPOS_JSON = stringPreferencesKey("remote_plugin_repos_json")
         private val KEY_SUBTITLE_PROVIDERS_JSON = stringPreferencesKey("remote_subtitle_providers_json")
         private val KEY_HINDI_MOVIE_DOMAINS_JSON = stringPreferencesKey("remote_hindi_movie_domains_json")
         private val KEY_HINDI_ANIME_DOMAINS_JSON = stringPreferencesKey("remote_hindi_anime_domains_json")

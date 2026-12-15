@@ -103,7 +103,7 @@ class RemoteConfigBlocklistAndHealthTest {
         val config = repo.getResolvedConfig()
         assertEquals(ProviderConfigSource.BUNDLED_ASSET, config.source)
         assertEquals(1, config.schemaVersion)
-        assertEquals("2026-12-14", config.updatedAt)
+        assertEquals("2026-12-15", config.updatedAt)
         assertEquals(6_000L, config.defaults.probeTimeoutMs)
         assertEquals(120L, config.defaults.minEpisodeDurationSec)
         assertEquals(300L, config.defaults.minMovieDurationSec)
@@ -120,25 +120,35 @@ class RemoteConfigBlocklistAndHealthTest {
         assertEquals("https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json", config.metadata.animeIdMapUrl)
         assertEquals("https://graphql.anilist.co", config.metadata.aniListGraphQl)
 
-        // Enabled Stremio addons (5 enabled; 1 disabled placeholder excluded from active playback)
-        assertEquals(5, config.stremioAddons.size)
-        assertEquals("https://nuviostreams.hayd.uk/manifest.json", config.stremioAddons.first { it.id == "nuvio_streams" }.baseUrl)
-        assertEquals("https://webstreamr.hayd.uk/manifest.json", config.stremioAddons.first { it.id == "webstreamr" }.baseUrl)
+        // Enabled JS Plugin Repositories (2 active Nuvio-compatible GitHub manifests)
+        assertEquals(2, config.pluginRepositories.size)
+        assertEquals(
+            "https://raw.githubusercontent.com/SA7ANI/cb-providers/main/manifest.json",
+            config.pluginRepositories.first { it.id == "cb_providers" }.baseUrl,
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/D3adlyRocket/Hindi-Nuvio/refs/heads/main/manifest.json",
+            config.pluginRepositories.first { it.id == "hindi_nuvio" }.baseUrl,
+        )
+
+        // Enabled Stremio addons (4 active; nuviostreams.hayd.uk and webstreamr.hayd.uk removed)
+        assertEquals(4, config.stremioAddons.size)
+        assertEquals("https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json", config.stremioAddons.first { it.id == "webstreamr_mbg" }.baseUrl)
         assertEquals("https://manifest.desitvhub.eu.org/manifest.json", config.stremioAddons.first { it.id == "desiflix" }.baseUrl)
         assertEquals("https://indiastreams.rdata.in/manifest.json", config.stremioAddons.first { it.id == "india_streams" }.baseUrl)
         assertEquals("https://opensubtitles-v3.strem.io/manifest.json", config.stremioAddons.first { it.id == "opensubtitles_v3" }.baseUrl)
-        assertTrue(config.stremioAddons.none { it.id == "custom_http_stream_addon" })
+        assertTrue(config.stremioAddons.none { it.id == "nuvio_streams" || it.id == "webstreamr" })
 
         // Stream-capable Stremio helper filters out catalog-only (india_streams) and subtitle-only (opensubtitles_v3) addons
         val streamCapable = repo.getStreamCapableStremioAddonEndpoints()
-        assertEquals(listOf("nuvio_streams", "webstreamr", "desiflix"), streamCapable.map { it.id })
+        assertEquals(listOf("webstreamr_mbg", "desiflix"), streamCapable.map { it.id })
 
         // Active on-device extractors configured in providers.json (Direct Embed, Hindi movies, Hindi anime, AllAnime/HiAnime)
         assertEquals(2, config.directEmbedMovieDomains.size)
         assertEquals(2, config.hindiMovieDomains.size)
         assertEquals(2, config.hindiAnimeDomains.size)
         assertEquals(2, config.animeMirrorDomains.size)
-        assertEquals(5, config.allConfiguredStremioAddons.size)
+        assertEquals(4, config.allConfiguredStremioAddons.size)
         assertEquals(8, config.allConfiguredExtractors.size)
         assertTrue(config.allConfiguredExtractors.all { it.enabled && !it.isPlaceholder })
 
@@ -155,7 +165,7 @@ class RemoteConfigBlocklistAndHealthTest {
         var serverMode = "200"
 
         val assetJson = context.assets.open("providers.json").bufferedReader().use { it.readText() }
-        val remoteJsonV1 = assetJson.replace("\"updatedAt\": \"2026-12-14\"", "\"updatedAt\": \"2026-12-18\"")
+        val remoteJsonV1 = assetJson.replace("\"updatedAt\": \"2026-12-15\"", "\"updatedAt\": \"2026-12-18\"")
 
         val client = OkHttpClient.Builder()
             .addInterceptor { chain ->

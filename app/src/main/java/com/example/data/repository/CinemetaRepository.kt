@@ -25,6 +25,8 @@ class CinemetaRepository(
     private val primaryApi: CinemetaApi,
     private val liveApi: CinemetaApi? = null,
 ) {
+    private val imdbToTmdbCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     suspend fun getTopMovies(limit: Int = 24): List<MediaItem> = runCatching {
         primaryApi.getTopMovies().metas
             .filterNot(::isAdultMeta)
@@ -110,7 +112,31 @@ class CinemetaRepository(
         }
 
         val resolved = primaryMeta ?: return null
+        resolved.moviedbId?.takeIf { it > 0L }?.let { tmdb ->
+            imdbToTmdbCache[cleanId.lowercase()] = tmdb.toString()
+        }
         return resolved.toMediaDetails(source)
+    }
+
+    /**
+     * Resolves a numeric TMDB ID from an IMDb ID (`tt...`) using Cinemeta's keyless `moviedb_id` field,
+     * caching results in memory so JS scraper plugins receive accurate TMDB IDs without a TMDB API key.
+     */
+    suspend fun resolveTmdbIdForImdb(
+        imdbId: String,
+        isSeries: Boolean,
+    ): String? {
+        val cleanId = imdbId.trim().lowercase()
+        if (!cleanId.startsWith("tt")) return null
+        imdbToTmdbCache[cleanId]?.let { return it }
+        val type = if (isSeries) "series" else "movie"
+        val primaryId = runCatching {
+            primaryApi.getMeta(type, cleanId).meta?.moviedbId
+        }.getOrNull()?.takeIf { it > 0L }
+        val resolvedId = primaryId ?: runCatching {
+            liveApi?.getMeta(type, cleanId)?.meta?.moviedbId
+        }.getOrNull()?.takeIf { it > 0L }
+        return resolvedId?.toString()?.also { imdbToTmdbCache[cleanId] = it }
     }
 
     suspend fun getSeasonEpisodes(

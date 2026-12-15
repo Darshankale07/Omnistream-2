@@ -33,6 +33,8 @@ import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.remote.provider.StremioAddonEngine
 import com.example.data.remote.provider.StremioAddonProvider
 import com.example.data.remote.provider.StremioAnimeStreamProviderAdapter
+import com.example.data.remote.provider.jsplugin.JsPluginEngine
+import com.example.data.remote.provider.jsplugin.JsPluginRepository
 import com.example.data.remote.subtitles.OnlineSubtitleSearchRepository
 import com.example.data.remote.subtitles.OpenSubtitlesV3Client
 import com.example.data.remote.subtitles.SkipSegmentsRepository
@@ -99,6 +101,7 @@ class AppContainer(context: Context) {
             developerMoviesAndTvOverride = { settingsStore.getMoviesAndTvPrimaryUrlOverride() },
             developerEnrichmentProxyOverride = { settingsStore.getEnrichmentProxyBaseUrlOverride() },
             developerStremioAddonsProvider = { settingsStore.getStremioAddonManifestUrls() },
+            developerPluginReposProvider = { settingsStore.getCustomJsPluginRepoUrls() },
             developerProvidersConfigUrlOverride = { settingsStore.getProvidersConfigUrlOverride() },
         ).also { repo ->
             remoteConfigRef = repo
@@ -107,12 +110,31 @@ class AppContainer(context: Context) {
             }
         }
 
+    val jsPluginRepository: JsPluginRepository = JsPluginRepository(
+        context = appContext,
+        httpClient = networkModule.mediaHttpClient,
+        remoteProviderConfigRepository = remoteProviderConfigRepository,
+        disabledPluginIdsProvider = { settingsStore.getDisabledJsPluginIds() },
+        userAddedRepoUrlsProvider = { settingsStore.getCustomJsPluginRepoUrls() },
+    ).also { pluginRepo ->
+        appScope.launch {
+            runCatching { pluginRepo.loadCatalog(forceRefresh = false) }
+        }
+    }
+
+    val jsPluginEngine: JsPluginEngine = JsPluginEngine(
+        repository = jsPluginRepository,
+        httpClient = networkModule.mediaHttpClient,
+        tmdbIdLookup = { exactId, source -> lookupTmdbIdForPlugin(exactId, source) },
+    )
+
     val providerHealthDiagnosticsService: ProviderHealthDiagnosticsService =
         ProviderHealthDiagnosticsService(
             remoteProviderConfigRepository = remoteProviderConfigRepository,
             baseHttpClient = networkModule.mediaHttpClient,
             activeDohPresetProvider = { settingsStore.dohProvider.first().name.lowercase() },
             mirrorHealthScorer = mirrorHealthScorer,
+            jsPluginEngine = jsPluginEngine,
         )
 
     val openSubtitlesV3Client: OpenSubtitlesV3Client = OpenSubtitlesV3Client(
@@ -174,6 +196,7 @@ class AppContainer(context: Context) {
     val providerManager: ProviderManager = ProviderManager(
         providersSupplier = {
             buildList {
+                add(jsPluginEngine)
                 add(stremioAddonEngine)
                 remoteProviderConfigRepository.getDirectEmbedMovieDomainEndpoints().forEach { ep ->
                     add(
@@ -234,50 +257,80 @@ class AppContainer(context: Context) {
         return AnimeIdMappingRepository.findByAnilistId(anilistId)?.canonicalTitle
     }
 
+    private suspend fun lookupTmdbIdForPlugin(
+        exactId: String,
+        source: com.example.domain.model.MediaSource,
+    ): String? {
+        val clean = exactId.trim().removePrefix("tmdb:")
+        if (source != com.example.domain.model.MediaSource.ANIME && clean.isNotEmpty() && clean.all(Char::isDigit)) {
+            return clean
+        }
+        if (clean.startsWith("tt", ignoreCase = true)) {
+            AnimeIdMappingRepository.findByImdbId(clean)?.tmdbId?.toString()?.let { return it }
+            cinemetaRepository.resolveTmdbIdForImdb(
+                imdbId = clean,
+                isSeries = source.isSeries || source == com.example.domain.model.MediaSource.ANIME,
+            )?.let { return it }
+        }
+        clean.toIntOrNull()?.let { numeric ->
+            AnimeIdMappingRepository.findByAnilistId(numeric)?.tmdbId?.toString()?.let { return it }
+        }
+        return null
+    }
+
     val streamOrchestrator: StreamOrchestrator = StreamOrchestrator(
         providersSupplier = {
             val endpoints = remoteProviderConfigRepository.getMovieTvProviderEndpoints()
-            endpoints.map { ep ->
-                when {
-                    ep.type.equals("direct_embed", ignoreCase = true) -> {
-                        DirectEmbedMovieSeriesExtractor(
-                            endpoint = ep,
-                            httpClient = networkModule.mediaHttpClient,
-                        )
-                    }
-                    ep.type.equals("hindi_movie", ignoreCase = true) -> {
-                        HindiMovieSiteExtractor(
-                            endpoint = ep,
-                            httpClient = networkModule.mediaHttpClient,
-                            titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
-                        )
-                    }
-                    ep.type.equals("moviebox", ignoreCase = true) -> {
-                        MovieBoxStreamProvider(
-                            httpClient = networkModule.mediaHttpClient,
-                            moshi = networkModule.moshi,
-                            baseUrlProvider = { ep.baseUrl },
-                            providerId = ep.id,
-                        )
-                    }
-                    ep.type.equals("stremio", ignoreCase = true) -> {
-                        StremioAddonProvider(
-                            httpClient = networkModule.mediaHttpClient,
-                            moshi = networkModule.moshi,
-                            manifestUrlProvider = { ep.baseUrl },
-                            providerId = ep.id,
-                            debridUnrestrictor = debridUnrestrictor,
-                            animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
-                        )
-                    }
-                    else -> {
-                        HttpMediaStreamProvider(
-                            httpClient = networkModule.mediaHttpClient,
-                            moshi = networkModule.moshi,
-                            baseUrlProvider = { ep.baseUrl },
-                            providerId = ep.id,
-                        )
-                    }
+            buildList {
+                add(
+                    jsPluginEngine.asMediaStreamProvider(
+                        titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
+                    ),
+                )
+                endpoints.forEach { ep ->
+                    add(
+                        when {
+                            ep.type.equals("direct_embed", ignoreCase = true) -> {
+                                DirectEmbedMovieSeriesExtractor(
+                                    endpoint = ep,
+                                    httpClient = networkModule.mediaHttpClient,
+                                )
+                            }
+                            ep.type.equals("hindi_movie", ignoreCase = true) -> {
+                                HindiMovieSiteExtractor(
+                                    endpoint = ep,
+                                    httpClient = networkModule.mediaHttpClient,
+                                    titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
+                                )
+                            }
+                            ep.type.equals("moviebox", ignoreCase = true) -> {
+                                MovieBoxStreamProvider(
+                                    httpClient = networkModule.mediaHttpClient,
+                                    moshi = networkModule.moshi,
+                                    baseUrlProvider = { ep.baseUrl },
+                                    providerId = ep.id,
+                                )
+                            }
+                            ep.type.equals("stremio", ignoreCase = true) -> {
+                                StremioAddonProvider(
+                                    httpClient = networkModule.mediaHttpClient,
+                                    moshi = networkModule.moshi,
+                                    manifestUrlProvider = { ep.baseUrl },
+                                    providerId = ep.id,
+                                    debridUnrestrictor = debridUnrestrictor,
+                                    animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
+                                )
+                            }
+                            else -> {
+                                HttpMediaStreamProvider(
+                                    httpClient = networkModule.mediaHttpClient,
+                                    moshi = networkModule.moshi,
+                                    baseUrlProvider = { ep.baseUrl },
+                                    providerId = ep.id,
+                                )
+                            }
+                        },
+                    )
                 }
             }
         },
@@ -388,6 +441,12 @@ class AppContainer(context: Context) {
     val animeStreamCoordinator: FallbackAnimeStreamCoordinator = FallbackAnimeStreamCoordinator(
         providersSupplier = {
             buildList {
+                // 0. On-device Nuvio-compatible JS scraper plugins (AnimeSalt, AnimeWorld, ToonStream, etc.)
+                add(
+                    jsPluginEngine.asAnimeStreamProvider(
+                        titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
+                    ),
+                )
                 // 1. On-device Hindi-Dubbed anime extractors (WatchAnimeWorld, AnimeSalt, etc.)
                 remoteProviderConfigRepository.getHindiAnimeDomainEndpoints().forEach { ep ->
                     add(
@@ -409,7 +468,7 @@ class AppContainer(context: Context) {
                         ),
                     )
                 }
-                // 3. Active Stremio stream addons (Nuvio Streams, WebStreamr, DesiFlix, user addons)
+                // 3. Active Stremio stream addons (WebStreamr MBG, DesiFlix, user addons)
                 //    querying tt{imdb}:{s}:{e}, kitsu:{kitsuId}:{e}, and mal:{malId}:{e} per manifest idPrefixes
                 getStremioAddonProviders().forEach { addon ->
                     add(
@@ -539,6 +598,7 @@ class AppContainer(context: Context) {
         animeRepository.clearCaches()
         skipSegmentsRepository.clearCache()
         remoteProviderConfigRepository.clearCachedRemoteConfig()
+        jsPluginRepository.clearCache()
         imageLoader.memoryCache?.clear()
         imageLoader.diskCache?.clear()
     }

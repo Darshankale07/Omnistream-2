@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14",
+  "updatedAt": "2026-12-15",
   "defaults": {
     "preferredAudioLanguages": ["hi", "hin", "hindi", "en", "eng", "ja", "jpn"],
     "preferredSubtitleLanguages": ["en", "eng", "hi", "hin"],
@@ -29,36 +29,32 @@
     "animeIdMapUrl": "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json",
     "aniListGraphQl": "https://graphql.anilist.co"
   },
+  "pluginRepositories": [
+    {
+      "id": "cb_providers",
+      "name": "CB Providers (Nuvio JS)",
+      "manifestUrl": "https://raw.githubusercontent.com/SA7ANI/cb-providers/main/manifest.json",
+      "enabled": true,
+      "priority": 1
+    },
+    {
+      "id": "hindi_nuvio",
+      "name": "Hindi-Nuvio (Nuvio JS)",
+      "manifestUrl": "https://raw.githubusercontent.com/D3adlyRocket/Hindi-Nuvio/refs/heads/main/manifest.json",
+      "enabled": true,
+      "priority": 2
+    }
+  ],
   "stremioAddons": [
     {
-      "id": "india_streams",
-      "name": "IndiaStreams",
-      "manifestUrl": "https://indiastreams.rdata.in/manifest.json",
-      "enabled": true,
-      "roles": ["catalog"],
-      "types": ["movie", "series"],
-      "languages": ["hi", "en", "ta", "te"],
-      "priority": 1
-    },
-    {
-      "id": "nuvio_streams",
-      "name": "Nuvio Streams",
-      "manifestUrl": "https://nuviostreams.hayd.uk/manifest.json",
+      "id": "webstreamr_mbg",
+      "name": "WebStreamr MBG",
+      "manifestUrl": "https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json",
       "enabled": true,
       "roles": ["stream"],
       "types": ["movie", "series", "anime"],
       "languages": ["hi", "en", "ja"],
       "priority": 1
-    },
-    {
-      "id": "webstreamr",
-      "name": "WebStreamr",
-      "manifestUrl": "https://webstreamr.hayd.uk/manifest.json",
-      "enabled": true,
-      "roles": ["stream"],
-      "types": ["movie", "series", "anime"],
-      "languages": ["hi", "en", "ja"],
-      "priority": 2
     },
     {
       "id": "desiflix",
@@ -68,7 +64,17 @@
       "roles": ["catalog", "meta", "stream"],
       "types": ["movie", "series"],
       "languages": ["hi", "en"],
-      "priority": 3
+      "priority": 2
+    },
+    {
+      "id": "india_streams",
+      "name": "IndiaStreams",
+      "manifestUrl": "https://indiastreams.rdata.in/manifest.json",
+      "enabled": true,
+      "roles": ["catalog"],
+      "types": ["movie", "series"],
+      "languages": ["hi", "en", "ta", "te"],
+      "priority": 1
     },
     {
       "id": "opensubtitles_v3",

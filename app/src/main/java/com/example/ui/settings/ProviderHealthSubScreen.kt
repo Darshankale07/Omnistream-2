@@ -81,6 +81,9 @@ internal fun ProviderHealthSubScreen(
     onRefreshRemoteConfig: () -> Unit,
     onSaveProvidersConfigUrl: (String) -> Unit,
     onResetProvidersConfigUrl: () -> Unit,
+    onAddCustomJsPluginRepo: (String) -> Unit = {},
+    onRemoveCustomJsPluginRepo: (String) -> Unit = {},
+    onToggleJsPluginEnabled: (String, Boolean) -> Unit = { _, _ -> },
 ) {
     val health = state.providerHealth
     val report = health.report
@@ -293,6 +296,18 @@ internal fun ProviderHealthSubScreen(
             item(key = "provider_health_stream_resolution_results") {
                 StreamResolutionResultsCard(report = streamReport)
             }
+        }
+
+        // 1c. On-Device Nuvio JS Scraper Plugins & Repositories
+        item(key = "provider_health_js_plugins_management") {
+            JsPluginsManagementCard(
+                repos = health.jsPluginRepos,
+                plugins = health.jsPlugins,
+                isAddingRepo = health.isAddingJsPluginRepo,
+                onAddCustomRepoUrl = onAddCustomJsPluginRepo,
+                onRemoveCustomRepoUrl = onRemoveCustomJsPluginRepo,
+                onTogglePluginEnabled = onToggleJsPluginEnabled,
+            )
         }
 
         // 2. Live Summary Metrics

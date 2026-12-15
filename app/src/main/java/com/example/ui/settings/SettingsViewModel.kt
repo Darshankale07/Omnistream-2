@@ -27,6 +27,8 @@ import com.example.data.remote.provider.ProviderHealthReport
 import com.example.data.remote.provider.StreamContentFilter
 import com.example.data.remote.provider.StreamResolutionDiagnosticReport
 import com.example.data.remote.provider.StremioAddonProvider
+import com.example.data.remote.provider.jsplugin.JsPluginRepoStatus
+import com.example.data.remote.provider.jsplugin.LoadedJsPluginInfo
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.SubtitleLanguagePreference
 import com.example.ui.player.SubtitleBgOpacityOption
@@ -77,6 +79,9 @@ data class ProviderHealthUiState(
     val lastSyncedAtMs: Long = 0L,
     val activeAddonCount: Int = 0,
     val blockedRuleCount: Int = 0,
+    val jsPluginRepos: List<JsPluginRepoStatus> = emptyList(),
+    val jsPlugins: List<LoadedJsPluginInfo> = emptyList(),
+    val isAddingJsPluginRepo: Boolean = false,
 )
 
 data class SettingsUiState(
@@ -157,6 +162,9 @@ class SettingsViewModel(
                 userStremioAddonUrls = userStremioAddons,
                 remoteStremioAddonUrls = remoteStremioAddons,
             )
+            val pluginCatalog = runCatching {
+                container.jsPluginRepository.loadCatalog(forceRefresh = false)
+            }.getOrNull()
             providerHealthFlow.update { current ->
                 current.copy(
                     providersConfigUrlOverride = configUrlOverride,
@@ -169,6 +177,8 @@ class SettingsViewModel(
                     blockedRuleCount = resolved.filters.blockedAddonIds.size +
                         resolved.filters.blockedHostKeywords.size +
                         resolved.filters.blockedTitleKeywords.size,
+                    jsPluginRepos = pluginCatalog?.repositories ?: current.jsPluginRepos,
+                    jsPlugins = pluginCatalog?.plugins ?: current.jsPlugins,
                 )
             }
         }
@@ -660,6 +670,80 @@ class SettingsViewModel(
         }
     }
 
+    fun toggleJsPluginEnabled(qualifiedPluginId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsStore.setJsPluginEnabled(qualifiedPluginId, enabled)
+            container.streamOrchestrator.clearCache()
+            container.animeStreamCoordinator.clearStreamCache()
+            val updatedCatalog = runCatching {
+                container.jsPluginRepository.loadCatalog(forceRefresh = false)
+            }.getOrNull()
+            if (updatedCatalog != null) {
+                providerHealthFlow.update { current ->
+                    current.copy(
+                        jsPluginRepos = updatedCatalog.repositories,
+                        jsPlugins = updatedCatalog.plugins,
+                    )
+                }
+            }
+        }
+    }
+
+    fun addCustomJsPluginRepo(rawManifestUrl: String, onResult: (Boolean, String) -> Unit) {
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(rawManifestUrl)
+        if (safeUrl == null || StreamContentFilter.isBlockedAddonHost(safeUrl)) {
+            onResult(false, "Enter a valid HTTPS plugin repository manifest.json URL.")
+            return
+        }
+        viewModelScope.launch {
+            providerHealthFlow.update { it.copy(isAddingJsPluginRepo = true) }
+            val added = container.settingsStore.addCustomJsPluginRepoUrl(safeUrl)
+            if (!added) {
+                providerHealthFlow.update { it.copy(isAddingJsPluginRepo = false) }
+                onResult(false, "Repository URL is invalid or already added.")
+                return@launch
+            }
+            val catalog = runCatching {
+                container.jsPluginRepository.loadCatalog(forceRefresh = true)
+            }.getOrNull()
+            container.streamOrchestrator.clearCache()
+            container.animeStreamCoordinator.clearStreamCache()
+            providerHealthFlow.update { current ->
+                current.copy(
+                    isAddingJsPluginRepo = false,
+                    jsPluginRepos = catalog?.repositories ?: current.jsPluginRepos,
+                    jsPlugins = catalog?.plugins ?: current.jsPlugins,
+                )
+            }
+            refreshAdvancedProviderState()
+            val matchedRepo = catalog?.repositories?.firstOrNull { it.manifestUrl.equals(safeUrl, ignoreCase = true) }
+            if (matchedRepo != null && matchedRepo.isLoaded) {
+                onResult(true, "Added ${matchedRepo.displayName} (${matchedRepo.pluginCount} plugins).")
+            } else {
+                onResult(true, "Saved repository URL (${matchedRepo?.errorMessage ?: "syncing"}).")
+            }
+        }
+    }
+
+    fun removeCustomJsPluginRepo(manifestUrl: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            container.settingsStore.removeCustomJsPluginRepoUrl(manifestUrl)
+            val catalog = runCatching {
+                container.jsPluginRepository.loadCatalog(forceRefresh = true)
+            }.getOrNull()
+            container.streamOrchestrator.clearCache()
+            container.animeStreamCoordinator.clearStreamCache()
+            providerHealthFlow.update { current ->
+                current.copy(
+                    jsPluginRepos = catalog?.repositories ?: current.jsPluginRepos,
+                    jsPlugins = catalog?.plugins ?: current.jsPlugins,
+                )
+            }
+            refreshAdvancedProviderState()
+            onDone()
+        }
+    }
+
     fun runProviderHealthCheck(
         forceRefreshConfig: Boolean = false,
         onComplete: ((String) -> Unit)? = null,
@@ -753,9 +837,18 @@ class SettingsViewModel(
             val resolved = runCatching {
                 container.remoteProviderConfigRepository.refreshIfStale(forceRefresh = true)
             }.getOrNull()
+            val pluginCatalog = runCatching {
+                container.jsPluginRepository.loadCatalog(forceRefresh = true)
+            }.getOrNull()
             container.streamOrchestrator.clearCache()
             container.animeStreamCoordinator.clearStreamCache()
-            providerHealthFlow.update { it.copy(isRefreshingConfig = false) }
+            providerHealthFlow.update { current ->
+                current.copy(
+                    isRefreshingConfig = false,
+                    jsPluginRepos = pluginCatalog?.repositories ?: current.jsPluginRepos,
+                    jsPlugins = pluginCatalog?.plugins ?: current.jsPlugins,
+                )
+            }
             refreshAdvancedProviderState()
             if (resolved != null) {
                 val sourceLabel = when (resolved.source) {
@@ -764,7 +857,8 @@ class SettingsViewModel(
                     ProviderConfigSource.BUNDLED_ASSET -> "Bundled fallback"
                     ProviderConfigSource.COMPILED_DEFAULT -> "Default config"
                 }
-                onMessage("Loaded $sourceLabel (schema v${resolved.schemaVersion}, ${resolved.stremioAddons.size} active addons).")
+                val activePlugins = pluginCatalog?.plugins?.count { it.isActive } ?: 0
+                onMessage("Loaded $sourceLabel ($activePlugins JS plugins, ${resolved.stremioAddons.size} addons).")
             } else {
                 onMessage("Could not sync remote providers.json; keeping cached fallback.")
             }
@@ -814,6 +908,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             container.settingsStore.resetAllProviderOverrides()
             container.remoteProviderConfigRepository.clearCachedRemoteConfig()
+            container.jsPluginRepository.clearCache()
             container.animeStreamCoordinator.clearStreamCache()
             container.mediaStreamCoordinator.clearCache()
             container.streamOrchestrator.clearCache()

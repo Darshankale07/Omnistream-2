@@ -982,6 +982,25 @@ internal fun AdvancedDeveloperSubScreen(
             )
         }
 
+        item(key = "adv_js_plugins_management") {
+            JsPluginsManagementCard(
+                repos = state.providerHealth.jsPluginRepos,
+                plugins = state.providerHealth.jsPlugins,
+                isAddingRepo = state.providerHealth.isAddingJsPluginRepo,
+                onAddCustomRepoUrl = { rawUrl ->
+                    viewModel.addCustomJsPluginRepo(rawUrl) { _, msg -> onToast(msg) }
+                },
+                onRemoveCustomRepoUrl = { repoUrl ->
+                    viewModel.removeCustomJsPluginRepo(repoUrl) {
+                        onToast("Removed custom JS plugin repository")
+                    }
+                },
+                onTogglePluginEnabled = { qualifiedId, enabled ->
+                    viewModel.toggleJsPluginEnabled(qualifiedId, enabled)
+                },
+            )
+        }
+
         item(key = "adv_addons_m3u") {
             SettingsGlassCard(title = "Stremio Addons & M3U8 Playlists") {
                 OutlinedTextField(

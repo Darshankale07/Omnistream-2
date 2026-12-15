@@ -266,6 +266,19 @@ fun SettingsScreen(
                             showToast("Reset to default GitHub providers.json")
                         }
                     },
+                    onAddCustomJsPluginRepo = { rawUrl ->
+                        viewModel.addCustomJsPluginRepo(rawUrl) { _, msg ->
+                            showToast(msg)
+                        }
+                    },
+                    onRemoveCustomJsPluginRepo = { repoUrl ->
+                        viewModel.removeCustomJsPluginRepo(repoUrl) {
+                            showToast("Removed custom JS plugin repository")
+                        }
+                    },
+                    onToggleJsPluginEnabled = { qualifiedId, enabled ->
+                        viewModel.toggleJsPluginEnabled(qualifiedId, enabled)
+                    },
                 )
 
                 MoreSubView.ADVANCED_TECH -> AdvancedDeveloperSubScreen(

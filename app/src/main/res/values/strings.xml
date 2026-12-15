@@ -500,6 +500,13 @@
     <string name="provider_health_test_stream_resolution">Test Stream Resolution</string>
     <string name="provider_health_testing_streams">Testing Streams…</string>
     <string name="provider_health_stream_results_title">Stream Resolution Test Results</string>
+    <string name="provider_health_js_plugins_title">On-Device JS Scraper Plugins</string>
+    <string name="provider_health_js_plugins_subtitle">Nuvio-compatible GitHub plugin repositories executed directly on-device via QuickJS.</string>
+    <string name="provider_health_add_js_repo_label">Custom JS Plugin Repo manifest.json (HTTPS)</string>
+    <string name="provider_health_add_js_repo_button">Add JS Plugin Repository</string>
+    <string name="provider_health_remove_js_repo">Remove</string>
+    <string name="provider_health_show_all_plugins">Show all %1$d plugins</string>
+    <string name="provider_health_show_fewer_plugins">Show fewer plugins</string>
 
     <!-- In-App GitHub Releases Updater -->
     <string name="update_banner_title">Update available • %1$s</string>

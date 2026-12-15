@@ -185,6 +185,8 @@ dependencies {
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   implementation(libs.okhttp.dnsoverhttps)
+  implementation(libs.quickjs.kt)
+  implementation(libs.jsoup)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
@@ -204,6 +206,19 @@ dependencies {
   debugImplementation(libs.logging.interceptor)
   "ksp"(libs.androidx.room.compiler)
   "ksp"(libs.moshi.kotlin.codegen)
+}
+
+configurations.configureEach {
+  if (name.contains("UnitTestRuntimeClasspath")) {
+    resolutionStrategy.dependencySubstitution {
+      substitute(module("io.github.dokar3:quickjs-kt"))
+        .using(module("io.github.dokar3:quickjs-kt-jvm:1.0.0-alpha13"))
+        .because("Use host JVM native QuickJS binaries during local unit tests")
+      substitute(module("io.github.dokar3:quickjs-kt-android"))
+        .using(module("io.github.dokar3:quickjs-kt-jvm:1.0.0-alpha13"))
+        .because("Use host JVM native QuickJS binaries during local unit tests")
+    }
+  }
 }
 
 // Fail fast if a signed release packaging/assembly task runs without valid signing credentials.
