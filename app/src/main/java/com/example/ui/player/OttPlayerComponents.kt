@@ -495,7 +495,7 @@ fun OttQualityDialog(
                         }
                 }
 
-                // Provider-level direct stream quality variants (MovieBox / Stremio / Anivexa / Miruro)
+                // Provider-level direct stream quality variants (JS Plugins / Stremio / MovieBox)
                 if (providerQualities.size > 1) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     Text(

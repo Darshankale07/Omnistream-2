@@ -12,6 +12,7 @@ import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -33,15 +34,34 @@ class RemoteProviderConfigRepositoryTest {
     fun `fetches remote JSON config caches for 15 minutes in memory and DataStore and refreshes after TTL`() = runTest {
         var nowMs = 10_000_000L
         var fetchCount = 0
-        var activeRemoteAnivexa = "https://remote-v1.anivexa.example"
+        var activeRepoUrl = "https://raw.githubusercontent.com/SA7ANI/cb-providers/main/manifest.json"
 
         val mockClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 fetchCount++
                 val json = """
                     {
-                      "primary": { "type": "anivexa", "baseUrl": "$activeRemoteAnivexa" },
-                      "fallback": { "type": "miruro", "baseUrl": "https://remote-v1.miruro.example" }
+                      "schemaVersion": 2,
+                      "pluginRepositories": [
+                        {
+                          "id": "cb_providers",
+                          "name": "CB Providers",
+                          "enabled": true,
+                          "priority": 1,
+                          "manifestUrl": "$activeRepoUrl",
+                          "fallbackUrl": "https://cdn.jsdelivr.net/gh/SA7ANI/cb-providers@main/manifest.json"
+                        }
+                      ],
+                      "stremioAddons": [
+                        {
+                          "id": "webstreamr_mbg",
+                          "name": "WebStreamr MBG",
+                          "enabled": true,
+                          "priority": 1,
+                          "roles": ["stream"],
+                          "manifestUrl": "https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json"
+                        }
+                      ]
                     }
                 """.trimIndent()
                 Response.Builder()
@@ -63,35 +83,33 @@ class RemoteProviderConfigRepositoryTest {
             dataStore = dataStore,
             httpClient = mockClient,
             moshi = moshi,
-            configUrl = "https://config.example.com/anime-providers.json",
-            defaultAnivexaUrl = "https://default.anivexa.example",
-            defaultMiruroUrl = "https://default.miruro.example",
+            configUrl = "https://config.example.com/providers.json",
             clock = { nowMs },
         )
 
         // 1. Initial refresh fetches from network and populates memory + DataStore
         val first = repo.refreshIfStale()
         assertEquals(ProviderConfigSource.REMOTE_CONFIG, first.source)
-        assertEquals("https://remote-v1.anivexa.example", first.primaryBaseUrl)
-        assertEquals("https://remote-v1.miruro.example", first.fallbackBaseUrl)
+        assertEquals(2, first.schemaVersion)
+        assertEquals(activeRepoUrl, first.pluginRepositories.first().baseUrl)
+        assertEquals("https://cdn.jsdelivr.net/gh/SA7ANI/cb-providers@main/manifest.json", first.pluginRepositories.first().fallbackUrl)
         assertEquals(1, fetchCount)
 
-        // 2. Call 10 minutes later returns cached URLs with zero network hits
+        // 2. Call 10 minutes later returns cached repos with zero network hits
         nowMs += 10L * 60L * 1000L
-        assertEquals("https://remote-v1.anivexa.example", repo.getPrimaryAnivexaBaseUrl())
-        assertEquals("https://remote-v1.miruro.example", repo.getFallbackMiruroBaseUrl())
+        assertEquals(activeRepoUrl, repo.getPluginRepositoryEndpoints().first().baseUrl)
         assertEquals(1, fetchCount)
 
         // 3. After 15-minute TTL expires, silently refreshes from remote manifest
         nowMs += 6L * 60L * 1000L
-        activeRemoteAnivexa = "https://remote-v2.anivexa.example"
+        activeRepoUrl = "https://cdn.jsdelivr.net/gh/SA7ANI/cb-providers@v2/manifest.json"
         val refreshed = repo.refreshIfStale()
-        assertEquals("https://remote-v2.anivexa.example", refreshed.primaryBaseUrl)
+        assertEquals(activeRepoUrl, refreshed.pluginRepositories.first().baseUrl)
         assertEquals(2, fetchCount)
     }
 
     @Test
-    fun `falls back immediately to compiled BuildConfig HTTPS defaults when remote fetch fails or is non-HTTPS`() =
+    fun `falls back immediately to compiled HTTPS defaults when remote fetch fails`() =
         runTest {
             val failingClient = OkHttpClient.Builder()
                 .addInterceptor { throw IOException("Offline on first launch") }
@@ -106,26 +124,29 @@ class RemoteProviderConfigRepositoryTest {
                 dataStore = dataStore,
                 httpClient = failingClient,
                 moshi = moshi,
-                configUrl = "https://config.example.com/anime-providers.json",
-                defaultAnivexaUrl = "https://compiled-default.anivexa.example",
-                defaultMiruroUrl = "https://compiled-default.miruro.example",
+                configUrl = "https://config.example.com/providers.json",
+                defaultTmdbProxyUrl = "https://compiled-default.tmdb.example",
             )
 
             val resolved = repo.refreshIfStale()
             assertEquals(ProviderConfigSource.COMPILED_DEFAULT, resolved.source)
-            assertEquals("https://compiled-default.anivexa.example", resolved.primaryBaseUrl)
-            assertEquals("https://compiled-default.miruro.example", resolved.fallbackBaseUrl)
+            assertEquals("https://compiled-default.tmdb.example", resolved.tmdbProxyBaseUrl)
+            assertTrue(resolved.pluginRepositories.any { it.id == "cb_providers" })
+            assertTrue(resolved.stremioAddons.any { it.id == "webstreamr_mbg" })
         }
 
     @Test
     fun `developer override takes precedence over remote config and reverts cleanly when cleared`() = runTest {
-        var devPrimary: String? = "https://dev-override.anivexa.example"
+        var devTmdbProxy: String? = "https://dev-override.tmdb.example"
         val mockClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val json = """
                     {
-                      "primary": { "type": "anivexa", "baseUrl": "https://remote.anivexa.example" },
-                      "fallback": { "type": "miruro", "baseUrl": "https://remote.miruro.example" }
+                      "schemaVersion": 2,
+                      "tmdbProxy": { "baseUrl": "https://remote.tmdb.example" },
+                      "pluginRepositories": [
+                        { "id": "cb_providers", "enabled": true, "manifestUrl": "https://raw.githubusercontent.com/SA7ANI/cb-providers/main/manifest.json" }
+                      ]
                     }
                 """.trimIndent()
                 Response.Builder()
@@ -147,22 +168,19 @@ class RemoteProviderConfigRepositoryTest {
             dataStore = dataStore,
             httpClient = mockClient,
             moshi = moshi,
-            developerAnivexaOverride = { devPrimary },
-            developerMiruroOverride = { null },
-            configUrl = "https://config.example.com/anime-providers.json",
-            defaultAnivexaUrl = "https://compiled-default.anivexa.example",
-            defaultMiruroUrl = "https://compiled-default.miruro.example",
+            developerTmdbProxyOverride = { devTmdbProxy },
+            configUrl = "https://config.example.com/providers.json",
+            defaultTmdbProxyUrl = "https://compiled-default.tmdb.example",
         )
 
         val withOverride = repo.refreshIfStale()
         assertEquals(ProviderConfigSource.DEVELOPER_OVERRIDE, withOverride.source)
-        assertEquals("https://dev-override.anivexa.example", repo.getPrimaryAnivexaBaseUrl())
-        assertEquals("https://remote.miruro.example", repo.getFallbackMiruroBaseUrl())
+        assertEquals("https://dev-override.tmdb.example", repo.getTmdbProxyBaseUrl())
 
         // Reset developer override -> reverts seamlessly to cached Remote Config
-        devPrimary = null
+        devTmdbProxy = null
         val afterReset = repo.getResolvedConfig()
         assertEquals(ProviderConfigSource.REMOTE_CONFIG, afterReset.source)
-        assertEquals("https://remote.anivexa.example", afterReset.primaryBaseUrl)
+        assertEquals("https://remote.tmdb.example", afterReset.tmdbProxyBaseUrl)
     }
 }

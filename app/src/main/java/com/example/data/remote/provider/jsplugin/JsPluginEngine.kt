@@ -464,9 +464,8 @@ data class JsPluginDiagnosticResult(
 
 /**
  * On-device Nuvio-compatible JavaScript plugin execution engine implementing [StreamProvider].
- * Runs compatible plugins concurrently with a strict 6-second per-plugin timeout, a hard
- * 12-second overall cap, and progressive first-usable-wins cancellation so slow or dead
- * scrapers never block playback or downloads.
+ * Runs at most the top 5 priority-ranked compatible plugins concurrently with a strict
+ * 12-second per-plugin & overall timeout, cancelling slow in-flight sockets immediately.
  */
 class JsPluginEngine(
     val repository: JsPluginRepository,
@@ -476,6 +475,7 @@ class JsPluginEngine(
     private val tmdbIdLookup: suspend (exactId: String, source: MediaSource) -> String? = { _, _ -> null },
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
+    private val maxPluginsPerQuery: Int = MAX_PLUGINS_PER_QUERY,
 ) : StreamProvider {
 
     constructor(
@@ -505,6 +505,7 @@ class JsPluginEngine(
                         plugin.priorityRankFor(query.source)
                     }.thenBy { it.name.lowercase() },
                 )
+                .take(maxPluginsPerQuery.coerceAtLeast(1))
 
             if (activePlugins.isEmpty()) return@withTimeoutOrNull
 
@@ -975,9 +976,10 @@ class JsPluginEngine(
     companion object {
         const val PROVIDER_ID = "js_plugin_engine"
         const val ANIME_PROVIDER_ID = "js_plugins_anime"
-        const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 15_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
-        const val DEFAULT_BATCH_SIZE: Int = 4
+        const val MAX_PLUGINS_PER_QUERY: Int = 5
+        const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_BATCH_SIZE: Int = 5
         private const val PROGRESSIVE_GRACE_MS: Long = 350L
 
         private val COLON_SEASON_EP_REGEX = Regex("""(?:^|:)(?:tt\d+|tmdb:\d+|\d+):(\d+):(\d+)$""", RegexOption.IGNORE_CASE)

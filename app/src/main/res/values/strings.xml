@@ -150,8 +150,6 @@
     <string name="anime_configure_providers">Configure Providers</string>
     <string name="settings_anime_providers_section">Advanced (Developer)</string>
     <string name="settings_advanced_subtitle">Optional TMDB key and custom HTTPS endpoint overrides</string>
-    <string name="settings_anivexa_label">Anivexa-API Override URL (Optional)</string>
-    <string name="settings_miruro_label">Miruro-API Override URL (Optional)</string>
     <string name="settings_tmdb_proxy_label">TMDB Proxy Override URL (Optional)</string>
     <string name="settings_media_stream_label">Movies &amp; TV Stream Adapter URL (Optional)</string>
     <string name="settings_tmdb_proxy_active">Keyless Cinemeta &amp; TVmaze active by default (no key needed)</string>

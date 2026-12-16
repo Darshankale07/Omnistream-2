@@ -102,9 +102,9 @@ class RemoteConfigBlocklistAndHealthTest {
 
         val config = repo.getResolvedConfig()
         assertEquals(ProviderConfigSource.BUNDLED_ASSET, config.source)
-        assertEquals(1, config.schemaVersion)
+        assertEquals(2, config.schemaVersion)
         assertEquals("2026-12-15", config.updatedAt)
-        assertEquals(15_000L, config.defaults.probeTimeoutMs)
+        assertEquals(5_000L, config.defaults.probeTimeoutMs)
         assertEquals(120L, config.defaults.minEpisodeDurationSec)
         assertEquals(300L, config.defaults.minMovieDurationSec)
         assertEquals("cloudflare", config.defaults.dohPreset)
@@ -120,38 +120,30 @@ class RemoteConfigBlocklistAndHealthTest {
         assertEquals("https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json", config.metadata.animeIdMapUrl)
         assertEquals("https://graphql.anilist.co", config.metadata.aniListGraphQl)
 
-        // Enabled JS Plugin Repositories (2 active Nuvio-compatible GitHub manifests)
-        assertEquals(2, config.pluginRepositories.size)
+        // Enabled JS Plugin Repositories (1 active Nuvio-compatible GitHub manifest with jsDelivr fallback)
+        assertEquals(1, config.pluginRepositories.size)
         assertEquals(
             "https://raw.githubusercontent.com/SA7ANI/cb-providers/main/manifest.json",
             config.pluginRepositories.first { it.id == "cb_providers" }.baseUrl,
         )
         assertEquals(
-            "https://raw.githubusercontent.com/NuvioPlugin/All-in-One-Nuvio/refs/heads/main/manifest.json",
-            config.pluginRepositories.first { it.id == "all_in_one_nuvio" }.baseUrl,
+            "https://cdn.jsdelivr.net/gh/SA7ANI/cb-providers@main/manifest.json",
+            config.pluginRepositories.first { it.id == "cb_providers" }.fallbackUrl,
         )
 
-        // Enabled Stremio addons (4 active; nuviostreams.hayd.uk and webstreamr.hayd.uk removed)
-        assertEquals(4, config.stremioAddons.size)
+        // Enabled Stremio addons (3 active; desiflix blocked, nuviostreams.hayd.uk and webstreamr.hayd.uk removed)
+        assertEquals(3, config.stremioAddons.size)
         assertEquals("https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json", config.stremioAddons.first { it.id == "webstreamr_mbg" }.baseUrl)
-        assertEquals("https://manifest.desitvhub.eu.org/manifest.json", config.stremioAddons.first { it.id == "desiflix" }.baseUrl)
         assertEquals("https://indiastreams.rdata.in/manifest.json", config.stremioAddons.first { it.id == "india_streams" }.baseUrl)
         assertEquals("https://opensubtitles-v3.strem.io/manifest.json", config.stremioAddons.first { it.id == "opensubtitles_v3" }.baseUrl)
-        assertTrue(config.stremioAddons.none { it.id == "nuvio_streams" || it.id == "webstreamr" })
+        assertTrue(config.stremioAddons.none { it.id == "nuvio_streams" || it.id == "webstreamr" || it.id == "desiflix" })
+        assertTrue(config.filters.blockedAddonIds.contains("desiflix"))
+        assertTrue(config.filters.blockedTitleKeywords.contains("expired"))
 
         // Stream-capable Stremio helper filters out catalog-only (india_streams) and subtitle-only (opensubtitles_v3) addons
         val streamCapable = repo.getStreamCapableStremioAddonEndpoints()
-        assertEquals(listOf("webstreamr_mbg", "desiflix"), streamCapable.map { it.id })
-
-        // All 8 legacy hardcoded extractors disabled in favor of JS plugins + Stremio addons
-        assertEquals(0, config.directEmbedMovieDomains.size)
-        assertEquals(0, config.hindiMovieDomains.size)
-        assertEquals(0, config.hindiAnimeDomains.size)
-        assertEquals(0, config.animeMirrorDomains.size)
-        assertEquals(4, config.allConfiguredStremioAddons.size)
-        assertEquals(8, config.allConfiguredExtractors.size)
-        assertTrue(config.allConfiguredExtractors.none { it.enabled })
-        assertTrue(config.allConfiguredExtractors.none { it.isPlaceholder })
+        assertEquals(listOf("webstreamr_mbg"), streamCapable.map { it.id })
+        assertEquals(3, config.allConfiguredStremioAddons.size)
 
         assertTrue(UrlSecurity.isPlaceholderProviderUrl("https://YOUR-ACTIVE-HTTP-ADDON-DOMAIN/manifest.json"))
         assertTrue(UrlSecurity.isPlaceholderProviderUrl("https://UPDATE-WITH-CURRENT-HINDI-ANIME-DOMAIN"))
@@ -314,7 +306,7 @@ class RemoteConfigBlocklistAndHealthTest {
         }
 
         val goodHindiProvider = object : MediaStreamProvider {
-            override val providerId: String = "desiflix"
+            override val providerId: String = "cb_providers_hdhub4u"
             override suspend fun isConfigured(): Boolean = true
             override suspend fun resolveMovieStream(tmdbId: Long): PlaybackResolutionResult =
                 resolveMovieByExactId(tmdbId.toString(), MediaSource.TMDB_MOVIE)
@@ -326,7 +318,7 @@ class RemoteConfigBlocklistAndHealthTest {
                         exactId = exactId,
                         source = source,
                         title = "Jawan (2023)",
-                        streamUrl = "https://cdn.desitvhub.eu.org/full_movie.m3u8",
+                        streamUrl = "https://cdn.example.org/full_movie.m3u8",
                         mimeType = "application/x-mpegURL",
                         durationSeconds = 7_200L,
                         isLive = false,
@@ -352,10 +344,10 @@ class RemoteConfigBlocklistAndHealthTest {
         )
 
         assertFalse("Blocked addon penguplay must never be invoked", penguInvoked)
-        assertTrue("Only valid full-length non-blocked DesiFlix stream should win", result is PlaybackResolutionResult.Success)
+        assertTrue("Only valid full-length non-blocked stream should win", result is PlaybackResolutionResult.Success)
         val winner = (result as PlaybackResolutionResult.Success).playback
-        assertEquals("desiflix", winner.providerId)
-        assertEquals("https://cdn.desitvhub.eu.org/full_movie.m3u8", winner.streamUrl)
+        assertEquals("cb_providers_hdhub4u", winner.providerId)
+        assertEquals("https://cdn.example.org/full_movie.m3u8", winner.streamUrl)
         db.close()
     }
 
@@ -383,12 +375,12 @@ class RemoteConfigBlocklistAndHealthTest {
               },
               "stremioAddons": [
                 {
-                  "id": "desiflix",
-                  "name": "DesiFlix",
+                  "id": "webstreamr_mbg",
+                  "name": "WebStreamr MBG",
                   "enabled": true,
                   "priority": 1,
                   "roles": ["stream"],
-                  "manifestUrl": "https://manifest.desitvhub.eu.org/manifest.json"
+                  "manifestUrl": "https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json"
                 },
                 {
                   "id": "forbidden_addon",
@@ -429,22 +421,20 @@ class RemoteConfigBlocklistAndHealthTest {
                   "priority": 6,
                   "roles": ["stream"],
                   "manifestUrl": "https://pengu.uk/manifest.json"
-                }
-              ],
-              "onDeviceExtractors": [
+                },
                 {
-                  "id": "hindi_anime_primary",
-                  "name": "Hindi Dub Anime (Primary)",
-                  "enabled": false,
-                  "adapter": "hindi_anime_embed",
-                  "baseUrl": "https://UPDATE-WITH-CURRENT-HINDI-ANIME-DOMAIN",
-                  "priority": 1
+                  "id": "desiflix",
+                  "name": "DesiFlix",
+                  "enabled": true,
+                  "priority": 7,
+                  "roles": ["stream"],
+                  "manifestUrl": "https://manifest.desitvhub.eu.org/manifest.json"
                 }
               ],
               "filters": {
-                "blockedAddonIds": ["penguplay", "notorrent"],
+                "blockedAddonIds": ["penguplay", "notorrent", "desiflix"],
                 "blockedHostKeywords": ["pengu.uk"],
-                "blockedTitleKeywords": ["sign in"]
+                "blockedTitleKeywords": ["sign in", "expired"]
               }
             }
         """.trimIndent()
@@ -459,7 +449,7 @@ class RemoteConfigBlocklistAndHealthTest {
                     url.contains("anime-kitsu.strem.fun") -> jsonResponse(chain.request(), 200, """{"id":"community.anime-kitsu","name":"Kitsu","version":"0.0.9"}""")
                     url.contains("graphql.anilist.co") -> jsonResponse(chain.request(), 200, """{"data":{"__typename":"Query"}}""")
                     url.contains("anime-list-full.json") -> jsonResponse(chain.request(), 200, """[]""")
-                    url.contains("manifest.desitvhub.eu.org") -> jsonResponse(chain.request(), 200, """{"id":"org.desiflix","name":"DesiFlix","version":"1.4.0"}""")
+                    url.contains("webstreamrmbg.baby-beamup.club") -> jsonResponse(chain.request(), 200, """{"id":"org.webstreamr","name":"WebStreamr MBG","version":"1.4.0"}""")
                     url.contains("forbidden.addon.org") -> jsonResponse(chain.request(), 403, """{"error":"forbidden"}""")
                     url.contains("timeout.addon.org") -> throw SocketTimeoutException("connect timed out")
                     else -> jsonResponse(chain.request(), 404, """{"error":"not found"}""")
@@ -483,14 +473,14 @@ class RemoteConfigBlocklistAndHealthTest {
         val report = diagnostics.runDiagnostics(forceRefreshConfig = true)
         val byId = report.items.associateBy { it.id }
 
-        assertEquals("OK", byId["desiflix"]?.compactStatusBadge)
-        assertNotNull(byId["desiflix"]?.latencyMs)
+        assertEquals("OK", byId["webstreamr_mbg"]?.compactStatusBadge)
+        assertNotNull(byId["webstreamr_mbg"]?.latencyMs)
         assertEquals("403", byId["forbidden_addon"]?.compactStatusBadge)
         assertEquals("Timeout", byId["timeout_addon"]?.compactStatusBadge)
         assertEquals("Disabled", byId["disabled_addon"]?.compactStatusBadge)
         assertEquals("Needs Domain", byId["custom_http_stream_addon"]?.compactStatusBadge)
         assertEquals("Blocked", byId["penguplay"]?.compactStatusBadge)
-        assertEquals(ProviderHealthCategory.ON_DEVICE_EXTRACTOR, byId["hindi_anime_primary"]?.category)
-        assertEquals(ProviderHealthItemStatus.NEEDS_DOMAIN, byId["hindi_anime_primary"]?.status)
+        assertEquals("Blocked", byId["desiflix"]?.compactStatusBadge)
+        assertEquals(ProviderHealthItemStatus.BLOCKED, byId["desiflix"]?.status)
     }
 }

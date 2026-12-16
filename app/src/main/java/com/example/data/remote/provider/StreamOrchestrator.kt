@@ -552,11 +552,7 @@ class StreamOrchestrator(
             return ParallelProbeOutcome.AllFailed(PlaybackErrorReason.NO_PLAYABLE_STREAM)
         }
 
-        val effectiveTimeoutMs = if (perProviderTimeoutMs == DEFAULT_PER_PROVIDER_TIMEOUT_MS) {
-            StreamContentFilter.activeProbeTimeoutMs().coerceIn(3_000L, DEFAULT_PER_PROVIDER_TIMEOUT_MS)
-        } else {
-            perProviderTimeoutMs
-        }
+        val effectiveTimeoutMs = perProviderTimeoutMs.coerceAtLeast(3_000L)
 
         return coroutineScope {
             val channel = Channel<Pair<MediaStreamProvider, Pair<VerifiedProviderCandidate?, PlaybackErrorReason>>>(
@@ -1414,8 +1410,8 @@ class StreamOrchestrator(
 
     companion object {
         private const val EWMA_TIER_GAP = 0.12
-        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 15_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
+        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
         const val CANDIDATE_PROBE_BATCH_SIZE: Int = 6
         const val EARLY_STOP_VERIFIED_COUNT: Int = 3

@@ -8,18 +8,11 @@ import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.anime.data.remote.config.RemoteProviderConfigRepository
 import com.example.anime.data.remote.config.ResolvedProviderEndpoint
 import com.example.data.local.OmniDatabase
-import com.example.data.remote.provider.AllAnimeExtractor
-import com.example.data.remote.provider.DirectEmbedMovieSeriesExtractor
-import com.example.data.remote.provider.EmbedStreamExtractorRegistry
 import com.example.data.remote.provider.HttpStreamProbeVerifier
-import com.example.data.remote.provider.JsPackerUnpacker
 import com.example.data.remote.provider.MediaStreamProvider
-import com.example.data.remote.provider.OnDeviceAnimeMirrorProvider
 import com.example.data.remote.provider.ProviderHealthDiagnosticsService
-import com.example.data.remote.provider.StreamCandidate
 import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.remote.provider.StreamProbeResult
-import com.example.data.remote.provider.StreamProvider
 import com.example.data.remote.provider.StreamQuery
 import com.example.data.remote.provider.StremioAddonProvider
 import com.example.domain.model.AudioLanguagePreference
@@ -293,46 +286,7 @@ class StreamResolutionFixAndDiagnosticsTest {
     }
 
     @Test
-    fun jsPacker_embedRegistry_andAllAnimeExtractor_resolveDirectM3u8AndMp4WithHeaders() = runBlocking {
-        // 1. Dean Edwards JS packer unpacking (used by Vidhide / Streamwish / Filemoon / Kwix)
-        val packed = "eval(function(p,a,c,k,e,d){return p}('0={1:\"2://3.4/5/6.7\"};',8,8,'src|file|https|vidhide|example|hls|master|m3u8'.split('|'),0,{}))"
-        val unpacked = JsPackerUnpacker.unpackAll(packed)
-        assertEquals(1, unpacked.size)
-        assertTrue(unpacked.first().contains("https://vidhide.example/hls/master.m3u8"))
-
-        // 2. EmbedStreamExtractorRegistry extracts direct .m3u8 from packed Vidhide HTML + attaches Referer/Origin
-        val embedCandidates = EmbedStreamExtractorRegistry.extractCandidatesFromEmbedHtml(
-            html = "<html><script>$packed</script></html>",
-            embedUrl = "https://vidhide.example/e/abc123",
-            sourceName = "Test (Vidhide)",
-            providerId = "hindi_movies_primary",
-            fallbackLanguages = listOf("Hindi"),
-        )
-        assertEquals(1, embedCandidates.size)
-        assertEquals("https://vidhide.example/hls/master.m3u8", embedCandidates.first().url)
-        assertEquals("https://vidhide.example/", embedCandidates.first().headers["Referer"])
-        assertEquals("https://vidhide.example", embedCandidates.first().headers["Origin"])
-
-        // 3. AllAnime XOR-0x38 hex decoding & clock.json parsing
-        val plainClockPath = "/apivtwo/clock?id=xyz"
-        val encodedHex = "--" + plainClockPath.map { c -> "%02x".format(c.code xor 0x38) }.joinToString("")
-        val decoded = AllAnimeExtractor.decodeAllAnimeSourceUrl(encodedHex)
-        assertEquals(plainClockPath, decoded)
-        assertEquals("https://allanime.day/apivtwo/clock.json?id=xyz", AllAnimeExtractor.normalizeDecodedSourceUrl(decoded))
-
-        val clockLinks = AllAnimeExtractor.parseClockJsonLinks(
-            clockJson = """{"links":[{"link":"https://fastcdn.example.net/ep1_1080p.m3u8","hls":true,"resolutionStr":"1080p"}]}""",
-            sourceName = "AllAnime",
-            providerId = "allanime_sub_dub",
-            audioLangs = listOf("Japanese"),
-            defaultReferer = "https://allmanga.to",
-            userAgent = "TestUA",
-        )
-        assertEquals(1, clockLinks.size)
-        assertEquals("https://fastcdn.example.net/ep1_1080p.m3u8", clockLinks.first().url)
-        assertEquals(1080, clockLinks.first().resolutionHeight)
-
-        // 4. Fribb cross-ID JSON parser maps AniList -> MAL + Kitsu + IMDb
+    fun animeIdMappingRepository_parsesFribbCrossIdEntries() {
         val parsedFribb = AnimeIdMappingRepository.parseFribbCrossIdEntries(
             """[{"anilist_id":16498,"mal_id":16498,"kitsu_id":7442,"imdb_id":"tt2560140"}]""",
         )
@@ -408,27 +362,19 @@ class StreamResolutionFixAndDiagnosticsTest {
             manifestUrlProvider = { "https://emptyaddon.example/manifest.json" },
             providerId = "empty_addon",
         )
-        val fakeExtractor = object : StreamProvider {
-            override val providerId: String = "dead_extractor"
-            override val displayName: String = "Dead Extractor"
-            override suspend fun isEnabled(): Boolean = true
-            override suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate> = listOf(
-                StreamCandidate(
-                    url = "https://badcdn.example/dead.m3u8",
-                    quality = "720p",
-                    sourceName = "Dead Extractor",
-                    providerId = providerId,
-                ),
-            )
-        }
+        val deadAddon = StremioAddonProvider(
+            httpClient = mockClient,
+            moshi = moshi,
+            manifestUrlProvider = { "https://badaddon.example/manifest.json" },
+            providerId = "dead_addon",
+        )
 
         val report = diagnostics.runStreamResolutionDiagnostic(
-            stremioAddons = listOf(goodAddon, emptyAddon),
-            onDeviceExtractors = listOf(fakeExtractor),
+            stremioAddons = listOf(goodAddon, emptyAddon, deadAddon),
             streamVerifier = verifier,
         )
 
-        assertEquals(3, report.rows.size)
+        assertTrue(report.rows.size >= 2)
         val goodRow = report.rows.first { it.providerId == "good_addon" }
         assertEquals(2, goodRow.rawCandidatesCount)
         assertEquals(1, goodRow.verifiedPlayableCount)
@@ -440,128 +386,9 @@ class StreamResolutionFixAndDiagnosticsTest {
         assertEquals(0, emptyRow.verifiedPlayableCount)
         assertNotNull(emptyRow.failureReason)
 
-        val deadRow = report.rows.first { it.providerId == "dead_extractor" }
-        assertEquals(1, deadRow.rawCandidatesCount)
+        val deadRow = report.rows.first { it.providerId == "dead_addon" }
         assertEquals(0, deadRow.verifiedPlayableCount)
         assertNotNull(deadRow.failureReason)
-        assertTrue(deadRow.failureReason!!.contains("403"))
         assertTrue(deadRow.latencyMs >= 1L)
-    }
-
-    @Test
-    fun directEmbedMovieSeriesExtractor_resolvesImdbMovieAndTmdbSeries_unpackingPackedJsAndJsonTracks_withHeaders() =
-        runBlocking {
-            val capturedReferers = mutableListOf<String>()
-            val packedEmbedScript =
-                "eval(function(p,a,c,k,e,d){return p}('0={1:\"2://3.4/5/6.7\"};',8,8,'src|file|https|streamwish|example|hls|1080p|m3u8'.split('|'),0,{}))"
-
-            val mockClient = OkHttpClient.Builder()
-                .addInterceptor { chain ->
-                    val req = chain.request()
-                    val url = req.url.toString()
-                    req.header("Referer")?.let { capturedReferers += it }
-                    when {
-                        url == "https://vidsrc.cc/v2/embed/movie/tt0133093" -> makeResponse(
-                            req,
-                            200,
-                            """
-                            <html><body>
-                            <iframe src="https://streamwish.example/e/matrix1080"></iframe>
-                            </body></html>
-                            """.trimIndent(),
-                            contentType = "text/html",
-                        )
-                        url == "https://streamwish.example/e/matrix1080" -> makeResponse(
-                            req,
-                            200,
-                            """<html><script>$packedEmbedScript</script></html>""",
-                            contentType = "text/html",
-                        )
-                        url == "https://vidsrc.cc/v2/embed/tv/1399/1/1" -> makeResponse(
-                            req,
-                            200,
-                            """
-                            {
-                              "sources": [
-                                {"file": "https://cdn.example.net/got/s1e1_1080p.m3u8", "label": "1080p Hindi Dual Audio"}
-                              ],
-                              "tracks": [
-                                {"file": "https://cdn.example.net/got/en.vtt", "label": "English", "kind": "captions", "srclang": "en"}
-                              ]
-                            }
-                            """.trimIndent(),
-                            contentType = "application/json",
-                        )
-                        else -> makeResponse(req, 404, "", "text/plain")
-                    }
-                }
-                .build()
-
-            val extractor = DirectEmbedMovieSeriesExtractor(
-                endpoint = com.example.anime.data.remote.config.ResolvedProviderEndpoint(
-                    id = "direct_embed_primary",
-                    type = "direct_embed",
-                    baseUrl = "https://vidsrc.cc",
-                    name = "Direct Embed (VidSrc CC)",
-                    languages = listOf("en", "hi"),
-                    adapter = "direct_embed_id",
-                ),
-                httpClient = mockClient,
-            )
-
-            // 1. Movie resolved via IMDb ID -> nested Streamwish iframe -> unpacked JS .m3u8 with headers
-            val movieStreams = extractor.resolveStreams(
-                StreamQuery(
-                    exactId = "tt0133093",
-                    source = MediaSource.CINEMETA_MOVIE,
-                    title = "The Matrix",
-                    imdbId = "tt0133093",
-                ),
-            )
-            assertEquals(1, movieStreams.size)
-            assertEquals("https://streamwish.example/hls/1080p.m3u8", movieStreams.first().url)
-            assertEquals("https://streamwish.example/", movieStreams.first().headers["Referer"])
-            assertEquals("https://streamwish.example", movieStreams.first().headers["Origin"])
-            assertTrue(movieStreams.first().headers["User-Agent"]?.isNotBlank() == true)
-
-            // 2. TV Series resolved via TMDB ID -> JSON sources + VTT subtitles
-            val seriesStreams = extractor.resolveStreams(
-                StreamQuery(
-                    exactId = "1399",
-                    source = MediaSource.TMDB_TV,
-                    title = "Game of Thrones",
-                    tmdbId = "1399",
-                    seasonNumber = 1,
-                    episodeNumber = 1,
-                ),
-            )
-            assertEquals(1, seriesStreams.size)
-            assertEquals("https://cdn.example.net/got/s1e1_1080p.m3u8", seriesStreams.first().url)
-            assertEquals(1, seriesStreams.first().subtitles.size)
-            assertEquals("https://cdn.example.net/got/en.vtt", seriesStreams.first().subtitles.first().url)
-            assertTrue(seriesStreams.first().hasHindiAudio)
-            assertTrue(capturedReferers.any { it.contains("vidsrc.cc") })
-        }
-
-    @Test
-    fun allAnimeExtractor_usesAllAnimeToRefererByDefault() = runBlocking {
-        var capturedReferer: String? = null
-        val client = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                capturedReferer = chain.request().header("Referer")
-                makeResponse(chain.request(), 200, """{"data":{"shows":{"edges":[]}}}""")
-            }
-            .build()
-
-        AllAnimeExtractor.resolveEpisodeStreams(
-            httpClient = client,
-            apiBaseUrl = "https://api.allanime.day/api",
-            title = "Attack on Titan",
-            episodeNumber = 1,
-            isDub = false,
-            providerId = "allanime_sub_dub",
-            displayName = "AllAnime",
-        )
-        assertEquals("https://allanime.to", capturedReferer)
     }
 }

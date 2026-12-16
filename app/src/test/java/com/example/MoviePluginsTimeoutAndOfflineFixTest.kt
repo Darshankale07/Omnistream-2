@@ -479,7 +479,7 @@ class MoviePluginsTimeoutAndOfflineFixTest {
             baseHttpClient = client,
             repoEndpointsProvider = {
                 listOf(
-                    JsPluginRepoEndpoint("all_in_one_nuvio", aioManifestUrl, priority = 2),
+                    JsPluginRepoEndpoint("custom_user_repo", aioManifestUrl, priority = 2),
                     JsPluginRepoEndpoint("cb_providers", cbManifestUrl, priority = 1),
                 )
             },

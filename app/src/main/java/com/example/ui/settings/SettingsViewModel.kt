@@ -5,9 +5,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.anime.data.remote.config.ProviderConfigSource
-import com.example.anime.data.remote.provider.AnivexaStreamProvider
-import com.example.anime.data.remote.provider.MiruroStreamProvider
-import com.example.anime.domain.model.ProviderHealthResult
 import com.example.core.ApkInstallLaunchResult
 import com.example.core.AppContainer
 import com.example.core.AppUpdateInfo
@@ -19,10 +16,6 @@ import com.example.core.TraktDeviceCodeSession
 import com.example.core.TraktTokenPollResult
 import com.example.core.UrlSecurity
 import com.example.data.remote.DohProviderOption
-import com.example.data.remote.provider.DirectEmbedMovieSeriesExtractor
-import com.example.data.remote.provider.HindiAnimeSiteExtractor
-import com.example.data.remote.provider.HindiMovieSiteExtractor
-import com.example.data.remote.provider.OnDeviceAnimeMirrorProvider
 import com.example.data.remote.provider.ProviderHealthReport
 import com.example.data.remote.provider.StreamContentFilter
 import com.example.data.remote.provider.StreamResolutionDiagnosticReport
@@ -43,22 +36,13 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-data class ProviderTestUiState(
-    val isTesting: Boolean = false,
-    val result: ProviderHealthResult? = null,
-)
-
 data class AdvancedProviderOverridesState(
     val tmdbProxyOverrideUrl: String = "",
     val enrichmentProxyOverrideUrl: String = "",
     val moviesAndTvOverrideUrl: String = "",
-    val anivexaOverrideUrl: String = "",
-    val miruroOverrideUrl: String = "",
     val activeTmdbProxyUrl: String = "",
     val activeEnrichmentProxyUrl: String = "",
     val activeMoviesAndTvUrl: String = "",
-    val activeAnivexaUrl: String = "",
-    val activeMiruroUrl: String = "",
     val configSource: ProviderConfigSource = ProviderConfigSource.COMPILED_DEFAULT,
     val userStremioAddonUrls: List<String> = emptyList(),
     val remoteStremioAddonUrls: List<String> = emptyList(),
@@ -110,8 +94,6 @@ data class SettingsUiState(
     val configuredDebridServices: Set<DebridServiceType> = emptySet(),
     val advancedProviders: AdvancedProviderOverridesState = AdvancedProviderOverridesState(),
     val providerHealth: ProviderHealthUiState = ProviderHealthUiState(),
-    val anivexaTest: ProviderTestUiState = ProviderTestUiState(),
-    val miruroTest: ProviderTestUiState = ProviderTestUiState(),
     val cachedItemCount: Int = 0,
     val watchlistCount: Int = 0,
     val historyCount: Int = 0,
@@ -127,7 +109,6 @@ class SettingsViewModel(
 
     private val advancedProvidersFlow = MutableStateFlow(AdvancedProviderOverridesState())
     private val providerHealthFlow = MutableStateFlow(ProviderHealthUiState())
-    private val providerTestsFlow = MutableStateFlow(ProviderTestUiState() to ProviderTestUiState())
     private val traktDeviceSessionFlow = MutableStateFlow<TraktDeviceCodeSession?>(null)
 
     init {
@@ -139,8 +120,6 @@ class SettingsViewModel(
             val tmdbProxyOverride = container.settingsStore.getTmdbProxyBaseUrlOverride().orEmpty()
             val enrichmentProxyOverride = container.settingsStore.getEnrichmentProxyBaseUrlOverride().orEmpty()
             val moviesAndTvOverride = container.settingsStore.getMoviesAndTvPrimaryUrlOverride().orEmpty()
-            val anivexaOverride = container.settingsStore.getAnivexaBaseUrlOverride().orEmpty()
-            val miruroOverride = container.settingsStore.getMiruroBaseUrlOverride().orEmpty()
             val configUrlOverride = container.settingsStore.getProvidersConfigUrlOverride().orEmpty()
             val userStremioAddons = container.settingsStore.getStremioAddonManifestUrls()
             val resolved = container.remoteProviderConfigRepository.getResolvedConfig()
@@ -151,13 +130,9 @@ class SettingsViewModel(
                 tmdbProxyOverrideUrl = tmdbProxyOverride,
                 enrichmentProxyOverrideUrl = enrichmentProxyOverride,
                 moviesAndTvOverrideUrl = moviesAndTvOverride,
-                anivexaOverrideUrl = anivexaOverride,
-                miruroOverrideUrl = miruroOverride,
                 activeTmdbProxyUrl = resolved.tmdbProxyBaseUrl,
                 activeEnrichmentProxyUrl = resolved.enrichmentProxyBaseUrl.orEmpty(),
                 activeMoviesAndTvUrl = resolved.moviesAndTvPrimaryBaseUrl.orEmpty(),
-                activeAnivexaUrl = resolved.primaryBaseUrl,
-                activeMiruroUrl = resolved.fallbackBaseUrl,
                 configSource = resolved.source,
                 userStremioAddonUrls = userStremioAddons,
                 remoteStremioAddonUrls = remoteStremioAddons,
@@ -269,9 +244,8 @@ class SettingsViewModel(
         combine(preferencesFlow, consumerPrefsFlow, playbackSubPrefsFlow) { p, c, ps -> Triple(p, c, ps) },
         extendedAdvancedFlow,
         combine(advancedProvidersFlow, providerHealthFlow) { adv, health -> adv to health },
-        providerTestsFlow,
         countsFlow,
-    ) { (prefs, consumer, playbackSub), extAdv, (advanced, health), tests, counts ->
+    ) { (prefs, consumer, playbackSub), extAdv, (advanced, health), counts ->
         SettingsUiState(
             preferredAudioLanguage = prefs.audioLang,
             preferredSubtitleLanguage = prefs.subLang,
@@ -298,8 +272,6 @@ class SettingsViewModel(
             configuredDebridServices = extAdv.debrid,
             advancedProviders = advanced,
             providerHealth = health,
-            anivexaTest = tests.first,
-            miruroTest = tests.second,
             cachedItemCount = counts.cached,
             watchlistCount = counts.watchlist,
             historyCount = counts.history,
@@ -596,22 +568,16 @@ class SettingsViewModel(
         tmdbProxyRaw: String,
         enrichmentProxyRaw: String = "",
         moviesAndTvRaw: String,
-        anivexaRaw: String,
-        miruroRaw: String,
         onResult: (valid: Boolean) -> Unit,
     ) {
         val cleanTmdbProxy = tmdbProxyRaw.trim()
         val cleanEnrichmentProxy = enrichmentProxyRaw.trim()
         val cleanMoviesAndTv = moviesAndTvRaw.trim()
-        val cleanAnivexa = anivexaRaw.trim()
-        val cleanMiruro = miruroRaw.trim()
 
         val allValid = listOf(
             cleanTmdbProxy,
             cleanEnrichmentProxy,
             cleanMoviesAndTv,
-            cleanAnivexa,
-            cleanMiruro,
         ).all { it.isEmpty() || UrlSecurity.isSafeHttpsUrl(it) }
 
         if (!allValid) {
@@ -623,8 +589,6 @@ class SettingsViewModel(
             container.settingsStore.saveTmdbProxyBaseUrlOverride(cleanTmdbProxy.ifEmpty { null })
             container.settingsStore.saveEnrichmentProxyBaseUrlOverride(cleanEnrichmentProxy.ifEmpty { null })
             container.settingsStore.saveMoviesAndTvPrimaryUrlOverride(cleanMoviesAndTv.ifEmpty { null })
-            container.settingsStore.saveAnivexaBaseUrlOverride(cleanAnivexa.ifEmpty { null })
-            container.settingsStore.saveMiruroBaseUrlOverride(cleanMiruro.ifEmpty { null })
             container.animeStreamCoordinator.clearStreamCache()
             container.mediaStreamCoordinator.clearCache()
             container.mediaRatingsRepository.clearCaches()
@@ -793,23 +757,8 @@ class SettingsViewModel(
             providerHealthFlow.update { it.copy(isRunningStreamTest = true) }
             val report = runCatching {
                 val addons = container.getStremioAddonProviders()
-                val extractors = buildList {
-                    container.remoteProviderConfigRepository.getDirectEmbedMovieDomainEndpoints().forEach { ep ->
-                        add(DirectEmbedMovieSeriesExtractor(ep, container.networkModule.mediaHttpClient))
-                    }
-                    container.remoteProviderConfigRepository.getHindiMovieDomainEndpoints().forEach { ep ->
-                        add(HindiMovieSiteExtractor(ep, container.networkModule.mediaHttpClient))
-                    }
-                    container.remoteProviderConfigRepository.getHindiAnimeDomainEndpoints().forEach { ep ->
-                        add(HindiAnimeSiteExtractor(ep, container.networkModule.mediaHttpClient))
-                    }
-                    container.remoteProviderConfigRepository.getAnimeMirrorDomainEndpoints().forEach { ep ->
-                        add(OnDeviceAnimeMirrorProvider(ep, container.networkModule.mediaHttpClient, container.networkModule.moshi))
-                    }
-                }
                 container.providerHealthDiagnosticsService.runStreamResolutionDiagnostic(
                     stremioAddons = addons,
-                    onDeviceExtractors = extractors,
                     streamVerifier = container.streamProbeVerifier,
                 )
             }.getOrNull()
@@ -913,31 +862,8 @@ class SettingsViewModel(
             container.mediaStreamCoordinator.clearCache()
             container.streamOrchestrator.clearCache()
             container.mediaRatingsRepository.clearCaches()
-            providerTestsFlow.value = ProviderTestUiState() to ProviderTestUiState()
             refreshAdvancedProviderState()
             onDone()
-        }
-    }
-
-    fun testAnivexaConnection(rawOverrideUrl: String) {
-        viewModelScope.launch {
-            providerTestsFlow.update { (_, miruro) -> ProviderTestUiState(isTesting = true) to miruro }
-            val result = container.animeRepository.testProviderConnection(
-                providerId = AnivexaStreamProvider.PROVIDER_ID,
-                overrideBaseUrl = rawOverrideUrl.trim().ifEmpty { null },
-            )
-            providerTestsFlow.update { (_, miruro) -> ProviderTestUiState(isTesting = false, result = result) to miruro }
-        }
-    }
-
-    fun testMiruroConnection(rawOverrideUrl: String) {
-        viewModelScope.launch {
-            providerTestsFlow.update { (anivexa, _) -> anivexa to ProviderTestUiState(isTesting = true) }
-            val result = container.animeRepository.testProviderConnection(
-                providerId = MiruroStreamProvider.PROVIDER_ID,
-                overrideBaseUrl = rawOverrideUrl.trim().ifEmpty { null },
-            )
-            providerTestsFlow.update { (anivexa, _) -> anivexa to ProviderTestUiState(isTesting = false, result = result) }
         }
     }
 

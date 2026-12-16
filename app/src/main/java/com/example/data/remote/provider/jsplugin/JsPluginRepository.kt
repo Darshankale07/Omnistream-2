@@ -25,12 +25,13 @@ data class JsPluginRepoEndpoint(
     val manifestUrl: String,
     val priority: Int = 1,
     val isUserAdded: Boolean = false,
+    val fallbackUrl: String? = null,
 )
 
 /**
  * Fetches Nuvio-compatible JS plugin repository manifests (`SA7ANI/cb-providers`,
- * `D3adlyRocket/Hindi-Nuvio`, plus custom user-added GitHub repos) and caches downloaded
- * `.js` scraper scripts locally in `filesDir/js_plugins/` with a 12-hour TTL.
+ * plus custom user-added GitHub repos) with automatic jsDelivr mirror fallback and caches
+ * downloaded `.js` scraper scripts locally in `filesDir/js_plugins/` with a 12-hour TTL.
  */
 class JsPluginRepository(
     private val cacheRootDir: File,
@@ -59,6 +60,7 @@ class JsPluginRepository(
                     manifestUrl = ep.baseUrl,
                     priority = ep.priority,
                     isUserAdded = ep.baseUrl in userUrls || ep.id.startsWith("user_plugin_repo"),
+                    fallbackUrl = ep.fallbackUrl,
                 )
             }
         },
@@ -247,6 +249,9 @@ class JsPluginRepository(
             ) to null
 
         val manifestFile = manifestFileFor(safeUrl)
+        val safeFallbackUrl = UrlSecurity.sanitizeHttpsUrlOrNull(endpoint.fallbackUrl)
+            ?.takeUnless { it.equals(safeUrl, ignoreCase = true) }
+        var effectiveManifestUrl = safeUrl
         var rawJson: String? = null
         var syncedAt = nowMs
         var fetchError: String? = null
@@ -270,8 +275,25 @@ class JsPluginRepository(
             } catch (e: Exception) {
                 fetchError = e.message ?: "Failed to fetch manifest"
                 AppLogger.w("JsPluginRepository", "Manifest fetch failed for $safeUrl", e)
+                if (safeFallbackUrl != null) {
+                    try {
+                        rawJson = downloadTextOrThrow(safeFallbackUrl)
+                        effectiveManifestUrl = safeFallbackUrl
+                        fetchError = null
+                        ensureCacheDir()
+                        runCatching {
+                            manifestFile.writeText(rawJson)
+                            manifestFile.setLastModified(nowMs)
+                        }
+                        syncedAt = nowMs
+                    } catch (ce2: CancellationException) {
+                        throw ce2
+                    } catch (e2: Exception) {
+                        AppLogger.w("JsPluginRepository", "Fallback manifest fetch failed for $safeFallbackUrl", e2)
+                    }
+                }
                 // Offline fallback to stale disk manifest
-                if (manifestFile.isFile) {
+                if (rawJson == null && manifestFile.isFile) {
                     rawJson = runCatching { manifestFile.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
                     syncedAt = manifestFile.lastModified()
                 }
@@ -292,7 +314,7 @@ class JsPluginRepository(
         return try {
             val parsed = NuvioManifestParser.parseRepositoryManifest(
                 repoId = endpoint.id,
-                manifestUrl = safeUrl,
+                manifestUrl = effectiveManifestUrl,
                 rawJson = rawJson,
             )
             JsPluginRepoStatus(
@@ -306,7 +328,7 @@ class JsPluginRepository(
                 errorMessage = fetchError?.let { "Using cached manifest ($it)" },
             ) to parsed
         } catch (e: Exception) {
-            AppLogger.w("JsPluginRepository", "Manifest parse failed for $safeUrl", e)
+            AppLogger.w("JsPluginRepository", "Manifest parse failed for $effectiveManifestUrl", e)
             JsPluginRepoStatus(
                 repoId = endpoint.id,
                 displayName = endpoint.id,

@@ -20,7 +20,6 @@ import com.example.anime.data.remote.anilist.AniListRelationConnectionDto
 import com.example.anime.data.remote.anilist.AniListRelationEdgeDto
 import com.example.anime.data.remote.anilist.AniListService
 import com.example.anime.data.remote.anilist.AniListTitleDto
-import com.example.anime.data.remote.provider.MultiProviderJsonParser
 import com.example.anime.domain.model.AnimeAudioTrack
 import com.example.anime.domain.model.AnimeServiceResult
 import androidx.test.core.app.ApplicationProvider
@@ -71,27 +70,26 @@ class OmniStreamUpgradeVerificationTest {
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
 
     // -------------------------------------------------------------------------
-    // 1. On-Device providers.json Bundled Fallback & Zero Render Backend Path
+    // 1. On-Device providers.json Bundled Fallback & Schema v2 Clean Config
     // -------------------------------------------------------------------------
     @Test
-    fun `RemoteProviderConfigRepository loads bundled providers json and strips legacy Render hosts`() = runTest {
+    fun `RemoteProviderConfigRepository loads bundled providers json with Schema v2 and blocklists`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val client = fakeHttpClient { 503 to "offline" }
         val repo = RemoteProviderConfigRepository(
             context = context,
             httpClient = client,
             moshi = moshi,
-            developerAnivexaOverride = { null },
-            developerMiruroOverride = { null },
         )
         repo.clearCachedRemoteConfig()
 
         val resolved = repo.getResolvedConfig()
-        assertEquals("", resolved.primaryBaseUrl)
+        assertEquals(2, resolved.schemaVersion)
+        assertTrue(resolved.pluginRepositories.any { it.id == "cb_providers" })
         assertTrue(resolved.stremioAddons.isNotEmpty())
-        assertEquals(8, resolved.allConfiguredExtractors.size)
         assertTrue(resolved.filters.blockedAddonIds.contains("penguplay"))
-        assertTrue(RemoteProviderConfigRepository.isLegacyRenderHost("https://anivexa-api-wd1r.onrender.com"))
+        assertTrue(resolved.filters.blockedAddonIds.contains("desiflix"))
+        assertTrue(resolved.filters.blockedTitleKeywords.contains("expired"))
     }
 
     // -------------------------------------------------------------------------
@@ -160,28 +158,7 @@ class OmniStreamUpgradeVerificationTest {
     // 3. Hindi Dub Parsing & Unified Audio Language Detection
     // -------------------------------------------------------------------------
     @Test
-    fun `MultiProviderJsonParser and StremioAddonProvider detect Hindi Dub alongside English and Japanese`() = runTest {
-        val rawAnimeEpisodesJson = """
-            {
-              "providers": {
-                "hianime": {
-                  "hindi": [
-                    { "number": 1, "episodeId": "ep-1-hi", "title": "Romance Dawn" },
-                    { "number": 2, "episodeId": "ep-2-hi", "title": "Enter Zoro" }
-                  ]
-                }
-              }
-            }
-        """.trimIndent()
-
-        val parser = MultiProviderJsonParser(moshi)
-        val buckets = parser.parseMultiProviderEpisodes(rawAnimeEpisodesJson, AnimeAudioTrack.HINDI)
-        assertEquals(1, buckets.size)
-        val parsed = buckets.first().episodes
-        assertEquals(2, parsed.size)
-        assertTrue("Episode 1 from hindi bucket should flag Hindi Dub availability", parsed[0].hasHindiDub)
-        assertTrue("Episode 2 from hindi bucket should flag Hindi Dub availability", parsed[1].hasHindiDub)
-
+    fun `StremioAddonProvider detects Hindi Dub alongside English and Japanese`() = runTest {
         val stremioClient = fakeHttpClient { _ ->
             200 to """
                 {

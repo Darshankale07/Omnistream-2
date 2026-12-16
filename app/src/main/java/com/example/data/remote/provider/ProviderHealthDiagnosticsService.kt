@@ -38,7 +38,6 @@ enum class ProviderHealthCategory(val displayTitle: String) {
     METADATA("Metadata Sources"),
     JS_PLUGIN_REPO("JS Plugin Repositories"),
     STREMIO_ADDON("Stremio Addons"),
-    ON_DEVICE_EXTRACTOR("On-Device Extractors"),
 }
 
 data class ProviderHealthCheckItem(
@@ -102,8 +101,7 @@ data class ProviderHealthReport(
     val providerItems: List<ProviderHealthCheckItem>
         get() = items.filter {
             it.category == ProviderHealthCategory.JS_PLUGIN_REPO ||
-                it.category == ProviderHealthCategory.STREMIO_ADDON ||
-                it.category == ProviderHealthCategory.ON_DEVICE_EXTRACTOR
+                it.category == ProviderHealthCategory.STREMIO_ADDON
         }
 }
 
@@ -228,8 +226,8 @@ data class StreamResolutionDiagnosticReport(
  * Runs concurrent, bounded-timeout live health diagnostics across:
  * - Active Encrypted DNS (DoH) preset
  * - Metadata endpoints (Cinemeta, Anime Kitsu, AniList GraphQL, Anime ID Map)
+ * - Configured Nuvio-compatible JS plugin repositories
  * - Configured & user-added Stremio addons
- * - Configured on-device extractors
  *
  * Classifies disabled, placeholder (`NEEDS_DOMAIN`), and dynamically `BLOCKED` entries without
  * making unnecessary network requests to them.
@@ -354,19 +352,6 @@ class ProviderHealthDiagnosticsService(
                         add(
                             async {
                                 diagnoseStremioAddon(
-                                    client = probeClient,
-                                    entry = entry,
-                                    timeoutMs = timeoutMs,
-                                )
-                            },
-                        )
-                    }
-
-                    // 4. On-Device Extractors
-                    config.allConfiguredExtractors.forEach { entry ->
-                        add(
-                            async {
-                                diagnoseOnDeviceExtractor(
                                     client = probeClient,
                                     entry = entry,
                                     timeoutMs = timeoutMs,
@@ -966,98 +951,21 @@ class ProviderHealthDiagnosticsService(
         )
     }
 
-    private suspend fun diagnoseOnDeviceExtractor(
-        client: OkHttpClient,
-        entry: ConfiguredProviderDiagnosticEntry,
-        timeoutMs: Long,
-    ): ProviderHealthCheckItem {
-        val score = mirrorHealthScorer?.effectiveHealthScore(entry.id)
-        if (entry.isBlocked || StreamContentFilter.isBlockedAddonEndpoint(entry.id, entry.url)) {
-            return ProviderHealthCheckItem(
-                id = entry.id,
-                name = entry.name,
-                category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-                status = ProviderHealthItemStatus.BLOCKED,
-                url = entry.url,
-                detail = "Blocked by dynamic filter rules",
-                types = entry.types,
-                languages = entry.languages,
-                priority = entry.priority,
-                adapter = entry.adapter,
-                healthScore = score,
-            )
-        }
-        if (entry.isPlaceholder || UrlSecurity.isPlaceholderProviderUrl(entry.url)) {
-            val detail = if (!entry.enabled) {
-                "Disabled • Update domain in GitHub providers.json"
-            } else {
-                "Needs active domain in GitHub providers.json"
-            }
-            return ProviderHealthCheckItem(
-                id = entry.id,
-                name = entry.name,
-                category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-                status = ProviderHealthItemStatus.NEEDS_DOMAIN,
-                url = entry.url,
-                detail = detail,
-                types = entry.types,
-                languages = entry.languages,
-                priority = entry.priority,
-                adapter = entry.adapter,
-                healthScore = score,
-            )
-        }
-        if (!entry.enabled) {
-            return ProviderHealthCheckItem(
-                id = entry.id,
-                name = entry.name,
-                category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-                status = ProviderHealthItemStatus.DISABLED,
-                url = entry.url,
-                detail = "Disabled in providers.json",
-                types = entry.types,
-                languages = entry.languages,
-                priority = entry.priority,
-                adapter = entry.adapter,
-                healthScore = score,
-            )
-        }
-
-        return probeLightweightUrl(
-            client = client,
-            id = entry.id,
-            name = entry.name,
-            url = entry.url,
-            category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-            timeoutMs = timeoutMs,
-            headers = entry.headers,
-            types = entry.types,
-            languages = entry.languages,
-            priority = entry.priority,
-            adapter = entry.adapter,
-            score = score,
-        )
-    }
-
     /**
-     * Runs a live end-to-end stream resolution test across active Stremio addons and
-     * on-device extractors against known Movie, Series, and Anime IDs, probing raw candidates
-     * with [streamVerifier] and reporting raw candidate counts vs. verified playable counts
-     * along with the exact failure reason whenever zero candidates pass.
+     * Runs a live end-to-end stream resolution test across active JS plugin repositories and
+     * Stremio addons against known Movie, Series, and Anime IDs, probing raw candidates with
+     * [streamVerifier] and reporting raw candidate counts vs. verified playable counts along with
+     * the exact failure reason whenever zero candidates pass.
      */
     suspend fun runStreamResolutionDiagnostic(
         stremioAddons: List<StremioAddonProvider>,
-        onDeviceExtractors: List<StreamProvider>,
         streamVerifier: StreamCandidateVerifier,
         testQueries: List<StreamQuery> = DEFAULT_STREAM_TEST_QUERIES,
     ): StreamResolutionDiagnosticReport = withContext(Dispatchers.IO) {
         val config = runCatching { remoteProviderConfigRepository.getResolvedConfig() }.getOrNull()
-        val perProviderTimeoutMs = (config?.defaults?.probeTimeoutMs ?: 15_000L).coerceIn(6_000L, 15_000L)
+        val perProviderTimeoutMs = 12_000L
         val movieQuery = testQueries.firstOrNull { !it.source.isSeries && it.source != MediaSource.ANIME }
             ?: testQueries.first()
-        val hindiMovieQuery = testQueries.firstOrNull {
-            !it.source.isSeries && it.source != MediaSource.ANIME && it.preferredAudioLanguage == AudioLanguagePreference.HINDI
-        } ?: movieQuery
         val seriesQuery = testQueries.firstOrNull { it.source.isSeries && it.source != MediaSource.ANIME }
             ?: movieQuery
         val animeQuery = testQueries.firstOrNull { it.source == MediaSource.ANIME }
@@ -1161,24 +1069,7 @@ class ProviderHealthDiagnosticsService(
                     )
                 }
             }
-            val extractorJobs = onDeviceExtractors.map { extractor ->
-                async {
-                    val chosenQuery = when (extractor) {
-                        is HindiAnimeSiteExtractor,
-                        is OnDeviceAnimeMirrorProvider,
-                        -> animeQuery
-                        is HindiMovieSiteExtractor -> hindiMovieQuery
-                        else -> movieQuery
-                    }
-                    diagnoseExtractorStreamResolution(
-                        extractor = extractor,
-                        query = chosenQuery,
-                        streamVerifier = streamVerifier,
-                        timeoutMs = perProviderTimeoutMs,
-                    )
-                }
-            }
-            jsRepoRowsDeferred.await() + jsPluginRowsDeferred.await() + (addonJobs + extractorJobs).awaitAll()
+            jsRepoRowsDeferred.await() + jsPluginRowsDeferred.await() + addonJobs.awaitAll()
         }
 
         val summary = testQueries.joinToString(" • ") { q ->
@@ -1266,80 +1157,6 @@ class ProviderHealthDiagnosticsService(
         )
     }
 
-    private suspend fun diagnoseExtractorStreamResolution(
-        extractor: StreamProvider,
-        query: StreamQuery,
-        streamVerifier: StreamCandidateVerifier,
-        timeoutMs: Long,
-    ): ProviderStreamResolutionRow {
-        val started = clock()
-        val targetLabel = if (query.source == MediaSource.ANIME) {
-            "anime/${query.searchTitle} Ep ${query.episodeNumber ?: 1}"
-        } else {
-            "${if (query.source.isSeries) "series" else "movie"}/${query.searchTitle}"
-        }
-        val outcome = withTimeoutOrNull(timeoutMs) {
-            try {
-                if (!extractor.isEnabled()) {
-                    return@withTimeoutOrNull ProviderStreamResolutionRow(
-                        providerId = extractor.providerId,
-                        providerName = extractor.displayName,
-                        category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-                        queriedTargets = listOf(targetLabel),
-                        rawCandidatesCount = 0,
-                        verifiedPlayableCount = 0,
-                        latencyMs = (clock() - started).coerceAtLeast(1L),
-                        failureReason = "Extractor disabled or blocked",
-                    )
-                }
-                val rawCandidates = extractor.resolveStreams(query)
-                if (rawCandidates.isEmpty()) {
-                    return@withTimeoutOrNull ProviderStreamResolutionRow(
-                        providerId = extractor.providerId,
-                        providerName = extractor.displayName,
-                        category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-                        queriedTargets = listOf(targetLabel),
-                        rawCandidatesCount = 0,
-                        verifiedPlayableCount = 0,
-                        latencyMs = (clock() - started).coerceAtLeast(1L),
-                        failureReason = "0 direct stream URLs extracted from $targetLabel",
-                    )
-                }
-                verifyDiagnosticCandidates(
-                    providerId = extractor.providerId,
-                    providerName = extractor.displayName,
-                    category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-                    queriedTargets = listOf(targetLabel),
-                    rawCandidates = rawCandidates,
-                    streamVerifier = streamVerifier,
-                    startedMs = started,
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                ProviderStreamResolutionRow(
-                    providerId = extractor.providerId,
-                    providerName = extractor.displayName,
-                    category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-                    queriedTargets = listOf(targetLabel),
-                    rawCandidatesCount = 0,
-                    verifiedPlayableCount = 0,
-                    latencyMs = (clock() - started).coerceAtLeast(1L),
-                    failureReason = e.message?.take(100) ?: "Extractor threw an exception",
-                )
-            }
-        }
-        return outcome ?: ProviderStreamResolutionRow(
-            providerId = extractor.providerId,
-            providerName = extractor.displayName,
-            category = ProviderHealthCategory.ON_DEVICE_EXTRACTOR,
-            queriedTargets = listOf(targetLabel),
-            rawCandidatesCount = 0,
-            verifiedPlayableCount = 0,
-            latencyMs = (clock() - started).coerceAtLeast(1L),
-            failureReason = "Timed out after ${timeoutMs}ms",
-        )
-    }
 
     private suspend fun verifyDiagnosticCandidates(
         providerId: String,

@@ -9,7 +9,7 @@ import com.example.anime.domain.model.ProviderHealthResult
 /**
  * Provider-adapter contract for episode & HLS (.m3u8) stream resolution mapped by exact anilistId
  * and exact episodeNumber.
- * New providers (Anivexa-API, amvstrm/api, or custom self-hosted backends) plug in cleanly via this interface.
+ * On-device JS plugins and Stremio addons plug in cleanly via this interface.
  */
 interface AnimeStreamProvider {
     val providerId: String
@@ -37,12 +37,4 @@ sealed interface ProviderResult<out T> {
         val providerId: String,
         val reason: AnimeErrorReason,
     ) : ProviderResult<Nothing>
-}
-
-/**
- * Supplies resolved HTTPS base URLs for anime streaming providers (Anivexa primary, Miruro fallback).
- */
-interface AnimeProviderEndpoints {
-    suspend fun getAnivexaBaseUrl(): String?
-    suspend fun getMiruroBaseUrl(): String?
 }

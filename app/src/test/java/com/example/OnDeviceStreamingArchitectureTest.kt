@@ -21,7 +21,6 @@ import com.example.data.remote.dto.CinemetaMetaDto
 import com.example.data.remote.dto.CinemetaMetaResponseDto
 import com.example.data.remote.dto.CinemetaVideoDto
 import com.example.data.remote.provider.MediaStreamProvider
-import com.example.data.remote.provider.OnDeviceHtmlStreamExtractor
 import com.example.data.remote.provider.ProviderManager
 import com.example.data.remote.provider.StreamCandidate
 import com.example.data.remote.provider.StreamCandidateVerifier
@@ -149,28 +148,23 @@ class OnDeviceStreamingArchitectureTest {
             context = context,
             httpClient = offlineClient,
             moshi = moshi,
-            developerAnivexaOverride = { null },
-            developerMiruroOverride = { null },
         )
         repo.clearCachedRemoteConfig()
 
         val config = repo.getResolvedConfig()
         assertEquals(ProviderConfigSource.BUNDLED_ASSET, config.source)
-        assertEquals(1, config.schemaVersion)
-        assertEquals("", config.primaryBaseUrl)
-        assertEquals(2, config.pluginRepositories.size)
+        assertEquals(2, config.schemaVersion)
+        assertEquals(1, config.pluginRepositories.size)
         assertTrue(config.pluginRepositories.any { it.id == "cb_providers" })
-        assertTrue(config.pluginRepositories.any { it.id == "all_in_one_nuvio" })
-        assertEquals(4, config.stremioAddons.size)
+        assertTrue(config.pluginRepositories.first { it.id == "cb_providers" }.fallbackUrl?.contains("jsdelivr") == true)
+        assertEquals(3, config.stremioAddons.size)
         assertTrue(config.stremioAddons.any { it.id == "webstreamr_mbg" })
         assertTrue(config.stremioAddons.any { it.id == "india_streams" })
-        assertTrue(config.stremioAddons.any { it.id == "desiflix" })
         assertTrue(config.stremioAddons.any { it.id == "opensubtitles_v3" })
-        assertTrue(config.stremioAddons.none { it.id == "nuvio_streams" || it.id == "webstreamr" })
-        assertEquals(8, config.allConfiguredExtractors.size)
-        assertTrue(config.allConfiguredExtractors.none { it.enabled })
-        assertTrue(config.allConfiguredExtractors.none { it.isPlaceholder })
+        assertTrue(config.stremioAddons.none { it.id == "nuvio_streams" || it.id == "webstreamr" || it.id == "desiflix" })
         assertTrue(config.blacklistedHosts.any { it.contains("pengu.uk") })
+        assertTrue(config.filters.blockedAddonIds.contains("desiflix"))
+        assertTrue(config.filters.blockedTitleKeywords.contains("expired"))
 
         val megacloudHeaders = repo.resolveHeaderRulesForHost("cdn.megacloud.tv")
         assertTrue(megacloudHeaders["Referer"]?.startsWith("https://") == true)
@@ -418,43 +412,12 @@ class OnDeviceStreamingArchitectureTest {
     }
 
     // -------------------------------------------------------------------------
-    // 5. Modular Hindi HTML Extractor, Referer/Origin Headers & Standalone Audio
+    // 5. Stream Language Detection
     // -------------------------------------------------------------------------
     @Test
-    fun onDeviceHtmlExtractor_extractsDirectHls_standaloneHindiAudio_subtitles_andHeaders() {
-        val sampleHtml = """
-            <html>
-              <head><title>Jawan 2023 Hindi Dual Audio 1080p</title></head>
-              <body>
-                <script>
-                  var playerConfig = {
-                    "file": "https://stream.desicdn.example.org/hls/jawan_1080p.m3u8",
-                    "audio": "https://stream.desicdn.example.org/audio/jawan_hindi_aac.m4a",
-                    "sub": "https://stream.desicdn.example.org/subs/jawan_en.ass"
-                  };
-                </script>
-              </body>
-            </html>
-        """.trimIndent()
-
-        val candidates = OnDeviceHtmlStreamExtractor.extractCandidatesFromHtml(
-            html = sampleHtml,
-            pageUrl = "https://bollyflix.example.org/watch/jawan-2023/",
-            sourceName = "Bollyflix",
-            providerId = "bollyflix",
-            defaultLanguages = listOf("Hindi"),
-        )
-
-        assertEquals(1, candidates.size)
-        val c = candidates.first()
-        assertEquals("https://stream.desicdn.example.org/hls/jawan_1080p.m3u8", c.url)
-        assertEquals("https://stream.desicdn.example.org/audio/jawan_hindi_aac.m4a", c.standaloneAudioUrl)
-        assertEquals("Hindi", c.standaloneAudioLanguage)
-        assertEquals("https://bollyflix.example.org/watch/jawan-2023/", c.headers["Referer"])
-        assertEquals("https://bollyflix.example.org", c.headers["Origin"])
-        assertEquals(1, c.subtitles.size)
-        assertEquals("text/x-ssa", c.subtitles.first().mimeType)
-        assertTrue(StreamLanguageDetector.detectLanguages("Hindi Dual Audio").contains("Hindi"))
+    fun streamLanguageDetector_identifiesHindiDualAudioAndJapaneseSub() {
+        assertTrue(StreamLanguageDetector.detectLanguages("Jawan 2023 Hindi Dual Audio 1080p").contains("Hindi"))
+        assertTrue(StreamLanguageDetector.detectLanguages("Attack on Titan [Japanese] [English Sub]").contains("Japanese"))
     }
 
     // -------------------------------------------------------------------------

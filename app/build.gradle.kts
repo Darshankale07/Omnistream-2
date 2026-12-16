@@ -29,21 +29,6 @@ android {
     )
     buildConfigField(
       "String",
-      "ANIME_CONFIG_URL",
-      "\"https://raw.githubusercontent.com/Darshankale07/Omnistream-2/main/providers.json\"",
-    )
-    buildConfigField(
-      "String",
-      "ANIVEXA_DEFAULT_URL",
-      "\"\"",
-    )
-    buildConfigField(
-      "String",
-      "MIRURO_DEFAULT_URL",
-      "\"\"",
-    )
-    buildConfigField(
-      "String",
       "TMDB_PROXY_DEFAULT_URL",
       "\"\"",
     )

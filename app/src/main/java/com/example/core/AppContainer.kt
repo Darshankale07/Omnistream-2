@@ -17,15 +17,11 @@ import com.example.data.remote.NetworkModule
 import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.data.remote.enrichment.EnrichmentProxyClient
 import com.example.data.remote.provider.DebridUnrestrictor
-import com.example.data.remote.provider.DirectEmbedMovieSeriesExtractor
-import com.example.data.remote.provider.HindiAnimeSiteExtractor
-import com.example.data.remote.provider.HindiMovieSiteExtractor
 import com.example.data.remote.provider.HttpMediaStreamProvider
 import com.example.data.remote.provider.HttpStreamProbeVerifier
 import com.example.data.remote.provider.MediaStreamCoordinator
 import com.example.data.remote.provider.MirrorHealthScorer
 import com.example.data.remote.provider.MovieBoxStreamProvider
-import com.example.data.remote.provider.OnDeviceAnimeMirrorProvider
 import com.example.data.remote.provider.ProviderCircuitBreaker
 import com.example.data.remote.provider.ProviderHealthDiagnosticsService
 import com.example.data.remote.provider.ProviderManager
@@ -95,8 +91,6 @@ class AppContainer(context: Context) {
             context = appContext,
             httpClient = networkModule.mediaHttpClient,
             moshi = networkModule.moshi,
-            developerAnivexaOverride = { settingsStore.getAnivexaBaseUrlOverride() },
-            developerMiruroOverride = { settingsStore.getMiruroBaseUrlOverride() },
             developerTmdbProxyOverride = { settingsStore.getTmdbProxyBaseUrlOverride() },
             developerMoviesAndTvOverride = { settingsStore.getMoviesAndTvPrimaryUrlOverride() },
             developerEnrichmentProxyOverride = { settingsStore.getEnrichmentProxyBaseUrlOverride() },
@@ -195,46 +189,10 @@ class AppContainer(context: Context) {
 
     val providerManager: ProviderManager = ProviderManager(
         providersSupplier = {
-            buildList {
-                add(jsPluginEngine)
-                add(stremioAddonEngine)
-                remoteProviderConfigRepository.getDirectEmbedMovieDomainEndpoints().forEach { ep ->
-                    add(
-                        DirectEmbedMovieSeriesExtractor(
-                            endpoint = ep,
-                            httpClient = networkModule.mediaHttpClient,
-                        ),
-                    )
-                }
-                remoteProviderConfigRepository.getHindiMovieDomainEndpoints().forEach { ep ->
-                    add(
-                        HindiMovieSiteExtractor(
-                            endpoint = ep,
-                            httpClient = networkModule.mediaHttpClient,
-                            titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
-                        ),
-                    )
-                }
-                remoteProviderConfigRepository.getHindiAnimeDomainEndpoints().forEach { ep ->
-                    add(
-                        HindiAnimeSiteExtractor(
-                            endpoint = ep,
-                            httpClient = networkModule.mediaHttpClient,
-                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
-                        ),
-                    )
-                }
-                remoteProviderConfigRepository.getAnimeMirrorDomainEndpoints().forEach { ep ->
-                    add(
-                        OnDeviceAnimeMirrorProvider(
-                            endpoint = ep,
-                            httpClient = networkModule.mediaHttpClient,
-                            moshi = networkModule.moshi,
-                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
-                        ),
-                    )
-                }
-            }
+            listOf(
+                jsPluginEngine,
+                stremioAddonEngine,
+            )
         },
     )
 
@@ -290,19 +248,6 @@ class AppContainer(context: Context) {
                 endpoints.forEach { ep ->
                     add(
                         when {
-                            ep.type.equals("direct_embed", ignoreCase = true) -> {
-                                DirectEmbedMovieSeriesExtractor(
-                                    endpoint = ep,
-                                    httpClient = networkModule.mediaHttpClient,
-                                )
-                            }
-                            ep.type.equals("hindi_movie", ignoreCase = true) -> {
-                                HindiMovieSiteExtractor(
-                                    endpoint = ep,
-                                    httpClient = networkModule.mediaHttpClient,
-                                    titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
-                                )
-                            }
                             ep.type.equals("moviebox", ignoreCase = true) -> {
                                 MovieBoxStreamProvider(
                                     httpClient = networkModule.mediaHttpClient,
@@ -452,28 +397,7 @@ class AppContainer(context: Context) {
                         titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
                     ),
                 )
-                // 1. On-device Hindi-Dubbed anime extractors (WatchAnimeWorld, AnimeSalt, etc.)
-                remoteProviderConfigRepository.getHindiAnimeDomainEndpoints().forEach { ep ->
-                    add(
-                        HindiAnimeSiteExtractor(
-                            endpoint = ep,
-                            httpClient = networkModule.mediaHttpClient,
-                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
-                        ),
-                    )
-                }
-                // 2. On-device Sub / Eng Dub anime extractors (AllAnime GraphQL, HiAnime/Consumet mirrors)
-                remoteProviderConfigRepository.getAnimeMirrorDomainEndpoints().forEach { ep ->
-                    add(
-                        OnDeviceAnimeMirrorProvider(
-                            endpoint = ep,
-                            httpClient = networkModule.mediaHttpClient,
-                            moshi = networkModule.moshi,
-                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
-                        ),
-                    )
-                }
-                // 3. Active Stremio stream addons (WebStreamr MBG, DesiFlix, user addons)
+                // 1. Active Stremio stream addons (WebStreamr MBG, user addons)
                 //    querying tt{imdb}:{s}:{e}, kitsu:{kitsuId}:{e}, and mal:{malId}:{e} per manifest idPrefixes
                 getStremioAddonProviders().forEach { addon ->
                     add(

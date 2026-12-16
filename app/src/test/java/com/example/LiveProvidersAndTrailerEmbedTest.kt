@@ -79,25 +79,18 @@ class LiveProvidersAndTrailerEmbedTest {
     }
 
     @Test
-    fun buildConfigUrls_pointToLiveProvidersJsonAndRenderAnivexa_withZeroDeadPlaceholders() {
+    fun buildConfigUrls_pointToLiveProvidersJson_withZeroDeadPlaceholders() {
         assertEquals(
             "https://raw.githubusercontent.com/Darshankale07/Omnistream-2/main/providers.json",
             BuildConfig.PROVIDERS_CONFIG_URL,
         )
-        assertEquals(
-            "https://raw.githubusercontent.com/Darshankale07/Omnistream-2/main/providers.json",
-            BuildConfig.ANIME_CONFIG_URL,
-        )
-        assertEquals("", BuildConfig.ANIVEXA_DEFAULT_URL)
-        assertEquals("", BuildConfig.MIRURO_DEFAULT_URL)
         assertEquals("", BuildConfig.TMDB_PROXY_DEFAULT_URL)
 
         val allConfigValues = listOf(
             BuildConfig.PROVIDERS_CONFIG_URL,
-            BuildConfig.ANIME_CONFIG_URL,
-            BuildConfig.ANIVEXA_DEFAULT_URL,
-            BuildConfig.MIRURO_DEFAULT_URL,
             BuildConfig.TMDB_PROXY_DEFAULT_URL,
+            BuildConfig.MEDIA_STREAM_DEFAULT_URL,
+            BuildConfig.ENRICHMENT_PROXY_DEFAULT_URL,
         ).joinToString(" ")
 
         assertFalse(allConfigValues.contains("onrender.com"))
@@ -129,9 +122,8 @@ class LiveProvidersAndTrailerEmbedTest {
             )
             val fallbackResolved = fallbackRepo.refreshIfStale()
             assertEquals(ProviderConfigSource.COMPILED_DEFAULT, fallbackResolved.source)
-            assertEquals("", fallbackResolved.primaryBaseUrl)
-            assertEquals("", fallbackResolved.fallbackBaseUrl)
-            assertTrue(fallbackResolved.stremioAddons.none { it.baseUrl.contains("pengu.uk") || it.baseUrl.contains("notorrent2") })
+            assertEquals(2, fallbackResolved.schemaVersion)
+            assertTrue(fallbackResolved.stremioAddons.none { it.baseUrl.contains("pengu.uk") || it.baseUrl.contains("notorrent2") || it.id == "desiflix" })
 
             // 2. Live providers.json filters out pengu.uk, notorrent2, Render hosts, and insecure http:// while retaining healthy HTTPS mirrors
             val liveFetches = AtomicInteger(0)

@@ -632,17 +632,17 @@ class JsPluginEngineAndOrchestratorTest {
             .addInterceptor { chain ->
                 val url = chain.request().url.toString()
                 when {
-                    url.contains("SA7ANI/cb-providers") -> buildResponse(
+                    url.contains("raw.githubusercontent.com/SA7ANI/cb-providers") -> buildResponse(
                         chain.request(),
                         200,
                         "application/json",
                         """{"name":"CB Providers","scrapers":[{"id":"hdhub4u","name":"HDHub4u","filename":"providers/hdhub4u.js","enabled":true}]}""",
                     )
-                    url.contains("NuvioPlugin/All-in-One-Nuvio") -> buildResponse(
+                    url.contains("cdn.jsdelivr.net/gh/SA7ANI/cb-providers") -> buildResponse(
                         chain.request(),
                         200,
                         "application/json",
-                        """{"name":"All-in-One Nuvio","scrapers":[{"id":"animesalt","name":"AnimeSalt","filename":"providers/animesalt.js","enabled":true}]}""",
+                        """{"name":"CB Providers","scrapers":[{"id":"hdhub4u","name":"HDHub4u","filename":"providers/hdhub4u.js","enabled":true}]}""",
                     )
                     url.contains("manifest.json") -> buildResponse(
                         chain.request(),
@@ -672,9 +672,85 @@ class JsPluginEngineAndOrchestratorTest {
 
         val report = diagnostics.runDiagnostics(forceRefreshConfig = false)
         val pluginRepoItems = report.items.filter { it.category == ProviderHealthCategory.JS_PLUGIN_REPO }
-        assertEquals(2, pluginRepoItems.size)
+        assertEquals(1, pluginRepoItems.size)
         assertTrue(pluginRepoItems.all { it.status == ProviderHealthItemStatus.HEALTHY || it.status == ProviderHealthItemStatus.DEGRADED })
         assertTrue(pluginRepoItems.any { it.id == "cb_providers" && it.detail.contains("1 JS plugin") })
-        assertTrue(pluginRepoItems.any { it.id == "all_in_one_nuvio" && it.detail.contains("1 JS plugin") })
+    }
+
+    @Test
+    fun jsPluginRepository_fallsBackToJsDelivr_andJsPluginEngine_capsTo5TopPriorityPlugins() = runBlocking {
+        val primaryUrl = "https://raw.githubusercontent.com/SA7ANI/cb-providers/main/manifest.json"
+        val jsDelivrUrl = "https://cdn.jsdelivr.net/gh/SA7ANI/cb-providers@main/manifest.json"
+        val executedIds = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        val scrapersJson = (1..8).joinToString(",") { idx ->
+            val id = when (idx) {
+                1 -> "hdhub4u"
+                2 -> "vegamovies"
+                3 -> "netmirror"
+                4 -> "4khdhub"
+                5 -> "moviebox"
+                else -> "extra_plugin_$idx"
+            }
+            """{"id":"$id","name":"Plugin $idx","filename":"providers/$id.js","supportedTypes":["movie"],"contentLanguage":["hi","en"],"enabled":true}"""
+        }
+        val manifestBody = """{"name":"CB Providers","scrapers":[$scrapersJson]}"""
+
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url == primaryUrl -> buildResponse(chain.request(), 503, "text/plain", "Primary raw GitHub unreachable")
+                    url == jsDelivrUrl -> buildResponse(chain.request(), 200, "application/json", manifestBody)
+                    url.endsWith(".js") -> {
+                        val id = url.substringAfterLast("/").removeSuffix(".js")
+                        executedIds += id
+                        buildResponse(
+                            chain.request(),
+                            200,
+                            "application/javascript",
+                            "async function getStreams() { return [{ name: '$id', title: '$id 1080p', url: 'https://cdn.example.org/$id.m3u8', quality: '1080p' }]; } module.exports = { getStreams };",
+                        )
+                    }
+                    else -> buildResponse(chain.request(), 404, "text/plain", "Not found")
+                }
+            }
+            .build()
+
+        val repo = JsPluginRepository(
+            cacheRootDir = createTempDir("cb_fallback_cap_test"),
+            baseHttpClient = client,
+            repoEndpointsProvider = {
+                listOf(
+                    JsPluginRepoEndpoint(
+                        id = "cb_providers",
+                        manifestUrl = primaryUrl,
+                        fallbackUrl = jsDelivrUrl,
+                        priority = 1,
+                    ),
+                )
+            },
+        )
+        val snapshot = repo.loadCatalog(forceRefresh = true)
+        assertEquals(8, snapshot.plugins.size)
+
+        val engine = JsPluginEngine(
+            repository = repo,
+            scriptExecutor = QuickJsPluginExecutor(client),
+        )
+        val streams = engine.resolveStreams(
+            StreamQuery(
+                exactId = "tt0133093",
+                source = MediaSource.CINEMETA_MOVIE,
+                title = "The Matrix",
+                tmdbId = "603",
+                imdbId = "tt0133093",
+                preferredAudioLanguage = AudioLanguagePreference.HINDI,
+            ),
+        )
+        assertEquals(5, executedIds.size)
+        assertTrue(streams.isNotEmpty() && streams.size <= 5)
+        assertTrue(executedIds.containsAll(listOf("hdhub4u", "vegamovies", "netmirror", "4khdhub", "moviebox")))
+        assertTrue(executedIds.none { it.startsWith("extra_plugin_") })
     }
 }

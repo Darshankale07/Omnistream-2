@@ -37,7 +37,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Orchestrates concurrent probing and automatic failover across registered AnimeStreamProviders
- * (e.g., Anivexa mirrors + Miruro) with a strict 6s per-provider timeout, a hard 12s overall
+ * (on-device JS plugins + Stremio addons) with a strict 12s per-provider and overall
  * resolver cap, pre-playback verification, and ordered pre-verified backup URLs for silent failover.
  */
 class FallbackAnimeStreamCoordinator(
@@ -866,8 +866,8 @@ class FallbackAnimeStreamCoordinator(
     companion object {
         // Short 15-minute TTL for expiring HLS stream links
         const val DEFAULT_STREAM_TTL_MS: Long = 15L * 60L * 1000L
-        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 15_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
+        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
         const val ANIME_PROBE_BATCH_SIZE: Int = 6
         const val ANIME_EARLY_STOP_VERIFIED_COUNT: Int = 3

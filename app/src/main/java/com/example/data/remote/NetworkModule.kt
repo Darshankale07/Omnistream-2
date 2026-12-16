@@ -229,13 +229,6 @@ class NetworkModule(
         .callTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    // Bounded 12s timeout for optional developer override or direct mirror resolution
-    val anivexaHttpClient: OkHttpClient = baseClientBuilder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .callTimeout(12, TimeUnit.SECONDS)
-        .build()
-
     private val tmdbClient: OkHttpClient = baseClientBuilder()
         .addInterceptor(
             TmdbAuthInterceptor(

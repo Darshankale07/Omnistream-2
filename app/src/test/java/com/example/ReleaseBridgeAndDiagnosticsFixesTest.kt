@@ -266,8 +266,8 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
 
         val verifier = HttpStreamProbeVerifier(progressive403Client, probeTimeoutMs = 5_000L)
         val mp4Res = verifier.verify(
-            streamUrl = "https://desiflix-cdn.example.org/stream/movie_1080p.mp4",
-            headers = mapOf("Referer" to "https://desitvhub.eu.org/"),
+            streamUrl = "https://soft403-cdn.example.org/stream/movie_1080p.mp4",
+            headers = mapOf("Referer" to "https://edge-origin.example.org/"),
         )
         assertTrue(mp4Res is StreamProbeResult.Rejected)
         val mp4Rej = mp4Res as StreamProbeResult.Rejected
@@ -275,7 +275,7 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
         assertEquals("bytes=0-1023", rangeHeaderSeen)
         assertTrue(uaSeen?.contains("Chrome") == true)
         assertEquals("*/*", acceptSeen)
-        assertEquals("https://desitvhub.eu.org/", refererSeen)
+        assertEquals("https://edge-origin.example.org/", refererSeen)
         assertEquals(403, mp4Rej.httpStatus)
         assertFalse(mp4Rej.isHtmlErrorPage)
         assertTrue(mp4Rej.isSoftFallback403Eligible)
@@ -288,8 +288,8 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
             }
             .build()
         val m3u8Res = HttpStreamProbeVerifier(manifest403Client, probeTimeoutMs = 5_000L).verify(
-            streamUrl = "https://desiflix-cdn.example.org/hls/master.m3u8",
-            headers = mapOf("Referer" to "https://desitvhub.eu.org/"),
+            streamUrl = "https://soft403-cdn.example.org/hls/master.m3u8",
+            headers = mapOf("Referer" to "https://edge-origin.example.org/"),
         )
         val m3u8Rej = m3u8Res as StreamProbeResult.Rejected
         assertEquals(403, m3u8Rej.httpStatus)
@@ -321,8 +321,8 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
 
     @Test
     fun streamOrchestrator_fallsBackToSoft403WhenZeroVerifiedPass_butPrefersVerifiedWinner() = runBlocking {
-        val desiFlixProvider = object : MediaStreamProvider {
-            override val providerId: String = "desiflix"
+        val soft403Provider = object : MediaStreamProvider {
+            override val providerId: String = "soft403_addon"
             override suspend fun isConfigured(): Boolean = true
             override suspend fun resolveMovieStream(tmdbId: Long) = resolveMovieByExactId(tmdbId.toString(), MediaSource.TMDB_MOVIE)
             override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
@@ -333,25 +333,25 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
                         exactId = exactId,
                         source = source,
                         title = "Jawan",
-                        streamUrl = "https://desiflix-edge.example.org/jawan/master.m3u8",
+                        streamUrl = "https://soft403-edge.example.org/jawan/master.m3u8",
                         mimeType = "application/x-mpegURL",
                         durationSeconds = null,
                         isLive = false,
                         headers = AnimeStreamHeaders(
-                            referer = "https://desitvhub.eu.org/",
-                            origin = "https://desitvhub.eu.org",
+                            referer = "https://edge-origin.example.org/",
+                            origin = "https://edge-origin.example.org",
                             userAgent = "Mozilla/5.0 Chrome/131.0",
                         ),
                         requestHeaders = mapOf(
-                            "Referer" to "https://desitvhub.eu.org/",
-                            "Origin" to "https://desitvhub.eu.org",
+                            "Referer" to "https://edge-origin.example.org/",
+                            "Origin" to "https://edge-origin.example.org",
                             "User-Agent" to "Mozilla/5.0 Chrome/131.0",
                         ),
-                        providerId = "desiflix",
+                        providerId = "soft403_addon",
                         availableQualities = listOf(
                             StreamQualityOption(
                                 label = "1080p",
-                                streamUrl = "https://desiflix-edge.example.org/jawan/master.m3u8",
+                                streamUrl = "https://soft403-edge.example.org/jawan/master.m3u8",
                                 mimeType = "application/x-mpegURL",
                                 resolutionHeight = 1080,
                             ),
@@ -377,7 +377,7 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
         }
 
         val orchestratorSoft = StreamOrchestrator(
-            providersSupplier = { listOf(desiFlixProvider) },
+            providersSupplier = { listOf(soft403Provider) },
             streamCacheDao = db.mediaStreamCacheDao(),
             moshi = moshi,
             streamVerifier = softOnlyVerifier,
@@ -392,8 +392,8 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
         )
         assertTrue("Expected soft-fallback Success when 0 verified pass, got $softResult", softResult is PlaybackResolutionResult.Success)
         val softPlayback = (softResult as PlaybackResolutionResult.Success).playback
-        assertEquals("https://desiflix-edge.example.org/jawan/master.m3u8", softPlayback.streamUrl)
-        assertEquals("https://desitvhub.eu.org/", softPlayback.headers.referer)
+        assertEquals("https://soft403-edge.example.org/jawan/master.m3u8", softPlayback.streamUrl)
+        assertEquals("https://edge-origin.example.org/", softPlayback.headers.referer)
         // Soft-fallback must NOT pollute Room cache
         assertNull(db.mediaStreamCacheDao().getByKey(StreamOrchestrator.buildCacheKey(MediaSource.CINEMETA_MOVIE, "tt15354916")))
 
@@ -436,7 +436,7 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
         }
 
         val orchestratorMixed = StreamOrchestrator(
-            providersSupplier = { listOf(desiFlixProvider, verifiedProvider) },
+            providersSupplier = { listOf(soft403Provider, verifiedProvider) },
             streamCacheDao = db.mediaStreamCacheDao(),
             moshi = moshi,
             streamVerifier = mixedVerifier,
@@ -473,50 +473,48 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
             bundledAssetJsonLoader = { assetJson },
         )
         val config = configRepo.getResolvedConfig()
-        assertEquals(15_000L, config.defaults.probeTimeoutMs)
-        assertEquals(15_000L, StreamOrchestrator.DEFAULT_PER_PROVIDER_TIMEOUT_MS)
-        assertEquals(22_000L, StreamOrchestrator.DEFAULT_OVERALL_TIMEOUT_MS)
-        assertEquals(15_000L, JsPluginEngine.DEFAULT_PLUGIN_TIMEOUT_MS)
-        assertEquals(22_000L, JsPluginEngine.DEFAULT_OVERALL_TIMEOUT_MS)
+        assertEquals(2, config.schemaVersion)
+        assertEquals(5_000L, config.defaults.probeTimeoutMs)
+        assertEquals(12_000L, StreamOrchestrator.DEFAULT_PER_PROVIDER_TIMEOUT_MS)
+        assertEquals(12_000L, StreamOrchestrator.DEFAULT_OVERALL_TIMEOUT_MS)
+        assertEquals(12_000L, JsPluginEngine.DEFAULT_PLUGIN_TIMEOUT_MS)
+        assertEquals(12_000L, JsPluginEngine.DEFAULT_OVERALL_TIMEOUT_MS)
+        assertEquals(5, JsPluginEngine.MAX_PLUGINS_PER_QUERY)
 
-        val disabledIds = setOf(
-            "direct_embed_primary",
-            "direct_embed_mirror",
-            "allanime_sub_dub",
-            "hindi_anime_primary",
-            "hindi_anime_secondary",
-            "anime_sub_dub_fallback",
-            "hindi_movies_primary",
-            "hindi_movies_secondary",
-        )
-        disabledIds.forEach { id ->
-            val entry = config.allConfiguredExtractors.firstOrNull { it.id == id }
-            assertNotNull("Expected extractor entry $id in providers.json", entry)
-            assertFalse("Dead extractor $id must be disabled in providers.json", entry!!.enabled)
-        }
         assertTrue(config.pluginRepositories.any { it.id == "cb_providers" })
-        assertTrue(config.pluginRepositories.any { it.id == "all_in_one_nuvio" })
+        assertTrue(config.pluginRepositories.none { it.id == "all_in_one_nuvio" || it.id == "hindi_nuvio" })
         assertTrue(config.stremioAddons.any { it.id == "webstreamr_mbg" })
-        assertTrue(config.stremioAddons.any { it.id == "desiflix" })
+        assertTrue(config.stremioAddons.none { it.id == "desiflix" })
+        assertTrue(config.filters.blockedAddonIds.contains("desiflix"))
+        assertTrue(config.filters.blockedTitleKeywords.contains("expired"))
 
-        // Verify diagnostics logs soft-fallback count and 200-char error body snippet
-        val fakeProvider = object : StreamProvider {
-            override val providerId: String = "desiflix_diag"
-            override val displayName: String = "DesiFlix"
-            override val supportsHindiAudio: Boolean = true
-            override suspend fun isEnabled(): Boolean = true
-            override suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate> = listOf(
-                StreamCandidate(
-                    url = "https://desiflix-cdn.example.org/stream/master.m3u8",
-                    quality = "1080p",
-                    resolutionHeight = 1080,
-                    audioLanguages = listOf("Hindi"),
-                    headers = mapOf("Referer" to "https://desitvhub.eu.org/"),
-                    sourceName = "DesiFlix",
-                    providerId = "desiflix_diag",
-                ),
-            )
-        }
+        // Verify diagnostics logs soft-fallback count and 200-char error body snippet via StremioAddonProvider
+        val softAddonClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val url = chain.request().url.toString()
+                when {
+                    url.contains("softaddon.example/manifest.json") -> makeResponse(
+                        chain.request(),
+                        200,
+                        """{"id":"org.soft","name":"SoftFallbackAddon","version":"1.0","types":["movie"],"idPrefixes":["tt"]}""",
+                        "application/json",
+                    )
+                    url.contains("softaddon.example/stream/movie/tt0133093.json") -> makeResponse(
+                        chain.request(),
+                        200,
+                        """{"streams":[{"name":"Soft 1080p","url":"https://cdn.softaddon.example/stream/master.m3u8","behaviorHints":{"proxyHeaders":{"request":{"Referer":"https://softaddon.example/"}}}}]}""",
+                        "application/json",
+                    )
+                    else -> makeResponse(chain.request(), 404, "not found", "text/plain")
+                }
+            }
+            .build()
+        val softAddon = com.example.data.remote.provider.StremioAddonProvider(
+            httpClient = softAddonClient,
+            moshi = moshi,
+            manifestUrlProvider = { "https://softaddon.example/manifest.json" },
+            providerId = "soft_diag",
+        )
         val snippetText = "Edge token mismatch on HEAD/Range probe — stream requires ExoPlayer playback session headers"
         val verifier = object : StreamCandidateVerifier {
             override suspend fun verify(
@@ -536,8 +534,7 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
             baseHttpClient = offlineClient,
         )
         val report = diagnostics.runStreamResolutionDiagnostic(
-            stremioAddons = emptyList(),
-            onDeviceExtractors = listOf(fakeProvider),
+            stremioAddons = listOf(softAddon),
             streamVerifier = verifier,
         )
         assertEquals(1, report.totalSoftFallbackQueued)

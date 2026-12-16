@@ -63,6 +63,7 @@ object StreamContentFilter {
     private val DEFAULT_BLOCKED_ADDON_IDS = setOf(
         "penguplay",
         "notorrent",
+        "desiflix",
     )
 
     private val DEFAULT_BLOCKED_ADDON_HOST_TOKENS = listOf(
@@ -79,6 +80,7 @@ object StreamContentFilter {
         "debrid required",
         "subscribe to watch",
         "unavailable",
+        "expired",
     )
 
     @Volatile
@@ -206,8 +208,8 @@ object StreamContentFilter {
     /** Default minimum acceptable VOD duration (5 minutes) for movies. */
     const val DEFAULT_MIN_MOVIE_DURATION_SECONDS: Long = 300L
 
-    /** Default probe timeout (15 seconds) matching providers.json defaults. */
-    const val DEFAULT_CONFIG_PROBE_TIMEOUT_MS: Long = 15_000L
+    /** Default probe timeout (5 seconds) matching providers.json defaults. */
+    const val DEFAULT_CONFIG_PROBE_TIMEOUT_MS: Long = 5_000L
 
     /** Expected duration threshold (20 minutes) above which short clips are rejected as promos/placeholders. */
     const val FULL_EPISODE_THRESHOLD_SECONDS: Long = 1_200L
@@ -379,7 +381,7 @@ sealed interface StreamProbeResult {
         val isJsonOrErrorPayload: Boolean = false,
     ) : StreamProbeResult {
         /**
-         * Some streaming CDNs (e.g. DesiFlix / protected HLS proxies) return HTTP 403 to lightweight
+         * Some streaming CDNs / protected HLS proxies return HTTP 403 to lightweight
          * pre-probe requests while still playing cleanly in ExoPlayer with full session headers.
          * Keep non-HTML, non-JSON/error 403 rejections eligible for soft-fallback when 0 strictly
          * verified streams pass.
@@ -907,7 +909,7 @@ class HttpStreamProbeVerifier(
     }
 
     companion object {
-        const val DEFAULT_PROBE_TIMEOUT_MS: Long = 10_000L
+        const val DEFAULT_PROBE_TIMEOUT_MS: Long = 5_000L
         private const val MAX_MANIFEST_PROBE_BYTES: Int = 64 * 1024
         private const val MAX_RANGE_PROBE_BYTES: Int = 64 * 1024
         private const val MAX_ERROR_BODY_PROBE_BYTES: Int = 4 * 1024

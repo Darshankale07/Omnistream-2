@@ -574,8 +574,7 @@ class MoviesAndTvUpgradeTest {
     fun `remote provider config parses tmdbProxy and moviesAndTv primary with developer override precedence`() = runBlocking {
         val remoteJson = """
             {
-              "primary": { "type": "anivexa", "baseUrl": "https://anivexa.remote.example" },
-              "fallback": { "type": "miruro", "baseUrl": "https://miruro.remote.example" },
+              "schemaVersion": 2,
               "tmdbProxy": { "baseUrl": "https://tmdb-proxy.remote.example/3" },
               "moviesAndTv": { "primary": { "baseUrl": "https://streams.remote.example" } }
             }
@@ -600,8 +599,6 @@ class MoviesAndTvUpgradeTest {
             dataStore = dataStore,
             httpClient = mockHttp,
             moshi = moshi,
-            developerAnivexaOverride = { settingsStore.getAnivexaBaseUrlOverride() },
-            developerMiruroOverride = { settingsStore.getMiruroBaseUrlOverride() },
             developerTmdbProxyOverride = { settingsStore.getTmdbProxyBaseUrlOverride() },
             developerMoviesAndTvOverride = { settingsStore.getMoviesAndTvPrimaryUrlOverride() },
             configUrl = "https://config.omnistream.example/providers.json",

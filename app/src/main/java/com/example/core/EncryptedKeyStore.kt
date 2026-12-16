@@ -228,28 +228,6 @@ class SecureSettingsStore(
         }
     }
 
-    suspend fun getAnivexaBaseUrlOverride(): String? = withContext(Dispatchers.IO) {
-        UrlSecurity.sanitizeHttpsUrlOrNull(dataStore.data.first()[KEY_ANIVEXA_BASE_URL])
-    }
-
-    suspend fun saveAnivexaBaseUrlOverride(rawUrl: String?) = withContext(Dispatchers.IO) {
-        val safe = UrlSecurity.sanitizeHttpsUrlOrNull(rawUrl)
-        dataStore.edit { prefs ->
-            if (safe != null) prefs[KEY_ANIVEXA_BASE_URL] = safe else prefs.remove(KEY_ANIVEXA_BASE_URL)
-        }
-    }
-
-    suspend fun getMiruroBaseUrlOverride(): String? = withContext(Dispatchers.IO) {
-        UrlSecurity.sanitizeHttpsUrlOrNull(dataStore.data.first()[KEY_MIRURO_BASE_URL])
-    }
-
-    suspend fun saveMiruroBaseUrlOverride(rawUrl: String?) = withContext(Dispatchers.IO) {
-        val safe = UrlSecurity.sanitizeHttpsUrlOrNull(rawUrl)
-        dataStore.edit { prefs ->
-            if (safe != null) prefs[KEY_MIRURO_BASE_URL] = safe else prefs.remove(KEY_MIRURO_BASE_URL)
-        }
-    }
-
     val subtitleStyle: Flow<SubtitleStylePreferences> = dataStore.data.map { prefs ->
         SubtitleStylePreferences(
             size = SubtitleSizeOption.fromNameOrDefault(prefs[KEY_SUBTITLE_SIZE]),
@@ -552,9 +530,6 @@ class SecureSettingsStore(
 
     suspend fun resetAllProviderOverrides() = withContext(Dispatchers.IO) {
         dataStore.edit { prefs ->
-            prefs.remove(KEY_ANIVEXA_BASE_URL)
-            prefs.remove(KEY_MIRURO_BASE_URL)
-            prefs.remove(KEY_LEGACY_AMVSTRM_BASE_URL)
             prefs.remove(KEY_TMDB_PROXY_BASE_URL)
             prefs.remove(KEY_MOVIES_TV_PRIMARY_URL)
             prefs.remove(KEY_ENRICHMENT_PROXY_BASE_URL)
@@ -821,9 +796,6 @@ class SecureSettingsStore(
         private val KEY_TMDB_ENCRYPTED = stringPreferencesKey("tmdb_key_aes_gcm")
         private val KEY_SETUP_COMPLETED = booleanPreferencesKey("first_run_setup_completed")
         private val KEY_WATCH_REGION = stringPreferencesKey("tmdb_watch_region")
-        private val KEY_ANIVEXA_BASE_URL = stringPreferencesKey("anime_anivexa_base_url")
-        private val KEY_MIRURO_BASE_URL = stringPreferencesKey("anime_miruro_base_url")
-        private val KEY_LEGACY_AMVSTRM_BASE_URL = stringPreferencesKey("anime_amvstrm_base_url")
         private val KEY_TMDB_PROXY_BASE_URL = stringPreferencesKey("tmdb_proxy_base_url")
         private val KEY_MOVIES_TV_PRIMARY_URL = stringPreferencesKey("movies_tv_primary_base_url")
         private val KEY_ENRICHMENT_PROXY_BASE_URL = stringPreferencesKey("enrichment_proxy_base_url")

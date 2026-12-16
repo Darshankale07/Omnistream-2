@@ -159,7 +159,7 @@ class PlayerHardeningAndOfflineTest {
     }
 
     @Test
-    fun `exoPlayer hardening config enforces audio focus noisy disconnect memory safe loadControl and 12s anivexa hard timeout`() {
+    fun `exoPlayer hardening config enforces audio focus noisy disconnect memory safe loadControl and mediaHttpClient timeouts`() {
         val attrs = ExoPlayerHardeningConfig.buildAudioAttributes()
         assertEquals(C.USAGE_MEDIA, attrs.usage)
         assertEquals(C.AUDIO_CONTENT_TYPE_MOVIE, attrs.contentType)
@@ -176,10 +176,9 @@ class PlayerHardeningAndOfflineTest {
         ExoPlayerHardeningConfig.buildMemorySafeLoadControl(isLowRamDevice = true)
         ExoPlayerHardeningConfig.buildMemorySafeLoadControl(isLowRamDevice = false)
 
-        // Verify Anivexa OkHttpClient enforces strict 10s read timeout & 12s call timeout to prevent anime hangs
         val networkModule = NetworkModule(SecureSettingsStore(context))
-        assertEquals(10_000, networkModule.anivexaHttpClient.readTimeoutMillis)
-        assertEquals(12_000, networkModule.anivexaHttpClient.callTimeoutMillis)
+        assertEquals(30_000, networkModule.mediaHttpClient.readTimeoutMillis)
+        assertEquals(60_000, networkModule.mediaHttpClient.callTimeoutMillis)
     }
 
     @Test

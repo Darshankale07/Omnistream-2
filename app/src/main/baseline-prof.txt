@@ -52,10 +52,6 @@ Lcom/example/anime/data/repository/AnimeRepository;
 HSPLcom/example/anime/data/repository/AnimeRepository;->**(**)**
 Lcom/example/anime/data/remote/anilist/AniListService;
 HSPLcom/example/anime/data/remote/anilist/AniListService;->**(**)**
-Lcom/example/anime/data/remote/provider/AnivexaStreamProvider;
-HSPLcom/example/anime/data/remote/provider/AnivexaStreamProvider;->**(**)**
-Lcom/example/anime/data/remote/provider/MiruroStreamProvider;
-HSPLcom/example/anime/data/remote/provider/MiruroStreamProvider;->**(**)**
 Lcom/example/anime/data/remote/provider/FallbackAnimeStreamCoordinator;
 HSPLcom/example/anime/data/remote/provider/FallbackAnimeStreamCoordinator;->**(**)**
 

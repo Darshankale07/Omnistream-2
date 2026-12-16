@@ -64,7 +64,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
-import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.core.AppUpdateInfo
 import com.example.core.AppUpdateUiState
 import com.example.core.DebridServiceType
@@ -930,14 +929,10 @@ internal fun AdvancedDeveloperSubScreen(
 
     var tmdbProxyInput by remember { mutableStateOf(state.advancedProviders.tmdbProxyOverrideUrl) }
     var moviesTvInput by remember { mutableStateOf(state.advancedProviders.moviesAndTvOverrideUrl) }
-    var anivexaInput by remember { mutableStateOf(state.advancedProviders.anivexaOverrideUrl) }
-    var miruroInput by remember { mutableStateOf(state.advancedProviders.miruroOverrideUrl) }
 
     LaunchedEffect(state.advancedProviders) {
         if (tmdbProxyInput.isEmpty()) tmdbProxyInput = state.advancedProviders.tmdbProxyOverrideUrl
         if (moviesTvInput.isEmpty()) moviesTvInput = state.advancedProviders.moviesAndTvOverrideUrl
-        if (anivexaInput.isEmpty()) anivexaInput = state.advancedProviders.anivexaOverrideUrl
-        if (miruroInput.isEmpty()) miruroInput = state.advancedProviders.miruroOverrideUrl
     }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
@@ -1295,19 +1290,15 @@ internal fun AdvancedDeveloperSubScreen(
         }
 
         item(key = "adv_overrides") {
-            SettingsGlassCard(title = "Custom HTTPS Server Overrides & Diagnostics") {
+            SettingsGlassCard(title = "Custom HTTPS Server Overrides") {
                 OutlinedTextField(value = tmdbProxyInput, onValueChange = { tmdbProxyInput = it }, label = { Text("TMDB Proxy URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(value = moviesTvInput, onValueChange = { moviesTvInput = it }, label = { Text("Movies & TV Stream URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = anivexaInput, onValueChange = { anivexaInput = it }, label = { Text("Anivexa Override URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = miruroInput, onValueChange = { miruroInput = it }, label = { Text("Miruro Override URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
                             viewModel.saveProviderOverrides(
                                 tmdbProxyRaw = tmdbProxyInput,
                                 moviesAndTvRaw = moviesTvInput,
-                                anivexaRaw = anivexaInput,
-                                miruroRaw = miruroInput,
                             ) { valid ->
                                 onToast(if (valid) "Overrides saved" else "Only valid https:// URLs are allowed")
                             }
@@ -1320,38 +1311,10 @@ internal fun AdvancedDeveloperSubScreen(
                             viewModel.resetAllProviderOverrides {
                                 tmdbProxyInput = ""
                                 moviesTvInput = ""
-                                anivexaInput = ""
-                                miruroInput = ""
                                 onToast("Reset to automatic defaults")
                             }
                         },
                     ) { Text("Reset") }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { viewModel.testAnivexaConnection(anivexaInput) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        val result = state.anivexaTest.result
-                        val label = when (result?.statusReason) {
-                            ProviderHealthStatus.CONNECTED -> "Anivexa OK (${result.latencyMs}ms)"
-                            null -> if (state.anivexaTest.isTesting) "Testing…" else "Test Anivexa"
-                            else -> "Anivexa Offline"
-                        }
-                        Text(label, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { viewModel.testMiruroConnection(miruroInput) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        val result = state.miruroTest.result
-                        val label = when (result?.statusReason) {
-                            ProviderHealthStatus.CONNECTED -> "Miruro OK (${result.latencyMs}ms)"
-                            null -> if (state.miruroTest.isTesting) "Testing…" else "Test Miruro"
-                            else -> "Miruro Offline"
-                        }
-                        Text(label, maxLines = 1)
-                    }
                 }
             }
         }

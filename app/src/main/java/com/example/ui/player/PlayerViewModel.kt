@@ -1950,7 +1950,7 @@ class PlayerViewModel(
     }
 
     /**
-     * Switches to a provider-level direct stream quality variant (MovieBox / Stremio / Anivexa / Miruro)
+     * Switches to a provider-level direct stream quality variant (JS Plugins / Stremio / MovieBox)
      * while preserving exact playback position, playWhenReady, and per-stream HTTP headers.
      */
     fun selectProviderQuality(quality: StreamQualityOption) {

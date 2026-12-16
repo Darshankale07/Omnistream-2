@@ -11,7 +11,7 @@ import org.json.JSONObject
 
 /**
  * Normalized descriptor for a single Nuvio-compatible JavaScript scraper plugin
- * parsed from a GitHub repository `manifest.json` (e.g. SA7ANI/cb-providers, D3adlyRocket/Hindi-Nuvio).
+ * parsed from a GitHub repository `manifest.json` (e.g. SA7ANI/cb-providers).
  */
 data class NuvioPluginDescriptor(
     val id: String,
@@ -90,12 +90,11 @@ data class NuvioPluginDescriptor(
         val MOVIE_SERIES_PRIORITY_KEYWORDS = listOf(
             "hdhub4u",
             "vegamovies",
-            "moviesdrive",
             "netmirror",
             "4khdhub",
-            "desiflix",
-            "uhdmovies",
             "moviebox",
+            "moviesdrive",
+            "uhdmovies",
             "multimovies",
             "bolly",
             "hindi",
@@ -111,10 +110,10 @@ data class NuvioPluginDescriptor(
         val ANIME_PRIORITY_KEYWORDS = listOf(
             "animesalt",
             "animeworld",
-            "watchanimeworld",
             "toonstream",
             "animesky",
             "reanime",
+            "watchanimeworld",
             "hianime",
             "aniwatch",
             "animepahe",

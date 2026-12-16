@@ -24,7 +24,7 @@
 -keep interface com.example.data.remote.api.** { *; }
 -keep interface com.example.anime.data.remote.anilist.** { *; }
 
-# Keep all Moshi DTOs (Cinemeta, IMDb Suggestion, TMDB, TVmaze, Archive, IPTV), AniList GraphQL models, Anivexa/Miruro/RemoteConfig/StreamOrchestrator/Enrichment models, and cached domain models
+# Keep all Moshi DTOs (Cinemeta, IMDb Suggestion, TMDB, TVmaze, Archive, IPTV), AniList GraphQL models, RemoteConfig/StreamOrchestrator/Enrichment models, and cached domain models
 -keep class com.example.data.remote.dto.** { *; }
 -keep class com.example.data.remote.enrichment.** { *; }
 -keep class com.example.data.remote.provider.** { *; }
