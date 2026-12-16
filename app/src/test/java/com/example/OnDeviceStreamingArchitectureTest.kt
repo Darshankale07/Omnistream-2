@@ -21,16 +21,14 @@ import com.example.data.remote.dto.CinemetaMetaDto
 import com.example.data.remote.dto.CinemetaMetaResponseDto
 import com.example.data.remote.dto.CinemetaVideoDto
 import com.example.data.remote.provider.MediaStreamProvider
-import com.example.data.remote.provider.ProviderManager
 import com.example.data.remote.provider.StreamCandidate
+import com.example.data.remote.provider.StreamCandidateRanker
 import com.example.data.remote.provider.StreamCandidateVerifier
 import com.example.data.remote.provider.StreamContentFilter
 import com.example.data.remote.provider.StreamLanguageDetector
 import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.remote.provider.StreamProbeResult
-import com.example.data.remote.provider.StreamProvider
 import com.example.data.remote.provider.StreamQuery
-import com.example.data.remote.provider.StremioAddonEngine
 import com.example.data.remote.provider.StremioAddonProvider
 import com.example.data.repository.CinemetaRepository
 import com.example.domain.model.AudioLanguagePreference
@@ -217,8 +215,7 @@ class OnDeviceStreamingArchitectureTest {
             manifestUrlProvider = { "https://indiastreams.example.org/manifest.json" },
             providerId = "stremio_india",
         )
-        val engine = StremioAddonEngine { listOf(addon) }
-        val candidates = engine.resolveStreams(
+        val res = addon.resolveByQuery(
             StreamQuery(
                 exactId = "tt15398776",
                 source = MediaSource.CINEMETA_MOVIE,
@@ -227,11 +224,11 @@ class OnDeviceStreamingArchitectureTest {
             ),
         )
 
-        assertEquals(1, candidates.size)
-        val best = candidates.first()
-        assertEquals("https://cdn.example.org/movie_hindi_1080p.m3u8", best.url)
-        assertTrue("Hindi" in best.audioLanguages || "Dual Audio" in best.audioLanguages)
-        assertEquals("https://cdn.example.org/", best.headers["Referer"])
+        assertTrue(res is PlaybackResolutionResult.Success)
+        val playback = (res as PlaybackResolutionResult.Success).playback
+        assertEquals("https://cdn.example.org/movie_hindi_1080p.m3u8", playback.streamUrl)
+        assertTrue("Hindi" in playback.audioLanguages || "Dual Audio" in playback.audioLanguages)
+        assertEquals("https://cdn.example.org/", playback.effectiveHeadersMap()["Referer"])
         assertTrue(StreamContentFilter.isBlockedAddonHost("https://pengu.uk/stream.mp4"))
         assertTrue(StreamContentFilter.hasBlockedStreamMetadata("Debrid required", "Configure addon", null))
         assertTrue(StreamContentFilter.isPlaceholderDuration(45L, 5400L, isLive = false))
@@ -362,49 +359,25 @@ class OnDeviceStreamingArchitectureTest {
         assertEquals("https://cdn-hi.example.org/hindi_audio.m4a", playback.standaloneAudioUrl)
         assertEquals(2, playback.verifiedBackups.size)
 
-        // Also verify ProviderManager parallel candidate ranking
-        val manager = ProviderManager(
-            providersSupplier = {
-                listOf(
-                    object : StreamProvider {
-                        override val providerId = "p_en"
-                        override val displayName = "Global"
-                        override suspend fun isEnabled() = true
-                        override suspend fun resolveStreams(query: StreamQuery) = listOf(
-                            StreamCandidate(
-                                url = "https://a.example.org/en.m3u8",
-                                quality = "1080p",
-                                audioLanguages = listOf("English"),
-                                sourceName = "Global",
-                                providerId = providerId,
-                            ),
-                        )
-                    },
-                    object : StreamProvider {
-                        override val providerId = "p_hi"
-                        override val displayName = "Desi"
-                        override val supportsHindiAudio = true
-                        override suspend fun isEnabled() = true
-                        override suspend fun resolveStreams(query: StreamQuery) = listOf(
-                            StreamCandidate(
-                                url = "https://b.example.org/hi.m3u8",
-                                quality = "1080p",
-                                audioLanguages = listOf("Hindi"),
-                                sourceName = "Desi",
-                                providerId = providerId,
-                            ),
-                        )
-                    },
-                )
-            },
-        )
-        val ranked = manager.queryAllProviders(
-            StreamQuery(
-                exactId = "tt15398776",
-                source = MediaSource.CINEMETA_MOVIE,
-                title = "Oppenheimer",
-                preferredAudioLanguage = AudioLanguagePreference.HINDI,
+        // Also verify shared StreamCandidateRanker candidate ranking
+        val ranked = StreamCandidateRanker.filterAndRankCandidates(
+            candidates = listOf(
+                StreamCandidate(
+                    url = "https://a.example.org/en.m3u8",
+                    quality = "1080p",
+                    audioLanguages = listOf("English"),
+                    sourceName = "Global",
+                    providerId = "p_en",
+                ),
+                StreamCandidate(
+                    url = "https://b.example.org/hi.m3u8",
+                    quality = "1080p",
+                    audioLanguages = listOf("Hindi"),
+                    sourceName = "Desi",
+                    providerId = "p_hi",
+                ),
             ),
+            preferredAudioLanguage = AudioLanguagePreference.HINDI,
         )
         assertEquals("https://b.example.org/hi.m3u8", ranked.first().url)
     }

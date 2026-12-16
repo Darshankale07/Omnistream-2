@@ -27,8 +27,8 @@ import com.example.anime.data.remote.anilist.AniListStudioConnectionDto
 import com.example.anime.data.remote.anilist.AniListStudioNodeDto
 import com.example.anime.data.remote.anilist.AniListTitleDto
 import com.example.anime.data.remote.anilist.AniListTrailerDto
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
 import com.example.anime.data.repository.AnimeRepository
+import com.example.data.remote.provider.StreamOrchestrator
 import com.example.anime.domain.model.AnimeCollectionStatus
 import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeFeedSection
@@ -101,12 +101,13 @@ class AniListSectionUpgradeTest {
         clock: () -> Long,
     ): AnimeRepository {
         val service = AniListService(api = api, clock = clock)
-        val coordinator = FallbackAnimeStreamCoordinator(
-            providers = emptyList(),
+        val orchestrator = StreamOrchestrator(
+            providersSupplier = { emptyList() },
+            clock = clock,
         )
         return AnimeRepository(
             aniListService = service,
-            streamCoordinator = coordinator,
+            streamOrchestrator = orchestrator,
             metadataCacheDao = db.animeMetadataCacheDao(),
             collectionDao = db.animeCollectionDao(),
             clock = clock,
@@ -358,12 +359,13 @@ class AniListSectionUpgradeTest {
         }
 
         val service = AniListService(api = api, clock = { nowMs })
-        val coordinator = FallbackAnimeStreamCoordinator(
-            providers = emptyList(),
+        val orchestrator = StreamOrchestrator(
+            providersSupplier = { emptyList() },
+            clock = { nowMs },
         )
         val animeRepo = AnimeRepository(
             aniListService = service,
-            streamCoordinator = coordinator,
+            streamOrchestrator = orchestrator,
             metadataCacheDao = db.animeMetadataCacheDao(),
             collectionDao = db.animeCollectionDao(),
             clock = { nowMs },

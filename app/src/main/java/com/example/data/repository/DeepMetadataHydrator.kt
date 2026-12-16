@@ -388,22 +388,44 @@ class DeepMetadataHydrator(
     }
 
     /**
-     * Paginates real anime episodes from Jikan v4 (when `malId` is available) and falls back to Kitsu.
-     * Never synthesizes fake/dummy `1..12` episodes.
+     * Paginates real anime episodes from Jikan v4 (when `malId` is available) and falls back to Kitsu,
+     * with a deterministic numbered episode list fallback when a valid [knownEpisodeCount] (or mapped count) exists.
      */
     suspend fun hydrateAnimeEpisodes(
         anilistId: Int,
         malId: Int?,
         title: String?,
         maxPages: Int = MAX_EPISODE_PAGES,
+        knownEpisodeCount: Int? = null,
     ): List<AnimeEpisode> = withContext(Dispatchers.IO) {
-        if (malId != null && malId > 0) {
-            val fromJikan = fetchPaginatedJikanEpisodes(malId = malId, maxPages = maxPages)
+        if (anilistId <= 0) return@withContext emptyList()
+        val mapping = AnimeIdMappingRepository.findByAnilistId(anilistId)
+            ?: malId?.let { AnimeIdMappingRepository.findByMalId(it) }
+        val effectiveMalId = malId?.takeIf { it > 0 } ?: mapping?.malId?.takeIf { it > 0 }
+        val effectiveTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: mapping?.canonicalTitle
+        val effectiveCount = knownEpisodeCount?.takeIf { it > 0 } ?: mapping?.knownEpisodeCount?.takeIf { it > 0 }
+
+        if (effectiveMalId != null) {
+            val fromJikan = fetchPaginatedJikanEpisodes(malId = effectiveMalId, maxPages = maxPages)
             if (fromJikan.isNotEmpty()) return@withContext fromJikan
         }
 
-        val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: return@withContext emptyList()
-        fetchPaginatedKitsuEpisodes(title = cleanTitle, anilistId = anilistId, maxPages = maxPages)
+        if (!effectiveTitle.isNullOrBlank()) {
+            val fromKitsu = fetchPaginatedKitsuEpisodes(title = effectiveTitle, anilistId = anilistId, maxPages = maxPages)
+            if (fromKitsu.isNotEmpty()) return@withContext fromKitsu
+        }
+
+        if (effectiveCount != null && effectiveCount > 0) {
+            return@withContext (1..effectiveCount).map { epNum ->
+                AnimeEpisode(
+                    episodeId = "$anilistId:1:$epNum",
+                    number = epNum,
+                    title = "Episode $epNum",
+                )
+            }
+        }
+
+        emptyList()
     }
 
     internal suspend fun fetchPaginatedJikanEpisodes(

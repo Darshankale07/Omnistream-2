@@ -4,25 +4,16 @@ import com.dokar.quickjs.binding.asyncFunction
 import com.dokar.quickjs.binding.function
 import com.dokar.quickjs.quickJs
 import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
-import com.example.anime.data.remote.provider.AnimeStreamProvider
-import com.example.anime.data.remote.provider.ProviderResult
-import com.example.anime.domain.model.AnimeAudioTrack
-import com.example.anime.domain.model.AnimeEpisode
-import com.example.anime.domain.model.AnimeErrorReason
-import com.example.anime.domain.model.AnimeResolvedStream
-import com.example.anime.domain.model.AnimeStreamHeaders
-import com.example.anime.domain.model.AnimeStreamQualitySource
-import com.example.anime.domain.model.AnimeSubtitleTrack
-import com.example.anime.domain.model.ProviderHealthResult
-import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.core.AppLogger
 import com.example.data.remote.provider.MediaStreamProvider
-import com.example.data.remote.provider.ProviderManager
 import com.example.data.remote.provider.StreamCandidate
+import com.example.data.remote.provider.StreamCandidateRanker
 import com.example.data.remote.provider.StreamCandidateVerifier
+import com.example.data.remote.provider.StreamLanguageDetector
 import com.example.data.remote.provider.StreamProbeResult
-import com.example.data.remote.provider.StreamProvider
 import com.example.data.remote.provider.StreamQuery
+import com.example.data.remote.provider.prioritizeFailureReason
+import com.example.data.remote.provider.raceWithGraceWindow
 import com.example.data.remote.provider.toResolvedPlaybackOrNull
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.MediaSource
@@ -33,8 +24,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancelChildren
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -44,6 +33,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
 
 data class JsPluginScriptOutcome(
     val rawOutput: String?,
@@ -459,8 +449,13 @@ data class JsPluginDiagnosticResult(
     }
 }
 
+data class JsPluginBatchResolution(
+    val candidates: List<StreamCandidate>,
+    val failureReason: PlaybackErrorReason? = null,
+)
+
 /**
- * On-device Nuvio-compatible JavaScript plugin execution engine implementing [StreamProvider].
+ * On-device Nuvio-compatible JavaScript plugin execution engine.
  * Runs at most the top 5 priority-ranked compatible plugins concurrently with a strict
  * 12-second per-plugin & overall timeout, cancelling slow in-flight sockets immediately.
  */
@@ -473,7 +468,7 @@ class JsPluginEngine(
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
     private val maxPluginsPerQuery: Int = MAX_PLUGINS_PER_QUERY,
-) : StreamProvider {
+) {
 
     constructor(
         repository: JsPluginRepository,
@@ -485,98 +480,123 @@ class JsPluginEngine(
         tmdbIdLookup = tmdbIdLookup,
     )
 
-    override val providerId: String = PROVIDER_ID
-    override val displayName: String = "JS Scraper Plugins"
-    override val supportsHindiAudio: Boolean = true
+    val providerId: String = PROVIDER_ID
+    val displayName: String = "JS Scraper Plugins"
+    val supportsHindiAudio: Boolean = true
 
-    override suspend fun isEnabled(): Boolean =
+    suspend fun isEnabled(): Boolean =
         repository.getActivePlugins(forceRefresh = false).isNotEmpty()
 
-    override suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate> = withContext(Dispatchers.IO) {
-        val collected = mutableListOf<StreamCandidate>()
-        withTimeoutOrNull(overallTimeoutMs) {
-            val activePlugins = repository.getActivePlugins(forceRefresh = false)
-                .filter { it.supportsMediaSource(query.source) }
-                .sortedWith(
-                    compareBy<NuvioPluginDescriptor> { plugin ->
-                        plugin.priorityRankFor(query.source)
-                    }.thenBy { it.name.lowercase() },
-                )
-                .take(maxPluginsPerQuery.coerceAtLeast(1))
+    suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate> =
+        resolveStreamsDetailed(query).candidates
 
-            if (activePlugins.isEmpty()) return@withTimeoutOrNull
+    suspend fun resolveStreamsDetailed(query: StreamQuery): JsPluginBatchResolution = withContext(Dispatchers.IO) {
+        val activePlugins = repository.getActivePlugins(forceRefresh = false)
+            .filter { it.supportsMediaSource(query.source) }
+            .sortedWith(
+                compareBy<NuvioPluginDescriptor> { plugin ->
+                    plugin.priorityRankFor(query.source)
+                }.thenBy { it.name.lowercase() },
+            )
+            .take(maxPluginsPerQuery.coerceAtLeast(1))
 
-            val resolvedTmdbId = resolveEffectiveTmdbId(query) ?: return@withTimeoutOrNull
-            val nuvioMediaType = toNuvioMediaType(query.source)
-            val season = if (query.source.isSeries || query.source == MediaSource.ANIME) {
-                (query.seasonNumber ?: 1).coerceAtLeast(1)
-            } else {
-                null
-            }
-            val episode = if (query.source.isSeries || query.source == MediaSource.ANIME) {
-                (query.episodeNumber ?: 1).coerceAtLeast(1)
-            } else {
-                null
-            }
-
-            // Launch prioritized plugins concurrently with bounded parallelism (4-5 at a time)
-            // and return progressively as soon as usable streams arrive.
-            coroutineScope {
-                val concurrency = Semaphore(batchSize.coerceIn(2, 5))
-                val resultsChannel = Channel<JsPluginExecutionResult>(capacity = activePlugins.size)
-
-                val workers = activePlugins.map { plugin ->
-                    launch(Dispatchers.IO) {
-                        val res = concurrency.withPermit {
-                            executeSinglePlugin(
-                                plugin = plugin,
-                                tmdbId = resolvedTmdbId,
-                                mediaType = nuvioMediaType,
-                                season = season,
-                                episode = episode,
-                            )
-                        }
-                        resultsChannel.trySend(res)
-                    }
-                }
-
-                var received = 0
-                var graceDeadlineMs: Long? = null
-                while (received < activePlugins.size) {
-                    val waitMs = graceDeadlineMs?.let { (it - clock()).coerceAtLeast(1L) }
-                    val next = if (waitMs != null) {
-                        withTimeoutOrNull(waitMs) { resultsChannel.receive() }
-                    } else {
-                        resultsChannel.receive()
-                    }
-                    if (next == null) {
-                        // Grace window elapsed after getting usable streams; stop waiting on slow plugins
-                        break
-                    }
-                    received++
-                    if (next.candidates.isNotEmpty()) {
-                        collected += next.candidates
-                        val hasPreferred = query.preferredAudioLanguage != AudioLanguagePreference.HINDI ||
-                            collected.any { it.hasHindiAudio }
-                        if (collected.size >= 4 && hasPreferred) {
-                            break
-                        }
-                        if (graceDeadlineMs == null) {
-                            graceDeadlineMs = clock() + PROGRESSIVE_GRACE_MS
-                        }
-                    }
-                }
-
-                workers.forEach { it.cancel() }
-                resultsChannel.close()
-                coroutineContext.cancelChildren()
-            }
+        if (activePlugins.isEmpty()) {
+            return@withContext JsPluginBatchResolution(
+                candidates = emptyList(),
+                failureReason = PlaybackErrorReason.PROVIDER_UNCONFIGURED,
+            )
         }
 
-        ProviderManager.filterAndRankCandidates(
-            candidates = collected,
+        val resolvedTmdbId = resolveEffectiveTmdbId(query)
+            ?: return@withContext JsPluginBatchResolution(
+                candidates = emptyList(),
+                failureReason = PlaybackErrorReason.ID_MISMATCH,
+            )
+
+        val nuvioMediaType = toNuvioMediaType(query.source)
+        val (season, episode) = if (query.source.isEpisodic) {
+            if (query.seasonNumber != null) {
+                query.seasonNumber.coerceAtLeast(1) to (query.episodeNumber ?: 1).coerceAtLeast(1)
+            } else {
+                StreamQuery.parseSeasonAndEpisodeFromId(
+                    episodeId = query.episodeId,
+                    fallbackEpisode = query.episodeNumber ?: 1,
+                )
+            }
+        } else {
+            null to null
+        }
+
+        val concurrency = Semaphore(batchSize.coerceIn(2, 5))
+        val candidateTotal = AtomicInteger(0)
+        val outcomes = raceWithGraceWindow(
+            items = activePlugins,
+            perItemTimeoutMs = perPluginTimeoutMs,
+            overallTimeoutMs = overallTimeoutMs,
+            graceWindowMs = PROGRESSIVE_GRACE_MS,
+            hasSuccess = { res -> res.candidates.isNotEmpty() },
+            shouldFinishImmediately = { res ->
+                if (res.candidates.isEmpty()) {
+                    false
+                } else {
+                    val newTotal = candidateTotal.addAndGet(res.candidates.size)
+                    val hasPreferred = query.preferredAudioLanguage == AudioLanguagePreference.AUTO ||
+                        res.candidates.any { StreamLanguageDetector.matchesPreference(it, query.preferredAudioLanguage) }
+                    newTotal >= 4 && hasPreferred
+                }
+            },
+            worker = { plugin ->
+                concurrency.withPermit {
+                    executeSinglePlugin(
+                        plugin = plugin,
+                        tmdbId = resolvedTmdbId,
+                        mediaType = nuvioMediaType,
+                        season = season,
+                        episode = episode,
+                    )
+                }
+            },
+        )
+
+        val ranked = StreamCandidateRanker.filterAndRankCandidates(
+            candidates = outcomes.flatMap { it.candidates },
             preferredAudioLanguage = query.preferredAudioLanguage,
         )
+        if (ranked.isNotEmpty()) {
+            return@withContext JsPluginBatchResolution(candidates = ranked, failureReason = null)
+        }
+
+        val failureReasons = outcomes.mapNotNull(::classifyExecutionFailure)
+        val aggregatedReason = if (failureReasons.isNotEmpty()) {
+            prioritizeFailureReason(failureReasons)
+        } else {
+            PlaybackErrorReason.NO_PLAYABLE_STREAM
+        }
+        JsPluginBatchResolution(
+            candidates = emptyList(),
+            failureReason = aggregatedReason,
+        )
+    }
+
+    private fun classifyExecutionFailure(exec: JsPluginExecutionResult): PlaybackErrorReason? {
+        if (exec.candidates.isNotEmpty()) return null
+        val err = exec.errorMessage?.lowercase().orEmpty()
+        return when {
+            err.contains("403") ||
+                err.contains("429") ||
+                err.contains("blocked") ||
+                err.contains("cloudflare") -> PlaybackErrorReason.ANTI_BOT_OR_BLOCKED
+
+            err.contains("timed out") ||
+                err.contains("timeout") ||
+                err.contains("script download failed") ||
+                err.contains("network") ||
+                err.contains("socket") ||
+                err.contains("connect") ||
+                err.contains("js error:") -> PlaybackErrorReason.NETWORK_ERROR
+
+            else -> PlaybackErrorReason.NO_PLAYABLE_STREAM
+        }
     }
 
     suspend fun executeSinglePlugin(
@@ -749,6 +769,7 @@ class JsPluginEngine(
 
     /**
      * Wraps this [JsPluginEngine] as a [MediaStreamProvider] for [com.example.data.remote.provider.StreamOrchestrator].
+     * Preserves Movies, Series, and Anime cross-IDs, parsed episode season/number, and user audio preference.
      * Never fabricates placeholder/dummy URLs when zero streams are returned.
      */
     fun asMediaStreamProvider(
@@ -772,169 +793,109 @@ class JsPluginEngine(
             episodeNumber = episodeNumber,
         )
 
+        override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
+            val cleanId = query.exactId.trim()
+            if (cleanId.isEmpty()) {
+                return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+            }
+            val parsedSeasonEp = if (query.source.isEpisodic) {
+                val rawEp = query.episodeNumber ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+                if (rawEp <= 0) {
+                    return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+                }
+                if (query.seasonNumber != null) {
+                    if (query.seasonNumber <= 0) {
+                        return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+                    }
+                    query.seasonNumber to rawEp
+                } else {
+                    StreamQuery.parseSeasonAndEpisodeFromId(
+                        episodeId = query.episodeId,
+                        fallbackEpisode = rawEp,
+                    )
+                }
+            } else {
+                null
+            }
+
+            val anilistId = query.anilistId ?: if (query.source == MediaSource.ANIME) cleanId.toIntOrNull() else null
+            val mapping = when {
+                anilistId != null && anilistId > 0 -> AnimeIdMappingRepository.findByAnilistId(anilistId)
+                query.source == MediaSource.ANIME && query.effectiveImdbId != null ->
+                    AnimeIdMappingRepository.findByImdbId(query.effectiveImdbId)
+                else -> null
+            }
+            val resolvedTitle = query.title.trim().takeIf { it.isNotEmpty() }
+                ?: runCatching { titleLookup(cleanId, query.source) }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: mapping?.canonicalTitle.orEmpty()
+
+            val enrichedQuery = query.copy(
+                exactId = cleanId,
+                title = resolvedTitle,
+                imdbId = query.imdbId ?: mapping?.imdbId ?: cleanId.takeIf { it.startsWith("tt", ignoreCase = true) },
+                tmdbId = query.tmdbId
+                    ?: mapping?.tmdbId?.toString()
+                    ?: cleanId.removePrefix("tmdb:").takeIf {
+                        query.source != MediaSource.ANIME && it.isNotEmpty() && it.all(Char::isDigit)
+                    },
+                anilistId = anilistId ?: mapping?.anilistId,
+                malId = query.malId ?: mapping?.malId?.takeIf { it > 0 },
+                kitsuId = query.kitsuId ?: mapping?.kitsuId,
+                seasonNumber = parsedSeasonEp?.first,
+                episodeNumber = parsedSeasonEp?.second,
+            )
+
+            val detailed = resolveStreamsDetailed(enrichedQuery)
+            val playback = detailed.candidates.toResolvedPlaybackOrNull(
+                exactId = cleanId,
+                source = enrichedQuery.source,
+                title = enrichedQuery.searchTitle,
+                providerId = PROVIDER_ID,
+                seasonNumber = parsedSeasonEp?.first,
+                episodeNumber = parsedSeasonEp?.second,
+            )
+            return if (playback != null) {
+                PlaybackResolutionResult.Success(playback)
+            } else {
+                PlaybackResolutionResult.Failure(detailed.failureReason ?: PlaybackErrorReason.NO_PLAYABLE_STREAM)
+            }
+        }
+
         override suspend fun resolveMovieByExactId(
             exactId: String,
             source: MediaSource,
-        ): PlaybackResolutionResult {
-            val cleanId = exactId.trim()
-            if (cleanId.isEmpty()) return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
-            val title = runCatching { titleLookup(cleanId, source) }.getOrNull().orEmpty()
-            val query = StreamQuery(
-                exactId = cleanId,
+        ): PlaybackResolutionResult = resolveByQuery(
+            StreamQuery(
+                exactId = exactId,
                 source = source,
-                title = title,
-                imdbId = cleanId.takeIf { it.startsWith("tt", ignoreCase = true) },
-                tmdbId = cleanId.removePrefix("tmdb:").takeIf { it.all(Char::isDigit) && it.isNotEmpty() },
-                preferredAudioLanguage = AudioLanguagePreference.HINDI,
-            )
-            val candidates = resolveStreams(query)
-            val playback = candidates.toResolvedPlaybackOrNull(
-                exactId = cleanId,
-                source = source,
-                title = title.ifBlank { cleanId },
-                providerId = PROVIDER_ID,
-            ) ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
-            return PlaybackResolutionResult.Success(playback)
-        }
+                imdbId = exactId.trim().takeIf { it.startsWith("tt", ignoreCase = true) },
+                tmdbId = exactId.trim().removePrefix("tmdb:").takeIf {
+                    source != MediaSource.ANIME && it.isNotEmpty() && it.all(Char::isDigit)
+                },
+                anilistId = if (source == MediaSource.ANIME) exactId.trim().toIntOrNull() else null,
+                preferredAudioLanguage = AudioLanguagePreference.AUTO,
+            ),
+        )
 
         override suspend fun resolveEpisodeByExactId(
             exactId: String,
             source: MediaSource,
             seasonNumber: Int,
             episodeNumber: Int,
-        ): PlaybackResolutionResult {
-            val cleanId = exactId.trim()
-            if (cleanId.isEmpty() || seasonNumber <= 0 || episodeNumber <= 0) {
-                return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
-            }
-            val title = runCatching { titleLookup(cleanId, source) }.getOrNull().orEmpty()
-            val query = StreamQuery(
-                exactId = cleanId,
+        ): PlaybackResolutionResult = resolveByQuery(
+            StreamQuery(
+                exactId = exactId,
                 source = source,
-                title = title,
-                imdbId = cleanId.takeIf { it.startsWith("tt", ignoreCase = true) },
-                tmdbId = cleanId.removePrefix("tmdb:").takeIf { it.all(Char::isDigit) && it.isNotEmpty() },
+                imdbId = exactId.trim().takeIf { it.startsWith("tt", ignoreCase = true) },
+                tmdbId = exactId.trim().removePrefix("tmdb:").takeIf {
+                    source != MediaSource.ANIME && it.isNotEmpty() && it.all(Char::isDigit)
+                },
+                anilistId = if (source == MediaSource.ANIME) exactId.trim().toIntOrNull() else null,
                 seasonNumber = seasonNumber,
                 episodeNumber = episodeNumber,
-                preferredAudioLanguage = AudioLanguagePreference.HINDI,
-            )
-            val candidates = resolveStreams(query)
-            val playback = candidates.toResolvedPlaybackOrNull(
-                exactId = cleanId,
-                source = source,
-                title = title.ifBlank { cleanId },
-                providerId = PROVIDER_ID,
-                seasonNumber = seasonNumber,
-                episodeNumber = episodeNumber,
-            ) ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
-            return PlaybackResolutionResult.Success(playback)
-        }
-    }
-
-    /**
-     * Wraps anime-capable JS plugins (e.g. AnimeSalt, AnimeWorld, ToonStream, HiAnime)
-     * as an [AnimeStreamProvider] for [com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator].
-     */
-    fun asAnimeStreamProvider(
-        titleByAnilistIdProvider: suspend (Int) -> String? = { null },
-    ): AnimeStreamProvider = object : AnimeStreamProvider {
-        override val providerId: String = ANIME_PROVIDER_ID
-
-        override suspend fun isConfigured(): Boolean = this@JsPluginEngine.isEnabled()
-
-        override suspend fun getEpisodes(
-            anilistId: Int,
-            audioTrack: AnimeAudioTrack,
-        ): ProviderResult<List<AnimeEpisode>> {
-            // JS stream scraper plugins resolve playable streams on demand and do not provide
-            // authoritative season/episode metadata. Defer episode lists to real metadata
-            // hydrators (TMDB / Cinemeta / TVmaze / Jikan / Kitsu) instead of fabricating
-            // placeholder "Episode 1..200" stubs.
-            return ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
-        }
-
-        override suspend fun getEpisodeStream(
-            anilistId: Int,
-            episodeNumber: Int,
-            episodeId: String,
-            audioTrack: AnimeAudioTrack,
-        ): ProviderResult<AnimeResolvedStream> {
-            if (anilistId <= 0 || episodeNumber <= 0) {
-                return ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
-            }
-            val mapping = AnimeIdMappingRepository.findByAnilistId(anilistId)
-            val title = runCatching { titleByAnilistIdProvider(anilistId) }.getOrNull()
-                ?: mapping?.canonicalTitle
-                ?: ""
-            val preferredLang = when (audioTrack) {
-                AnimeAudioTrack.HINDI -> AudioLanguagePreference.HINDI
-                AnimeAudioTrack.DUB -> AudioLanguagePreference.ENGLISH
-                AnimeAudioTrack.SUB -> AudioLanguagePreference.JAPANESE
-            }
-            val parsedSeasonEpisode = parseSeasonAndEpisodeFromId(episodeId, fallbackEpisode = episodeNumber)
-            val query = StreamQuery(
-                exactId = mapping?.imdbId ?: anilistId.toString(),
-                source = MediaSource.ANIME,
-                title = title,
-                imdbId = mapping?.imdbId,
-                tmdbId = mapping?.tmdbId?.toString(),
-                anilistId = anilistId,
-                malId = mapping?.malId,
-                kitsuId = mapping?.kitsuId,
-                seasonNumber = parsedSeasonEpisode.first,
-                episodeNumber = parsedSeasonEpisode.second,
-                preferredAudioLanguage = preferredLang,
-            )
-            val candidates = resolveStreams(query)
-            if (candidates.isEmpty()) {
-                return ProviderResult.Failure(providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
-            }
-            val primary = candidates.first()
-            val sources = candidates.take(36).map { c ->
-                AnimeStreamQualitySource(
-                    url = c.url,
-                    quality = c.quality,
-                    isM3u8 = c.mimeType.equals("application/x-mpegURL", ignoreCase = true) ||
-                        c.url.contains(".m3u8", ignoreCase = true),
-                )
-            }
-            val animeSubs = primary.subtitles.map { sub ->
-                AnimeSubtitleTrack(
-                    url = sub.url,
-                    lang = sub.language ?: "en",
-                    label = sub.label,
-                    mimeType = sub.mimeType,
-                )
-            }
-            return ProviderResult.Success(
-                AnimeResolvedStream(
-                    anilistId = anilistId,
-                    episodeNumber = episodeNumber,
-                    episodeId = episodeId.ifBlank { "jsplugin:$anilistId:$episodeNumber" },
-                    audioTrack = audioTrack,
-                    providerId = primary.providerId,
-                    primaryUrl = primary.url,
-                    sources = sources,
-                    headers = AnimeStreamHeaders.fromRawMap(primary.headers),
-                    subtitles = animeSubs,
-                    requestHeaders = primary.headers,
-                    audioLanguages = primary.audioLanguages,
-                ),
-            )
-        }
-
-        override suspend fun testConnection(overrideBaseUrl: String?): ProviderHealthResult {
-            val started = clock()
-            val catalog = repository.loadCatalog(forceRefresh = false)
-            val active = catalog.plugins.count { it.isActive }
-            val latency = (clock() - started).coerceAtLeast(1L)
-            return ProviderHealthResult(
-                providerId = providerId,
-                isHealthy = active > 0,
-                latencyMs = latency,
-                statusReason = if (active > 0) ProviderHealthStatus.CONNECTED else ProviderHealthStatus.NOT_CONFIGURED,
-            )
-        }
+                preferredAudioLanguage = AudioLanguagePreference.AUTO,
+            ),
+        )
     }
 
     private suspend fun resolveEffectiveTmdbId(query: StreamQuery): String? {
@@ -962,29 +923,13 @@ class JsPluginEngine(
 
     companion object {
         const val PROVIDER_ID = "js_plugin_engine"
-        const val ANIME_PROVIDER_ID = "js_plugins_anime"
         const val MAX_PLUGINS_PER_QUERY: Int = 5
         const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 12_000L
         const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
         const val DEFAULT_BATCH_SIZE: Int = 5
         private const val PROGRESSIVE_GRACE_MS: Long = 350L
 
-        private val COLON_SEASON_EP_REGEX = Regex("""(?:^|:)(?:tt\d+|tmdb:\d+|\d+):(\d+):(\d+)$""", RegexOption.IGNORE_CASE)
-        private val S_E_REGEX = Regex("""s(\d+)[\s:._-]*e(\d+)""", RegexOption.IGNORE_CASE)
-
-        internal fun parseSeasonAndEpisodeFromId(episodeId: String, fallbackEpisode: Int): Pair<Int, Int> {
-            val trimmed = episodeId.trim()
-            COLON_SEASON_EP_REGEX.find(trimmed)?.let { m ->
-                val s = m.groupValues[1].toIntOrNull()
-                val e = m.groupValues[2].toIntOrNull()
-                if (s != null && s > 0 && e != null && e > 0) return s to e
-            }
-            S_E_REGEX.find(trimmed)?.let { m ->
-                val s = m.groupValues[1].toIntOrNull()
-                val e = m.groupValues[2].toIntOrNull()
-                if (s != null && s > 0 && e != null && e > 0) return s to e
-            }
-            return 1 to fallbackEpisode.coerceAtLeast(1)
-        }
+        internal fun parseSeasonAndEpisodeFromId(episodeId: String, fallbackEpisode: Int): Pair<Int, Int> =
+            StreamQuery.parseSeasonAndEpisodeFromId(episodeId, fallbackEpisode)
     }
 }

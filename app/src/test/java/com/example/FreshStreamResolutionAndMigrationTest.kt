@@ -11,17 +11,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
-import com.example.anime.data.remote.provider.AnimeStreamProvider
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
-import com.example.anime.data.remote.provider.ProviderResult
-import com.example.anime.domain.model.AnimeAudioTrack
-import com.example.anime.domain.model.AnimeEpisode
-import com.example.anime.domain.model.AnimeResolvedStream
-import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.AnimeStreamHeaders
-import com.example.anime.domain.model.AnimeStreamQualitySource
-import com.example.anime.domain.model.ProviderHealthResult
-import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.core.SecureSettingsStore
 import com.example.data.download.DownloadMediaType
 import com.example.data.download.DownloadRequestSpec
@@ -42,6 +32,8 @@ import com.example.data.remote.provider.MediaStreamProvider
 import com.example.data.remote.provider.StreamCandidateVerifier
 import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.remote.provider.StreamProbeResult
+import com.example.data.remote.provider.StreamQuery
+import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackRequest
@@ -157,48 +149,62 @@ class FreshStreamResolutionAndMigrationTest {
         assertFalse(secondMovie.playback.fromCache)
 
         val animeCalls = AtomicInteger(0)
-        val animeProvider = object : AnimeStreamProvider {
+        val animeProvider = object : MediaStreamProvider {
             override val providerId: String = "fresh_anime_provider"
             override suspend fun isConfigured(): Boolean = true
-            override suspend fun getEpisodes(anilistId: Int, audioTrack: AnimeAudioTrack) =
-                ProviderResult.Success(listOf(AnimeEpisode("ep-1", 1, "Episode 1")))
+            override suspend fun resolveMovieStream(tmdbId: Long) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-            override suspend fun getEpisodeStream(
-                anilistId: Int,
-                episodeNumber: Int,
-                episodeId: String,
-                audioTrack: AnimeAudioTrack,
-            ): ProviderResult<AnimeResolvedStream> {
+            override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+            override suspend fun resolveMovieByExactId(exactId: String, source: MediaSource) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+            override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
                 val n = animeCalls.incrementAndGet()
                 val url = "https://cdn.fresh-anime.example/ep1/token_$n/master.m3u8"
-                return ProviderResult.Success(
-                    AnimeResolvedStream(
-                        anilistId = anilistId,
-                        episodeNumber = episodeNumber,
-                        episodeId = episodeId,
-                        audioTrack = audioTrack,
+                return PlaybackResolutionResult.Success(
+                    ResolvedPlayback(
+                        exactId = query.exactId,
+                        source = query.source,
+                        title = query.searchTitle,
+                        streamUrl = url,
+                        mimeType = MimeTypes.APPLICATION_M3U8,
+                        durationSeconds = null,
+                        isLive = false,
                         providerId = providerId,
-                        primaryUrl = url,
-                        sources = listOf(AnimeStreamQualitySource(url = url, quality = "1080p", isM3u8 = true)),
+                        episodeNumber = query.episodeNumber,
                     ),
                 )
             }
-
-            override suspend fun testConnection(overrideBaseUrl: String?) =
-                ProviderHealthResult(providerId, true, 15L, ProviderHealthStatus.CONNECTED)
         }
 
-        val animeCoordinator = FallbackAnimeStreamCoordinator(
-            providers = listOf(animeProvider),
+        val animeOrchestrator = StreamOrchestrator(
+            providersSupplier = { listOf(animeProvider) },
             streamVerifier = passVerifier,
         )
-        val firstAnime = animeCoordinator.getEpisodeStream(21, 1, "ep-1") as AnimeServiceResult.Success
-        val secondAnime = animeCoordinator.getEpisodeStream(21, 1, "ep-1") as AnimeServiceResult.Success
+        val firstAnime = animeOrchestrator.resolveStream(
+            source = MediaSource.ANIME,
+            exactId = "21",
+            episodeNumber = 1,
+            episodeId = "ep-1",
+            preferredAudioLanguage = AudioLanguagePreference.JAPANESE,
+            anilistId = 21,
+        ) as PlaybackResolutionResult.Success
+        val secondAnime = animeOrchestrator.resolveStream(
+            source = MediaSource.ANIME,
+            exactId = "21",
+            episodeNumber = 1,
+            episodeId = "ep-1",
+            preferredAudioLanguage = AudioLanguagePreference.JAPANESE,
+            anilistId = 21,
+        ) as PlaybackResolutionResult.Success
         assertEquals(2, animeCalls.get())
-        assertEquals("https://cdn.fresh-anime.example/ep1/token_1/master.m3u8", firstAnime.data.primaryUrl)
-        assertEquals("https://cdn.fresh-anime.example/ep1/token_2/master.m3u8", secondAnime.data.primaryUrl)
-        assertFalse(firstAnime.fromCache)
-        assertFalse(secondAnime.fromCache)
+        assertEquals("https://cdn.fresh-anime.example/ep1/token_1/master.m3u8", firstAnime.playback.streamUrl)
+        assertEquals("https://cdn.fresh-anime.example/ep1/token_2/master.m3u8", secondAnime.playback.streamUrl)
+        assertFalse(firstAnime.playback.fromCache)
+        assertFalse(secondAnime.playback.fromCache)
     }
 
     @Test

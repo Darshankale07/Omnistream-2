@@ -1,30 +1,17 @@
 package com.example.data.remote.provider
 
 import com.example.anime.domain.model.AnimeStreamHeaders
-import com.example.core.AppLogger
 import com.example.core.UrlSecurity
 import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.ExternalSubtitleTrack
-import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
-import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.model.ResolvedPlayback
 import com.example.domain.model.StreamAudioVariant
 import com.example.domain.model.StreamQualityOption
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancelChildren
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Normalized stream candidate returned by every on-device [StreamProvider]
- * (Stremio addons, Hindi movie/series extractors, Hindi anime extractors, Sub/Dub anime mirrors).
+ * Normalized stream candidate returned by every on-device provider extractor
+ * (Stremio addons, JS plugins, MovieBox/HTTP providers).
  */
 data class StreamCandidate(
     val url: String,
@@ -65,7 +52,7 @@ data class StreamCandidate(
 }
 
 /**
- * Unified query payload passed to every on-device [StreamProvider].
+ * Unified query payload passed across [StreamOrchestrator] and all [MediaStreamProvider] adapters.
  */
 data class StreamQuery(
     val exactId: String,
@@ -80,6 +67,7 @@ data class StreamQuery(
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.HINDI,
+    val episodeId: String? = null,
 ) {
     val effectiveImdbId: String?
         get() = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
@@ -100,19 +88,28 @@ data class StreamQuery(
 
     val searchTitle: String
         get() = title.trim().ifBlank { exactId.trim() }
-}
 
-/**
- * Unified on-device streaming provider contract. Every Stremio addon and modular Hindi/Anime
- * extractor implements this interface and runs on-device via Kotlin Coroutines (`Dispatchers.IO`).
- */
-interface StreamProvider {
-    val providerId: String
-    val displayName: String
-    val supportsHindiAudio: Boolean get() = false
+    companion object {
+        private val COLON_SEASON_EP_REGEX = Regex("""(?:^|:)(?:tt\d+|tmdb:\d+|\d+):(\d+):(\d+)$""", RegexOption.IGNORE_CASE)
+        private val S_E_REGEX = Regex("""s(\d+)[\s:._-]*e(\d+)""", RegexOption.IGNORE_CASE)
 
-    suspend fun isEnabled(): Boolean
-    suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate>
+        fun parseSeasonAndEpisodeFromId(episodeId: String?, fallbackEpisode: Int): Pair<Int, Int> {
+            val trimmed = episodeId?.trim().orEmpty()
+            if (trimmed.isNotEmpty()) {
+                COLON_SEASON_EP_REGEX.find(trimmed)?.let { m ->
+                    val s = m.groupValues[1].toIntOrNull()
+                    val e = m.groupValues[2].toIntOrNull()
+                    if (s != null && s > 0 && e != null && e > 0) return s to e
+                }
+                S_E_REGEX.find(trimmed)?.let { m ->
+                    val s = m.groupValues[1].toIntOrNull()
+                    val e = m.groupValues[2].toIntOrNull()
+                    if (s != null && s > 0 && e != null && e > 0) return s to e
+                }
+            }
+            return 1 to fallbackEpisode.coerceAtLeast(1)
+        }
+    }
 }
 
 /**
@@ -191,270 +188,38 @@ object StreamLanguageDetector {
 }
 
 /**
- * Coordinates all on-device [StreamProvider] instances concurrently on [Dispatchers.IO],
- * applying per-provider timeouts, blocklist hygiene, Hindi-first preference ranking, and
- * clean conversion into [ResolvedPlayback].
+ * Shared HTTPS sanitization, blocklist filtering, deduplication, and audio/quality ranking
+ * for [StreamCandidate] batches.
  */
-class ProviderManager(
-    private val providersSupplier: suspend () -> List<StreamProvider>,
-    private val perProviderTimeoutMs: Long = DEFAULT_PROVIDER_TIMEOUT_MS,
-    private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
-) {
-    suspend fun queryAllProviders(query: StreamQuery): List<StreamCandidate> = withContext(Dispatchers.IO) {
-        val collected = mutableListOf<StreamCandidate>()
-        withTimeoutOrNull(overallTimeoutMs) {
-            val enabled = providersSupplier().filter { provider ->
-                runCatching { provider.isEnabled() }.getOrDefault(false) &&
-                    !StreamContentFilter.isBlockedAddonHost(provider.providerId)
-            }
-            if (enabled.isEmpty()) return@withTimeoutOrNull
-
-            coroutineScope {
-                val channel = Channel<List<StreamCandidate>>(capacity = enabled.size)
-                val jobs = enabled.map { provider ->
-                    launch(Dispatchers.IO) {
-                        val res = withTimeoutOrNull(perProviderTimeoutMs) {
-                            try {
-                                provider.resolveStreams(query)
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (e: Exception) {
-                                AppLogger.w("ProviderManager", "On-device provider ${provider.providerId} failed", e)
-                                emptyList()
-                            }
-                        }.orEmpty()
-                        channel.trySend(res)
-                    }
-                }
-
-                var received = 0
-                var graceDeadlineMs: Long? = null
-                while (received < enabled.size) {
-                    val waitMs = graceDeadlineMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
-                    val item = if (waitMs != null) {
-                        withTimeoutOrNull(waitMs) { channel.receive() }
-                    } else {
-                        channel.receive()
-                    }
-                    if (item == null) break
-                    received++
-                    if (item.isNotEmpty()) {
-                        collected += item
-                        if (graceDeadlineMs == null) {
-                            graceDeadlineMs = System.currentTimeMillis() + PROGRESSIVE_GRACE_MS
-                        }
-                    }
-                }
-                jobs.forEach { it.cancel() }
-                channel.close()
-                coroutineContext.cancelChildren()
-            }
-        }
-
-        filterAndRankCandidates(
-            candidates = collected,
-            preferredAudioLanguage = query.preferredAudioLanguage,
-        )
-    }
-
-    companion object {
-        const val DEFAULT_PROVIDER_TIMEOUT_MS: Long = 15_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 22_000L
-        private const val PROGRESSIVE_GRACE_MS: Long = 350L
-
-        fun filterAndRankCandidates(
-            candidates: List<StreamCandidate>,
-            preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.HINDI,
-        ): List<StreamCandidate> {
-            val cleaned = candidates.mapNotNull { candidate ->
-                val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(candidate.url) ?: return@mapNotNull null
-                if (StreamContentFilter.isBlockedAddonHost(safeUrl)) return@mapNotNull null
-                if (StreamContentFilter.hasBlockedStreamMetadata(candidate.sourceName, candidate.quality, null)) {
-                    return@mapNotNull null
-                }
-                val safeAudioUrl = candidate.standaloneAudioUrl?.let { UrlSecurity.sanitizeHttpsUrlOrNull(it) }
-                candidate.copy(url = safeUrl, standaloneAudioUrl = safeAudioUrl)
-            }.distinctBy { it.url }
-
-            return cleaned.sortedWith(
-                compareByDescending<StreamCandidate> {
-                    StreamLanguageDetector.matchesPreference(it, preferredAudioLanguage)
-                }.thenByDescending {
-                    // Hindi-first fallback preference when user chose Hindi or Auto with Hindi streams available
-                    if (preferredAudioLanguage == AudioLanguagePreference.HINDI) it.hasHindiAudio else false
-                }.thenByDescending {
-                    it.isDirectPlayable
-                }.thenByDescending {
-                    it.resolutionHeight ?: StreamLanguageDetector.parseResolutionHeight(it.quality) ?: 0
-                }.thenByDescending {
-                    it.mimeType.equals("application/x-mpegURL", ignoreCase = true) ||
-                        it.mimeType.equals("application/dash+xml", ignoreCase = true)
-                },
-            )
-        }
-    }
-}
-
-/**
- * Multi-addon Stremio Addon Protocol engine implementing [StreamProvider] across all
- * enabled HTTPS Stremio addon manifests (IndiaStreams, DesiFlix, WebStreamr, user-added addons).
- */
-class StremioAddonEngine(
-    private val addonsSupplier: suspend () -> List<StremioAddonProvider>,
-) : StreamProvider {
-    override val providerId: String = "stremio_addon_engine"
-    override val displayName: String = "Stremio Addons"
-    override val supportsHindiAudio: Boolean = true
-
-    override suspend fun isEnabled(): Boolean =
-        addonsSupplier().any { it.isConfigured() }
-
-    suspend fun fetchManifests(): List<StremioManifestSummary> = coroutineScope {
-        addonsSupplier().map { addon ->
-            async(Dispatchers.IO) { runCatching { addon.fetchManifest(forceRefresh = false) }.getOrNull() }
-        }.awaitAll().filterNotNull()
-    }
-
-    suspend fun fetchCatalog(
-        type: String,
-        catalogId: String = "top",
-        searchQuery: String? = null,
-    ): List<MediaItem> = coroutineScope {
-        addonsSupplier().map { addon ->
-            async(Dispatchers.IO) {
-                runCatching { addon.fetchCatalog(type, catalogId, searchQuery) }.getOrDefault(emptyList())
-            }
-        }.awaitAll().flatten().distinctBy { it.exactId }
-    }
-
-    suspend fun fetchMeta(type: String, id: String): StremioMetaSummaryDto? {
-        for (addon in addonsSupplier()) {
-            val meta = runCatching { addon.fetchMeta(type, id) }.getOrNull()
-            if (meta != null) return meta
-        }
-        return null
-    }
-
-    suspend fun fetchSubtitles(
-        isSeries: Boolean,
-        imdbOrContentId: String,
-        seasonNumber: Int? = null,
-        episodeNumber: Int? = null,
-    ): List<ExternalSubtitleTrack> = coroutineScope {
-        addonsSupplier().map { addon ->
-            async(Dispatchers.IO) {
-                runCatching {
-                    addon.fetchSubtitles(isSeries, imdbOrContentId, seasonNumber, episodeNumber)
-                }.getOrDefault(emptyList())
-            }
-        }.awaitAll().flatten().distinctBy { it.url }
-    }
-
-    override suspend fun resolveStreams(query: StreamQuery): List<StreamCandidate> = withContext(Dispatchers.IO) {
-        val collected = mutableListOf<StreamCandidate>()
-        withTimeoutOrNull(ProviderManager.DEFAULT_OVERALL_TIMEOUT_MS) {
-            val addons = addonsSupplier().filter { it.isConfigured() }
-            if (addons.isEmpty()) return@withTimeoutOrNull
-
-            coroutineScope {
-                val channel = Channel<List<StreamCandidate>>(capacity = addons.size)
-                val jobs = addons.map { addon ->
-                    launch(Dispatchers.IO) {
-                        val items = withTimeoutOrNull(ProviderManager.DEFAULT_PROVIDER_TIMEOUT_MS) {
-                            when (val res = addon.resolveByQuery(query)) {
-                                is PlaybackResolutionResult.Success -> playbackToCandidates(res.playback, addon.providerId)
-                                is PlaybackResolutionResult.Failure -> emptyList()
-                            }
-                        }.orEmpty()
-                        channel.trySend(items)
-                    }
-                }
-                var received = 0
-                var graceDeadlineMs: Long? = null
-                while (received < addons.size) {
-                    val waitMs = graceDeadlineMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
-                    val item = if (waitMs != null) {
-                        withTimeoutOrNull(waitMs) { channel.receive() }
-                    } else {
-                        channel.receive()
-                    }
-                    if (item == null) break
-                    received++
-                    if (item.isNotEmpty()) {
-                        collected += item
-                        if (graceDeadlineMs == null) {
-                            graceDeadlineMs = System.currentTimeMillis() + 350L
-                        }
-                    }
-                }
-                jobs.forEach { it.cancel() }
-                channel.close()
-                coroutineContext.cancelChildren()
-            }
-        }
-
-        ProviderManager.filterAndRankCandidates(collected, query.preferredAudioLanguage)
-    }
-
-    private fun playbackToCandidates(
-        playback: ResolvedPlayback,
-        sourceName: String,
+object StreamCandidateRanker {
+    fun filterAndRankCandidates(
+        candidates: List<StreamCandidate>,
+        preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.HINDI,
     ): List<StreamCandidate> {
-        val out = mutableListOf<StreamCandidate>()
-        val primaryLangs = playback.audioLanguages.ifEmpty {
-            StreamLanguageDetector.detectLanguages(
-                listOfNotNull(playback.title, playback.activeAudioVariantId, sourceName).joinToString(" "),
-            )
-        }
-        out += StreamCandidate(
-            url = playback.streamUrl,
-            quality = playback.availableQualities.firstOrNull { it.streamUrl == playback.streamUrl }?.label ?: "Auto",
-            resolutionHeight = playback.availableQualities.firstOrNull { it.streamUrl == playback.streamUrl }?.resolutionHeight,
-            audioLanguages = primaryLangs,
-            subtitles = playback.externalSubtitles,
-            headers = playback.effectiveHeadersMap(),
-            sourceName = sourceName,
-            isDirectPlayable = true,
-            mimeType = playback.mimeType,
-            standaloneAudioUrl = playback.standaloneAudioUrl,
-            standaloneAudioLanguage = playback.standaloneAudioLanguage,
-            providerId = playback.providerId ?: sourceName,
-        )
-        playback.availableAudioVariants.forEach { variant ->
-            val langs = StreamLanguageDetector.detectLanguages(
-                "${variant.label} ${variant.languageCode.orEmpty()}",
-            )
-            out += StreamCandidate(
-                url = variant.streamUrl,
-                quality = variant.label,
-                resolutionHeight = StreamLanguageDetector.parseResolutionHeight(variant.label),
-                audioLanguages = langs,
-                subtitles = variant.subtitles.ifEmpty { playback.externalSubtitles },
-                headers = variant.effectiveHeadersMap().ifEmpty { playback.effectiveHeadersMap() },
-                sourceName = sourceName,
-                isDirectPlayable = true,
-                mimeType = variant.mimeType,
-                providerId = playback.providerId ?: sourceName,
-            )
-        }
-        playback.availableQualities.forEach { q ->
-            if (out.none { it.url == q.streamUrl }) {
-                out += StreamCandidate(
-                    url = q.streamUrl,
-                    quality = q.label,
-                    resolutionHeight = q.resolutionHeight,
-                    audioLanguages = StreamLanguageDetector.detectLanguages(q.label, primaryLangs),
-                    subtitles = playback.externalSubtitles,
-                    headers = q.effectiveHeadersMap().ifEmpty { playback.effectiveHeadersMap() },
-                    sourceName = sourceName,
-                    isDirectPlayable = true,
-                    mimeType = q.mimeType,
-                    sizeBytes = q.sizeBytes,
-                    providerId = playback.providerId ?: sourceName,
-                )
+        val cleaned = candidates.mapNotNull { candidate ->
+            val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(candidate.url) ?: return@mapNotNull null
+            if (StreamContentFilter.isBlockedAddonHost(safeUrl)) return@mapNotNull null
+            if (StreamContentFilter.hasBlockedStreamMetadata(candidate.sourceName, candidate.quality, null)) {
+                return@mapNotNull null
             }
-        }
-        return out
+            val safeAudioUrl = candidate.standaloneAudioUrl?.let { UrlSecurity.sanitizeHttpsUrlOrNull(it) }
+            candidate.copy(url = safeUrl, standaloneAudioUrl = safeAudioUrl)
+        }.distinctBy { it.url }
+
+        return cleaned.sortedWith(
+            compareByDescending<StreamCandidate> {
+                StreamLanguageDetector.matchesPreference(it, preferredAudioLanguage)
+            }.thenByDescending {
+                if (preferredAudioLanguage == AudioLanguagePreference.HINDI) it.hasHindiAudio else false
+            }.thenByDescending {
+                it.isDirectPlayable
+            }.thenByDescending {
+                it.resolutionHeight ?: StreamLanguageDetector.parseResolutionHeight(it.quality) ?: 0
+            }.thenByDescending {
+                it.mimeType.equals("application/x-mpegURL", ignoreCase = true) ||
+                    it.mimeType.equals("application/dash+xml", ignoreCase = true)
+            },
+        )
     }
 }
 

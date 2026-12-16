@@ -63,6 +63,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import com.example.R
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -1214,6 +1216,15 @@ private fun PlayerSettingsServerPage(
                     onClick = { onSelectServer(server.id, server.displayName) },
                 )
             }
+        } else if (state.availableServers.isEmpty()) {
+            Text(
+                text = stringResource(R.string.player_no_servers_available),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .padding(vertical = 8.dp)
+                    .testTag("player_settings_no_servers_empty"),
+            )
         } else {
             state.availableServers.forEachIndexed { idx, serverId ->
                 val cleanName = "Server ${idx + 1}"

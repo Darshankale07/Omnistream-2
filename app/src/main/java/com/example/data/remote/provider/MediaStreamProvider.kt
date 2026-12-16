@@ -77,6 +77,30 @@ interface MediaStreamProvider {
         episodeNumber: Int,
     ): PlaybackResolutionResult
 
+    suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
+        if (query.source.isEpisodic) {
+            val ep = query.episodeNumber ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+            val parsed = if (query.seasonNumber == null && !query.episodeId.isNullOrBlank()) {
+                StreamQuery.parseSeasonAndEpisodeFromId(query.episodeId, fallbackEpisode = ep)
+            } else {
+                (query.seasonNumber ?: 1).coerceAtLeast(1) to ep
+            }
+            if (parsed.second <= 0) {
+                return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+            }
+            return resolveEpisodeByExactId(
+                exactId = query.exactId,
+                source = query.source,
+                seasonNumber = parsed.first,
+                episodeNumber = parsed.second,
+            )
+        }
+        return resolveMovieByExactId(
+            exactId = query.exactId,
+            source = query.source,
+        )
+    }
+
     suspend fun resolveMovieByExactId(
         exactId: String,
         source: MediaSource = MediaSource.TMDB_MOVIE,
@@ -128,6 +152,37 @@ class HttpMediaStreamProvider(
         seasonNumber = seasonNumber,
         episodeNumber = episodeNumber,
     )
+
+    override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
+        val targetId = if (query.source == MediaSource.ANIME) {
+            query.effectiveImdbId ?: query.effectiveTmdbId
+                ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+        } else {
+            query.exactId.trim()
+        }
+        return if (query.source.isEpisodic) {
+            val ep = query.episodeNumber ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+            val parsed = if (query.seasonNumber == null && !query.episodeId.isNullOrBlank()) {
+                StreamQuery.parseSeasonAndEpisodeFromId(query.episodeId, fallbackEpisode = ep)
+            } else {
+                (query.seasonNumber ?: 1).coerceAtLeast(1) to ep
+            }
+            if (parsed.second <= 0) {
+                return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+            }
+            resolveEpisodeByExactId(
+                exactId = targetId,
+                source = query.source,
+                seasonNumber = parsed.first,
+                episodeNumber = parsed.second,
+            )
+        } else {
+            resolveMovieByExactId(
+                exactId = targetId,
+                source = query.source,
+            )
+        }
+    }
 
     override suspend fun resolveMovieByExactId(
         exactId: String,

@@ -818,31 +818,10 @@ fun OttSwitchServerBottomSheet(
         } else {
             val fallbackIds = (availableServers + listOfNotNull(activeProviderId)).distinct()
             if (fallbackIds.isEmpty()) {
-                listOf(
-                    ServerStatusItem(
-                        id = "server_auto_1",
-                        displayName = "Server 1 • Auto",
-                        health = ServerHealthBadge.AVAILABLE,
-                    ),
-                    ServerStatusItem(
-                        id = "server_hd_2",
-                        displayName = "Server 2 • HD Mirror",
-                        health = ServerHealthBadge.AVAILABLE,
-                    ),
-                    ServerStatusItem(
-                        id = "server_backup_3",
-                        displayName = "Server 3 • Backup",
-                        health = ServerHealthBadge.AVAILABLE,
-                    ),
-                )
+                emptyList()
             } else {
                 fallbackIds.mapIndexed { idx, id ->
-                    val label = when (idx) {
-                        0 -> "Server 1 • Auto"
-                        1 -> "Server 2 • HD Mirror"
-                        2 -> "Server 3 • Backup"
-                        else -> "Server ${idx + 1} • Backup"
-                    }
+                    val label = "Server ${idx + 1}"
                     val isSelected = id.equals(activeProviderId, ignoreCase = true)
                     ServerStatusItem(
                         id = id,
@@ -916,6 +895,16 @@ fun OttSwitchServerBottomSheet(
 
             // Clean server list with Active / Available / Busy status indicators
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (resolvedList.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.player_no_servers_available),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(vertical = 12.dp)
+                            .testTag("player_no_servers_empty"),
+                    )
+                }
                 resolvedList.forEach { server ->
                     val isSelected = server.isActive || server.health == ServerHealthBadge.ACTIVE
                     val isThisConnecting = connectingServerName != null &&

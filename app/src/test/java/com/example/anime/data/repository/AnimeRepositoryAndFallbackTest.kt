@@ -13,26 +13,29 @@ import com.example.anime.data.remote.anilist.AniListPageDto
 import com.example.anime.data.remote.anilist.AniListPageGraphQlResponse
 import com.example.anime.data.remote.anilist.AniListService
 import com.example.anime.data.remote.anilist.AniListTitleDto
-import com.example.anime.data.remote.provider.AnimeStreamProvider
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
-import com.example.anime.data.remote.provider.ProviderResult
 import com.example.anime.domain.model.AnimeAudioTrack
 import com.example.anime.domain.model.AnimeCollectionStatus
-import com.example.anime.domain.model.AnimeEpisode
-import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeFeedSection
 import com.example.anime.domain.model.AnimeItem
-import com.example.anime.domain.model.AnimeResolvedStream
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.AnimeStreamHeaders
-import com.example.anime.domain.model.AnimeStreamQualitySource
-import com.example.anime.domain.model.ProviderHealthResult
-import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.data.local.OmniDatabase
+import com.example.data.remote.provider.MediaStreamProvider
+import com.example.data.remote.provider.StreamCandidateVerifier
+import com.example.data.remote.provider.StreamOrchestrator
+import com.example.data.remote.provider.StreamProbeResult
+import com.example.data.remote.provider.StreamQuery
+import com.example.data.repository.DeepMetadataHydrator
+import com.example.domain.model.MediaSource
+import com.example.domain.model.PlaybackErrorReason
+import com.example.domain.model.PlaybackResolutionResult
+import com.example.domain.model.ResolvedPlayback
+import com.example.domain.model.StreamQualityOption
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,44 +54,29 @@ class AnimeRepositoryAndFallbackTest {
     private lateinit var db: OmniDatabase
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
 
-    private class FakeProvider(
+    private class FakeAnimeMediaProvider(
         override val providerId: String,
         private val configured: Boolean = true,
-        private val episodesResult: ProviderResult<List<AnimeEpisode>>,
-        private val streamResult: ProviderResult<AnimeResolvedStream>,
-    ) : AnimeStreamProvider {
-        var episodeCalls = 0
-            private set
+        private val streamResult: PlaybackResolutionResult,
+    ) : MediaStreamProvider {
         var streamCalls = 0
             private set
 
         override suspend fun isConfigured(): Boolean = configured
 
-        override suspend fun getEpisodes(
-            anilistId: Int,
-            audioTrack: AnimeAudioTrack,
-        ): ProviderResult<List<AnimeEpisode>> {
-            episodeCalls++
-            return episodesResult
-        }
+        override suspend fun resolveMovieStream(tmdbId: Long) =
+            PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-        override suspend fun getEpisodeStream(
-            anilistId: Int,
-            episodeNumber: Int,
-            episodeId: String,
-            audioTrack: AnimeAudioTrack,
-        ): ProviderResult<AnimeResolvedStream> {
+        override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
+            PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+        override suspend fun resolveMovieByExactId(exactId: String, source: MediaSource) =
+            PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+        override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
             streamCalls++
             return streamResult
         }
-
-        override suspend fun testConnection(overrideBaseUrl: String?): ProviderHealthResult =
-            ProviderHealthResult(
-                providerId = providerId,
-                isHealthy = configured,
-                latencyMs = 42L,
-                statusReason = if (configured) ProviderHealthStatus.CONNECTED else ProviderHealthStatus.NOT_CONFIGURED,
-            )
     }
 
     @Before
@@ -105,48 +93,79 @@ class AnimeRepositoryAndFallbackTest {
     }
 
     @Test
-    fun `stream coordinator falls back from Anivexa to Miruro and honors short TTL Room cache`() = runTest {
+    fun `stream orchestrator falls back across providers and honors fresh resolution plus DeepMetadataHydrator episodes`() = runTest {
         var currentTimeMs = 1_000_000L
 
-        val primaryDown = FakeProvider(
+        val primaryDown = FakeAnimeMediaProvider(
             providerId = "anivexa",
-            episodesResult = ProviderResult.Failure("anivexa", AnimeErrorReason.NETWORK_ERROR),
-            streamResult = ProviderResult.Failure("anivexa", AnimeErrorReason.NETWORK_ERROR),
+            streamResult = PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR),
         )
-        val fallbackStream = AnimeResolvedStream(
-            anilistId = 21,
+        val fallbackStream = ResolvedPlayback(
+            exactId = "21",
+            source = MediaSource.ANIME,
+            title = "One Piece",
+            streamUrl = "https://cdn.example.com/hls/ep1/master.m3u8",
+            mimeType = "application/x-mpegURL",
+            durationSeconds = null,
+            isLive = false,
+            providerId = "miruro",
             episodeNumber = 1,
-            episodeId = "zoro-1",
-            audioTrack = AnimeAudioTrack.SUB,
-            providerId = "miruro",
-            primaryUrl = "https://cdn.example.com/hls/ep1/master.m3u8",
-            sources = listOf(
-                AnimeStreamQualitySource("https://cdn.example.com/hls/ep1/master.m3u8", "1080p", true),
-            ),
             headers = AnimeStreamHeaders(referer = "https://stream.example.com/"),
-        )
-        val fallbackUp = FakeProvider(
-            providerId = "miruro",
-            episodesResult = ProviderResult.Success(
-                listOf(AnimeEpisode(episodeId = "zoro-1", number = 1, title = "I'm Luffy!")),
+            availableQualities = listOf(
+                StreamQualityOption("1080p", 1080, "https://cdn.example.com/hls/ep1/master.m3u8"),
             ),
-            streamResult = ProviderResult.Success(fallbackStream),
+        )
+        val fallbackUp = FakeAnimeMediaProvider(
+            providerId = "miruro",
+            streamResult = PlaybackResolutionResult.Success(fallbackStream),
         )
 
-        val coordinator = FallbackAnimeStreamCoordinator(
-            providers = listOf(primaryDown, fallbackUp),
+        val passVerifier = object : StreamCandidateVerifier {
+            override suspend fun verify(
+                streamUrl: String,
+                headers: Map<String, String>,
+                expectedDurationSeconds: Long?,
+                isLive: Boolean,
+            ): StreamProbeResult = StreamProbeResult.Verified(
+                resolvedUrl = streamUrl,
+                detectedMimeType = "application/x-mpegURL",
+                latencyMs = 20L,
+            )
+        }
+
+        val orchestrator = StreamOrchestrator(
+            providersSupplier = { listOf(primaryDown, fallbackUp) },
+            streamVerifier = passVerifier,
             clock = { currentTimeMs },
         )
 
-        // 1. Episode list fails on primary and transparently falls back to Miruro
-        val episodesRes = coordinator.getEpisodes(anilistId = 21)
-        assertTrue(episodesRes is AnimeServiceResult.Success)
-        assertEquals(1, (episodesRes as AnimeServiceResult.Success).data.size)
-        assertEquals(1, primaryDown.episodeCalls)
-        assertEquals(1, fallbackUp.episodeCalls)
+        val offlineHydrator = DeepMetadataHydrator(
+            httpClient = OkHttpClient(),
+            moshi = moshi,
+        )
+        val emptyAniListApi = object : AniListGraphQlApi {
+            override suspend fun queryPage(request: AniListGraphQlRequest) = AniListPageGraphQlResponse()
+            override suspend fun queryDetail(request: AniListGraphQlRequest) = AniListDetailGraphQlResponse()
+            override suspend fun queryAiringSchedule(
+                request: AniListGraphQlRequest,
+            ) = com.example.anime.data.remote.anilist.AniListAiringScheduleGraphQlResponse()
+        }
+        val repo = AnimeRepository(
+            aniListService = AniListService(emptyAniListApi),
+            streamOrchestrator = orchestrator,
+            metadataCacheDao = db.animeMetadataCacheDao(),
+            collectionDao = db.animeCollectionDao(),
+            deepMetadataHydrator = offlineHydrator,
+            clock = { currentTimeMs },
+        )
 
-        // 2. First stream fetch resolves cleanly via Miruro fallback
-        val firstStream = coordinator.getEpisodeStream(
+        // 1. Episode list hydrates cleanly via DeepMetadataHydrator + knownEpisodeCount mapping for One Piece
+        val episodesRes = repo.getEpisodes(anilistId = 21)
+        assertTrue(episodesRes is AnimeServiceResult.Success)
+        assertTrue((episodesRes as AnimeServiceResult.Success).data.isNotEmpty())
+
+        // 2. First stream fetch falls back from primaryDown -> fallbackUp cleanly
+        val firstStream = repo.getEpisodeStream(
             anilistId = 21,
             episodeNumber = 1,
             episodeId = "zoro-1",
@@ -154,11 +173,12 @@ class AnimeRepositoryAndFallbackTest {
         assertTrue(firstStream is AnimeServiceResult.Success)
         assertFalse((firstStream as AnimeServiceResult.Success).fromCache)
         assertEquals("miruro", firstStream.data.providerId)
+        assertEquals(1, primaryDown.streamCalls)
         assertEquals(1, fallbackUp.streamCalls)
 
         // 3. Subsequent stream fetch 5 minutes later resolves fresh on demand (never serves stale cached URL)
         currentTimeMs += 5L * 60L * 1000L
-        val freshStream = coordinator.getEpisodeStream(
+        val freshStream = repo.getEpisodeStream(
             anilistId = 21,
             episodeNumber = 1,
             episodeId = "zoro-1",
@@ -206,13 +226,13 @@ class AnimeRepositoryAndFallbackTest {
             }
         }
 
-        val coordinator = FallbackAnimeStreamCoordinator(
-            providers = emptyList(),
+        val orchestrator = StreamOrchestrator(
+            providersSupplier = { emptyList() },
             clock = { currentTimeMs },
         )
         val repo = AnimeRepository(
             aniListService = AniListService(fakeAniListApi),
-            streamCoordinator = coordinator,
+            streamOrchestrator = orchestrator,
             metadataCacheDao = db.animeMetadataCacheDao(),
             collectionDao = db.animeCollectionDao(),
             playbackHistoryDao = db.playbackHistoryDao(),

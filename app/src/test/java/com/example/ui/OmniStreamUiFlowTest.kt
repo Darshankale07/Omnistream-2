@@ -22,8 +22,8 @@ import com.example.anime.data.remote.anilist.AniListGraphQlApi
 import com.example.anime.data.remote.anilist.AniListGraphQlRequest
 import com.example.anime.data.remote.anilist.AniListPageGraphQlResponse
 import com.example.anime.data.remote.anilist.AniListService
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
 import com.example.anime.data.repository.AnimeRepository
+import com.example.data.remote.provider.StreamOrchestrator
 import com.example.core.SecureSettingsStore
 import com.example.data.local.OmniDatabase
 import com.example.data.remote.MissingTmdbKeyException
@@ -385,8 +385,8 @@ class OmniStreamUiFlowTest {
         )
         val animeRepository = AnimeRepository(
             aniListService = AniListService(fakeAniListApi),
-            streamCoordinator = FallbackAnimeStreamCoordinator(
-                providers = emptyList(),
+            streamOrchestrator = StreamOrchestrator(
+                providersSupplier = { emptyList() },
             ),
             metadataCacheDao = database.animeMetadataCacheDao(),
             collectionDao = database.animeCollectionDao(),

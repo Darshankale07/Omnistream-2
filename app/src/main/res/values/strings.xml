@@ -532,4 +532,5 @@
     <string name="pip_action_play">Play</string>
     <string name="pip_action_pause">Pause</string>
     <string name="pip_action_forward_10s">Forward 10s</string>
+    <string name="player_no_servers_available">No active streaming servers available.</string>
 </resources>

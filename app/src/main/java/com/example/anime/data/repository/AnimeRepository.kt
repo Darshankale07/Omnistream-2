@@ -6,8 +6,9 @@ import com.example.anime.data.local.entity.AnimeCollectionEntity
 import com.example.anime.data.local.entity.AnimeDetailCacheEntity
 import com.example.anime.data.local.entity.AnimeFeedCacheEntity
 import com.example.anime.data.remote.anilist.AniListService
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
+import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.anime.domain.model.AnimeAudioTrack
+import com.example.anime.domain.model.AnimeAudioVariant
 import com.example.anime.domain.model.AnimeCollectionEntry
 import com.example.anime.domain.model.AnimeCollectionStatus
 import com.example.anime.domain.model.AnimeEpisode
@@ -18,18 +19,24 @@ import com.example.anime.domain.model.AnimeResolvedStream
 import com.example.anime.domain.model.AnimeSearchFilter
 import com.example.anime.domain.model.AnimeSeasonLink
 import com.example.anime.domain.model.AnimeServiceResult
-import com.example.anime.domain.model.ProviderHealthResult
+import com.example.anime.domain.model.AnimeStreamQualitySource
+import com.example.anime.domain.model.AnimeSubtitleTrack
+import com.example.anime.domain.model.AnimeVerifiedBackupStream
 import java.util.concurrent.ConcurrentHashMap
 import com.example.data.local.dao.EpisodeProgressDao
 import com.example.data.local.dao.PlaybackHistoryDao
 import com.example.data.local.entity.EpisodeProgressEntity
 import com.example.data.local.entity.PlaybackHistoryEntity
+import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.repository.AnimeThemePreview
 import com.example.data.repository.DeepMetadataHydrator
 import com.example.data.repository.HydratedAnimeSeasons
+import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.MediaItem
 import com.example.domain.model.MediaSource
+import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackProgressCtaHelper
+import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.model.TvEpisodeProgress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -40,11 +47,11 @@ import kotlinx.coroutines.withContext
 /**
  * Single entry point for Anime discovery, detail metadata, episode/HLS resolution, and User Collection.
  * - Long TTL (6h) for AniList metadata to respect rate limits and keep load times instant.
- * - Fresh stream URLs resolved on demand by FallbackAnimeStreamCoordinator (never persisted to disk).
+ * - Fresh stream URLs resolved on demand by unified [StreamOrchestrator] (never persisted to disk).
  */
 class AnimeRepository(
     private val aniListService: AniListService,
-    private val streamCoordinator: FallbackAnimeStreamCoordinator,
+    private val streamOrchestrator: StreamOrchestrator,
     private val metadataCacheDao: AnimeMetadataCacheDao,
     private val collectionDao: AnimeCollectionDao,
     private val deepMetadataHydrator: DeepMetadataHydrator? = null,
@@ -217,19 +224,49 @@ class AnimeRepository(
         audioTrack: AnimeAudioTrack = AnimeAudioTrack.SUB,
         malId: Int? = null,
         title: String? = null,
-    ): AnimeServiceResult<List<AnimeEpisode>> {
+    ): AnimeServiceResult<List<AnimeEpisode>> = withContext(Dispatchers.IO) {
+        if (anilistId <= 0) {
+            return@withContext AnimeServiceResult.Failure(AnimeErrorReason.NOT_FOUND)
+        }
+        val cachedDetail = runCatching { metadataCacheDao.getDetail(anilistId) }.getOrNull()
+        val mapping = AnimeIdMappingRepository.findByAnilistId(anilistId)
+            ?: malId?.let { AnimeIdMappingRepository.findByMalId(it) }
+        val resolvedMalId = malId?.takeIf { it > 0 } ?: mapping?.malId?.takeIf { it > 0 }
+        val resolvedTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cachedDetail?.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: mapping?.canonicalTitle
+        val resolvedKnownCount = cachedDetail?.episodeCount?.takeIf { it > 0 }
+            ?: detailExtrasCache[anilistId]?.airedEpisodeCount?.takeIf { it > 0 }
+            ?: mapping?.knownEpisodeCount?.takeIf { it > 0 }
+
         val hydrator = deepMetadataHydrator
         if (hydrator != null) {
             val hydrated = hydrator.hydrateAnimeEpisodes(
                 anilistId = anilistId,
-                malId = malId,
-                title = title,
+                malId = resolvedMalId,
+                title = resolvedTitle,
+                knownEpisodeCount = resolvedKnownCount,
             )
             if (hydrated.isNotEmpty()) {
-                return AnimeServiceResult.Success(hydrated, fromCache = false)
+                return@withContext AnimeServiceResult.Success(hydrated, fromCache = false)
             }
+        } else if (resolvedKnownCount != null && resolvedKnownCount > 0) {
+            val fallbackEpisodes = (1..resolvedKnownCount).map { ep ->
+                AnimeEpisode(
+                    episodeId = "$anilistId:1:$ep",
+                    number = ep,
+                    title = "Episode $ep",
+                )
+            }
+            return@withContext AnimeServiceResult.Success(fallbackEpisodes, fromCache = false)
         }
-        return streamCoordinator.getEpisodes(anilistId = anilistId, audioTrack = audioTrack)
+
+        val reason = if (!streamOrchestrator.hasConfiguredProvider()) {
+            AnimeErrorReason.PROVIDER_NOT_CONFIGURED
+        } else {
+            AnimeErrorReason.NOT_FOUND
+        }
+        AnimeServiceResult.Failure(reason)
     }
 
     suspend fun getAnimeThemePreviews(anilistId: Int): List<AnimeThemePreview> =
@@ -238,10 +275,10 @@ class AnimeRepository(
     suspend fun getServerStatuses(
         activeProviderId: String? = null,
     ): List<com.example.data.remote.provider.ServerStatusItem> =
-        streamCoordinator.getServerStatuses(activeProviderId = activeProviderId)
+        streamOrchestrator.getServerStatuses(activeProviderId = activeProviderId)
 
     fun resetServerCircuit(providerId: String) {
-        streamCoordinator.resetServerCircuit(providerId)
+        streamOrchestrator.resetCircuit(providerId)
     }
 
     suspend fun getEpisodeStream(
@@ -252,29 +289,148 @@ class AnimeRepository(
         forceRefresh: Boolean = false,
         preferredProviderId: String? = null,
         excludeProviderIds: Set<String> = emptySet(),
-    ): AnimeServiceResult<AnimeResolvedStream> =
-        streamCoordinator.getEpisodeStream(
-            anilistId = anilistId,
-            episodeNumber = episodeNumber,
-            episodeId = episodeId,
-            audioTrack = audioTrack,
-            forceRefresh = forceRefresh,
-            preferredProviderId = preferredProviderId,
-            excludeProviderIds = excludeProviderIds,
-        )
+    ): AnimeServiceResult<AnimeResolvedStream> = withContext(Dispatchers.IO) {
+        if (anilistId <= 0 || episodeNumber <= 0) {
+            return@withContext AnimeServiceResult.Failure(AnimeErrorReason.NOT_FOUND)
+        }
+        val cachedDetail = runCatching { metadataCacheDao.getDetail(anilistId) }.getOrNull()
+        val mapping = AnimeIdMappingRepository.findByAnilistId(anilistId)
+        val resolvedTitle = cachedDetail?.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: mapping?.canonicalTitle
+        val preferredAudio = when (audioTrack) {
+            AnimeAudioTrack.HINDI -> AudioLanguagePreference.HINDI
+            AnimeAudioTrack.DUB -> AudioLanguagePreference.ENGLISH
+            AnimeAudioTrack.SUB -> AudioLanguagePreference.JAPANESE
+        }
 
-    fun recordPlaybackFailure(providerId: String?, httpStatus: Int? = null) {
-        streamCoordinator.recordPlaybackFailure(providerId = providerId, httpStatus = httpStatus)
+        when (
+            val res = streamOrchestrator.resolveStream(
+                source = MediaSource.ANIME,
+                exactId = anilistId.toString(),
+                seasonNumber = null,
+                episodeNumber = episodeNumber,
+                preferredAudioLanguage = preferredAudio,
+                preferredProviderId = preferredProviderId,
+                excludeProviderIds = excludeProviderIds,
+                forceRefresh = forceRefresh,
+                title = resolvedTitle,
+                episodeId = episodeId,
+                imdbId = mapping?.imdbId,
+                tmdbId = mapping?.tmdbId?.toString(),
+                anilistId = anilistId,
+                malId = mapping?.malId?.takeIf { it > 0 },
+                kitsuId = mapping?.kitsuId,
+            )
+        ) {
+            is PlaybackResolutionResult.Success -> {
+                val pb = res.playback
+                val sources = pb.availableQualities.map { q ->
+                    AnimeStreamQualitySource(
+                        url = q.streamUrl,
+                        quality = q.label,
+                        isM3u8 = q.mimeType.contains("mpegurl", ignoreCase = true) ||
+                            q.streamUrl.contains(".m3u8", ignoreCase = true),
+                    )
+                }.ifEmpty {
+                    listOf(
+                        AnimeStreamQualitySource(
+                            url = pb.streamUrl,
+                            quality = "Auto",
+                            isM3u8 = pb.mimeType.contains("mpegurl", ignoreCase = true) ||
+                                pb.streamUrl.contains(".m3u8", ignoreCase = true),
+                        ),
+                    )
+                }
+                val subtitles = pb.externalSubtitles.map { sub ->
+                    AnimeSubtitleTrack(
+                        url = sub.url,
+                        lang = sub.language ?: "en",
+                        label = sub.label,
+                        mimeType = sub.mimeType,
+                    )
+                }
+                val resolved = AnimeResolvedStream(
+                    anilistId = anilistId,
+                    episodeNumber = episodeNumber,
+                    episodeId = episodeId.ifBlank { "${pb.providerId ?: "stream"}:$anilistId:$episodeNumber" },
+                    audioTrack = audioTrack,
+                    providerId = pb.providerId ?: "stream_orchestrator",
+                    primaryUrl = pb.streamUrl,
+                    sources = sources,
+                    headers = pb.headers,
+                    subtitles = subtitles,
+                    requestHeaders = pb.effectiveHeadersMap(),
+                    availableServers = pb.availableServers,
+                    availableAudioVariants = pb.availableAudioVariants.map { v ->
+                        val mappedTrack = when (AudioLanguagePreference.fromCodeOrDefault(v.languageCode)) {
+                            AudioLanguagePreference.HINDI -> AnimeAudioTrack.HINDI
+                            AudioLanguagePreference.ENGLISH -> AnimeAudioTrack.DUB
+                            AudioLanguagePreference.JAPANESE -> AnimeAudioTrack.SUB
+                            else -> if (
+                                v.label.contains("Hindi", ignoreCase = true) ||
+                                v.languageCode.equals("hin", ignoreCase = true)
+                            ) {
+                                AnimeAudioTrack.HINDI
+                            } else if (v.label.contains("dub", ignoreCase = true)) {
+                                AnimeAudioTrack.DUB
+                            } else {
+                                AnimeAudioTrack.SUB
+                            }
+                        }
+                        AnimeAudioVariant(
+                            id = v.id,
+                            label = v.label,
+                            languageCode = v.languageCode,
+                            audioTrack = mappedTrack,
+                            streamUrl = v.streamUrl,
+                            headers = v.headers,
+                            requestHeaders = v.effectiveHeadersMap(),
+                        )
+                    },
+                    standaloneAudioUrl = pb.standaloneAudioUrl,
+                    audioLanguages = pb.audioLanguages,
+                    verifiedBackups = pb.verifiedBackups.map { b ->
+                        AnimeVerifiedBackupStream(
+                            streamUrl = b.streamUrl,
+                            providerId = b.providerId ?: pb.providerId ?: "stream_orchestrator",
+                            quality = b.label,
+                            isM3u8 = b.mimeType.contains("mpegurl", ignoreCase = true) ||
+                                b.streamUrl.contains(".m3u8", ignoreCase = true),
+                            headers = b.headers,
+                            subtitles = b.subtitles.map { sub ->
+                                AnimeSubtitleTrack(
+                                    url = sub.url,
+                                    lang = sub.language ?: "en",
+                                    label = sub.label,
+                                    mimeType = sub.mimeType,
+                                )
+                            },
+                            latencyMs = b.latencyMs,
+                            standaloneAudioUrl = b.standaloneAudioUrl,
+                            standaloneAudioLanguage = b.standaloneAudioLanguage,
+                            audioLanguages = b.audioLanguages,
+                        )
+                    },
+                )
+                AnimeServiceResult.Success(resolved, fromCache = false)
+            }
+
+            is PlaybackResolutionResult.Failure -> {
+                val mappedReason = when (res.reason) {
+                    PlaybackErrorReason.ANTI_BOT_OR_BLOCKED -> AnimeErrorReason.RATE_LIMITED
+                    PlaybackErrorReason.NETWORK_ERROR -> AnimeErrorReason.NETWORK_ERROR
+                    PlaybackErrorReason.PROVIDER_UNCONFIGURED -> AnimeErrorReason.PROVIDER_NOT_CONFIGURED
+                    PlaybackErrorReason.ID_MISMATCH -> AnimeErrorReason.NOT_FOUND
+                    else -> AnimeErrorReason.NO_PLAYABLE_STREAM
+                }
+                AnimeServiceResult.Failure(mappedReason)
+            }
+        }
     }
 
-    suspend fun testProviderConnection(
-        providerId: String,
-        overrideBaseUrl: String? = null,
-    ): ProviderHealthResult =
-        streamCoordinator.testProviderConnection(
-            providerId = providerId,
-            overrideBaseUrl = overrideBaseUrl,
-        )
+    fun recordPlaybackFailure(providerId: String?, httpStatus: Int? = null) {
+        streamOrchestrator.recordPlaybackFailure(providerId = providerId, httpStatus = httpStatus)
+    }
 
     // --- User Anime Collection ---
 
@@ -456,7 +612,7 @@ class AnimeRepository(
     suspend fun clearCaches() = withContext(Dispatchers.IO) {
         metadataCacheDao.clearAllFeeds()
         metadataCacheDao.clearAllDetails()
-        streamCoordinator.clearInMemoryHealthState()
+        streamOrchestrator.clearInMemoryHealthState()
     }
 
     private fun AnimeItem.toFeedCacheEntity(

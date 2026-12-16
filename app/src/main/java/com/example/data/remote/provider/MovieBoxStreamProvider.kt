@@ -160,6 +160,39 @@ class MovieBoxStreamProvider(
         episodeNumber = episodeNumber,
     )
 
+    override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
+        val targetId = if (query.source == MediaSource.ANIME) {
+            query.effectiveImdbId ?: query.effectiveTmdbId
+                ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+        } else {
+            query.exactId.trim()
+        }
+        return if (query.source.isEpisodic) {
+            val ep = query.episodeNumber ?: return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+            val parsed = if (query.seasonNumber == null && !query.episodeId.isNullOrBlank()) {
+                StreamQuery.parseSeasonAndEpisodeFromId(query.episodeId, fallbackEpisode = ep)
+            } else {
+                (query.seasonNumber ?: 1).coerceAtLeast(1) to ep
+            }
+            if (parsed.second <= 0) {
+                return PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+            }
+            resolveBySubjectId(
+                subjectId = targetId,
+                source = query.source,
+                seasonNumber = parsed.first,
+                episodeNumber = parsed.second,
+            )
+        } else {
+            resolveBySubjectId(
+                subjectId = targetId,
+                source = query.source,
+                seasonNumber = 0,
+                episodeNumber = 0,
+            )
+        }
+    }
+
     override suspend fun resolveMovieByExactId(
         exactId: String,
         source: MediaSource,
@@ -255,8 +288,8 @@ class MovieBoxStreamProvider(
             ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.PROVIDER_UNCONFIGURED)
 
         val encodedId = URLEncoder.encode(cleanId, "UTF-8").replace("+", "%20")
-        val se = if (source.isSeries) seasonNumber.coerceAtLeast(1) else 0
-        val ep = if (source.isSeries) episodeNumber.coerceAtLeast(1) else 0
+        val se = if (source.isEpisodic) seasonNumber.coerceAtLeast(1) else 0
+        val ep = if (source.isEpisodic) episodeNumber.coerceAtLeast(1) else 0
         val streamEndpoint = "$baseUrl/api/stream/$encodedId?se=$se&ep=$ep"
 
         val response = try {
@@ -383,8 +416,8 @@ class MovieBoxStreamProvider(
                 externalSubtitles = allSubtitles,
                 headers = primaryHeaders,
                 providerId = providerId,
-                seasonNumber = if (source.isSeries) se else null,
-                episodeNumber = if (source.isSeries) ep else null,
+                seasonNumber = if (source.isEpisodic) se else null,
+                episodeNumber = if (source.isEpisodic) ep else null,
                 fromCache = false,
                 availableAudioVariants = audioVariants,
                 activeAudioVariantId = audioVariants.firstOrNull()?.id,

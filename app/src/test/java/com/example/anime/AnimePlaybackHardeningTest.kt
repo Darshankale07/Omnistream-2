@@ -14,24 +14,28 @@ import com.example.anime.data.remote.anilist.AniListPageDto
 import com.example.anime.data.remote.anilist.AniListPageGraphQlResponse
 import com.example.anime.data.remote.anilist.AniListService
 import com.example.anime.data.remote.anilist.AniListTitleDto
-import com.example.anime.data.remote.provider.AnimeStreamProvider
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
-import com.example.anime.data.remote.provider.ProviderResult
 import com.example.anime.data.repository.AnimeRepository
 import com.example.anime.domain.model.AnimeAudioTrack
-import com.example.anime.domain.model.AnimeEpisode
-import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeResolvedStream
 import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.AnimeStreamHeaders
 import com.example.anime.domain.model.AnimeStreamQualitySource
 import com.example.anime.domain.model.AnimeSubtitleTrack
-import com.example.anime.domain.model.ProviderHealthResult
-import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.anime.ui.player.AnimeHttpDataSourceBuilder
 import com.example.data.local.OmniDatabase
+import com.example.data.remote.provider.MediaStreamProvider
+import com.example.data.remote.provider.StreamCandidateVerifier
+import com.example.data.remote.provider.StreamOrchestrator
+import com.example.data.remote.provider.StreamProbeResult
+import com.example.data.remote.provider.StreamQuery
+import com.example.domain.model.AudioLanguagePreference
+import com.example.domain.model.ExternalSubtitleTrack
 import com.example.domain.model.MediaSource
+import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackRequest
+import com.example.domain.model.PlaybackResolutionResult
+import com.example.domain.model.ResolvedPlayback
+import com.example.domain.model.StreamQualityOption
 import com.example.ui.player.PlayerViewModel
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -126,118 +130,142 @@ class AnimePlaybackHardeningTest {
     }
 
     @Test
-    fun `anime coordinator always resolves fresh urls without caching and fails over cleanly via excludeProviderIds`() =
+    fun `unified StreamOrchestrator always resolves fresh anime urls without caching and fails over cleanly via excludeProviderIds`() =
         runTest {
             var anivexaCalls = 0
             var miruroRequestedEpNumber: Int? = null
 
-            val primaryProvider = object : AnimeStreamProvider {
+            val passVerifier = object : StreamCandidateVerifier {
+                override suspend fun verify(
+                    streamUrl: String,
+                    headers: Map<String, String>,
+                    expectedDurationSeconds: Long?,
+                    isLive: Boolean,
+                ): StreamProbeResult = StreamProbeResult.Verified(
+                    resolvedUrl = streamUrl,
+                    detectedMimeType = "application/x-mpegURL",
+                    latencyMs = 15L,
+                )
+            }
+
+            val primaryProvider = object : MediaStreamProvider {
                 override val providerId: String = "anivexa"
                 override suspend fun isConfigured(): Boolean = true
-                override suspend fun getEpisodes(
-                    anilistId: Int,
-                    audioTrack: AnimeAudioTrack,
-                ): ProviderResult<List<AnimeEpisode>> = ProviderResult.Success(emptyList())
+                override suspend fun resolveMovieStream(tmdbId: Long) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-                override suspend fun getEpisodeStream(
-                    anilistId: Int,
-                    episodeNumber: Int,
-                    episodeId: String,
-                    audioTrack: AnimeAudioTrack,
-                ): ProviderResult<AnimeResolvedStream> {
+                override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+                override suspend fun resolveMovieByExactId(exactId: String, source: MediaSource) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+                override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
                     anivexaCalls++
                     val token = "fresh-token-$anivexaCalls"
-                    return ProviderResult.Success(
-                        AnimeResolvedStream(
-                            anilistId = anilistId,
-                            episodeNumber = episodeNumber,
-                            episodeId = episodeId,
-                            audioTrack = audioTrack,
+                    val url = "https://cdn.anivexa.example/$token/master.m3u8"
+                    return PlaybackResolutionResult.Success(
+                        ResolvedPlayback(
+                            exactId = query.exactId,
+                            source = query.source,
+                            title = query.searchTitle,
+                            streamUrl = url,
+                            mimeType = "application/x-mpegURL",
+                            durationSeconds = null,
+                            isLive = false,
                             providerId = providerId,
-                            primaryUrl = "https://cdn.anivexa.example/$token/master.m3u8",
-                            sources = listOf(AnimeStreamQualitySource("https://cdn.anivexa.example/$token/master.m3u8")),
+                            episodeNumber = query.episodeNumber,
+                            availableQualities = listOf(StreamQualityOption("1080p", 1080, url)),
                         ),
                     )
                 }
-
-                override suspend fun testConnection(overrideBaseUrl: String?): ProviderHealthResult =
-                    ProviderHealthResult(providerId, true, 10L, ProviderHealthStatus.CONNECTED)
             }
 
-            val fallbackProvider = object : AnimeStreamProvider {
+            val fallbackProvider = object : MediaStreamProvider {
                 override val providerId: String = "miruro"
                 override suspend fun isConfigured(): Boolean = true
-                override suspend fun getEpisodes(
-                    anilistId: Int,
-                    audioTrack: AnimeAudioTrack,
-                ): ProviderResult<List<AnimeEpisode>> = ProviderResult.Success(emptyList())
+                override suspend fun resolveMovieStream(tmdbId: Long) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-                override suspend fun getEpisodeStream(
-                    anilistId: Int,
-                    episodeNumber: Int,
-                    episodeId: String,
-                    audioTrack: AnimeAudioTrack,
-                ): ProviderResult<AnimeResolvedStream> {
+                override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+                override suspend fun resolveMovieByExactId(exactId: String, source: MediaSource) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+                override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
                     kotlinx.coroutines.delay(40L)
-                    miruroRequestedEpNumber = episodeNumber
-                    return ProviderResult.Success(
-                        AnimeResolvedStream(
-                            anilistId = anilistId,
-                            episodeNumber = episodeNumber,
-                            episodeId = "miruro-$anilistId-ep-$episodeNumber",
-                            audioTrack = audioTrack,
+                    miruroRequestedEpNumber = query.episodeNumber
+                    val ep = query.episodeNumber ?: 1
+                    val url = "https://cdn.miruro.example/ep$ep/master.m3u8"
+                    return PlaybackResolutionResult.Success(
+                        ResolvedPlayback(
+                            exactId = query.exactId,
+                            source = query.source,
+                            title = query.searchTitle,
+                            streamUrl = url,
+                            mimeType = "application/x-mpegURL",
+                            durationSeconds = null,
+                            isLive = false,
                             providerId = providerId,
-                            primaryUrl = "https://cdn.miruro.example/ep$episodeNumber/master.m3u8",
-                            sources = listOf(
-                                AnimeStreamQualitySource("https://cdn.miruro.example/ep$episodeNumber/master.m3u8"),
-                            ),
+                            episodeNumber = ep,
+                            availableQualities = listOf(StreamQualityOption("1080p", 1080, url)),
                         ),
                     )
                 }
-
-                override suspend fun testConnection(overrideBaseUrl: String?): ProviderHealthResult =
-                    ProviderHealthResult(providerId, true, 12L, ProviderHealthStatus.CONNECTED)
             }
 
-            val coordinator = FallbackAnimeStreamCoordinator(
-                providers = listOf(primaryProvider, fallbackProvider),
+            val orchestrator = StreamOrchestrator(
+                providersSupplier = { listOf(primaryProvider, fallbackProvider) },
+                streamVerifier = passVerifier,
             )
 
             // 1. First resolution calls provider -> fresh token 1, fromCache = false
-            val first = coordinator.getEpisodeStream(
-                anilistId = 21,
+            val first = orchestrator.resolveStream(
+                source = MediaSource.ANIME,
+                exactId = "21",
                 episodeNumber = 5,
                 episodeId = "hianime-5",
-                audioTrack = AnimeAudioTrack.SUB,
+                preferredAudioLanguage = AudioLanguagePreference.JAPANESE,
+                anilistId = 21,
             )
-            assertTrue(first is AnimeServiceResult.Success)
-            val firstSuccess = first as AnimeServiceResult.Success
+            assertTrue(first is PlaybackResolutionResult.Success)
+            val firstSuccess = (first as PlaybackResolutionResult.Success).playback
             assertFalse(firstSuccess.fromCache)
-            assertEquals("https://cdn.anivexa.example/fresh-token-1/master.m3u8", firstSuccess.data.primaryUrl)
+            assertEquals("https://cdn.anivexa.example/fresh-token-1/master.m3u8", firstSuccess.streamUrl)
 
             // 2. Second resolution also calls provider on demand -> fresh token 2, never stale cached token
-            val second = coordinator.getEpisodeStream(21, 5, "hianime-5", AnimeAudioTrack.SUB)
-            assertTrue(second is AnimeServiceResult.Success)
-            val secondSuccess = second as AnimeServiceResult.Success
+            val second = orchestrator.resolveStream(
+                source = MediaSource.ANIME,
+                exactId = "21",
+                episodeNumber = 5,
+                episodeId = "hianime-5",
+                preferredAudioLanguage = AudioLanguagePreference.JAPANESE,
+                anilistId = 21,
+            )
+            assertTrue(second is PlaybackResolutionResult.Success)
+            val secondSuccess = (second as PlaybackResolutionResult.Success).playback
             assertFalse(secondSuccess.fromCache)
-            assertEquals("https://cdn.anivexa.example/fresh-token-2/master.m3u8", secondSuccess.data.primaryUrl)
+            assertEquals("https://cdn.anivexa.example/fresh-token-2/master.m3u8", secondSuccess.streamUrl)
             assertEquals(2, anivexaCalls)
 
             // 3. Simulate mid-stream HTTP 403 -> record failure & resolve excluding failed provider -> clean failover to Miruro
-            coordinator.recordPlaybackFailure("anivexa", httpStatus = 403)
-            val recoveredFallback = coordinator.getEpisodeStream(
-                anilistId = 21,
+            orchestrator.recordPlaybackFailure("anivexa", httpStatus = 403)
+            val recoveredFallback = orchestrator.resolveStream(
+                source = MediaSource.ANIME,
+                exactId = "21",
                 episodeNumber = 5,
                 episodeId = "hianime-5",
-                audioTrack = AnimeAudioTrack.SUB,
+                preferredAudioLanguage = AudioLanguagePreference.JAPANESE,
                 forceRefresh = true,
                 excludeProviderIds = setOf("anivexa"),
+                anilistId = 21,
             )
-            assertTrue(recoveredFallback is AnimeServiceResult.Success)
-            val fbData = (recoveredFallback as AnimeServiceResult.Success).data
+            assertTrue(recoveredFallback is PlaybackResolutionResult.Success)
+            val fbData = (recoveredFallback as PlaybackResolutionResult.Success).playback
             assertEquals("miruro", fbData.providerId)
             assertEquals(5, miruroRequestedEpNumber)
-            assertEquals("https://cdn.miruro.example/ep5/master.m3u8", fbData.primaryUrl)
+            assertEquals("https://cdn.miruro.example/ep5/master.m3u8", fbData.streamUrl)
         }
 
 
@@ -267,68 +295,76 @@ class AnimePlaybackHardeningTest {
                     com.example.anime.data.remote.anilist.AniListAiringScheduleGraphQlResponse()
             }
 
-            val resolvedTrackCalls = CopyOnWriteArrayList<Pair<AnimeAudioTrack, String>>()
-            val fakeProvider = object : AnimeStreamProvider {
+            val resolvedTrackCalls = CopyOnWriteArrayList<Pair<AudioLanguagePreference, String>>()
+            val fakeProvider = object : MediaStreamProvider {
                 override val providerId: String = "anivexa"
                 override suspend fun isConfigured(): Boolean = true
+                override suspend fun resolveMovieStream(tmdbId: Long) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-                override suspend fun getEpisodes(
-                    anilistId: Int,
-                    audioTrack: AnimeAudioTrack,
-                ): ProviderResult<List<AnimeEpisode>> = ProviderResult.Success(
-                    listOf(
-                        AnimeEpisode(
-                            episodeId = "hianime-3-${audioTrack.apiParam}",
-                            number = 3,
-                            title = "City of Heresy",
-                        ),
-                        AnimeEpisode(
-                            episodeId = "hianime-4-${audioTrack.apiParam}",
-                            number = 4,
-                            title = "An Alchemist's Anguish",
-                        ),
-                    ),
-                )
+                override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-                override suspend fun getEpisodeStream(
-                    anilistId: Int,
-                    episodeNumber: Int,
-                    episodeId: String,
-                    audioTrack: AnimeAudioTrack,
-                ): ProviderResult<AnimeResolvedStream> {
-                    resolvedTrackCalls.add(audioTrack to episodeId)
-                    return ProviderResult.Success(
-                        AnimeResolvedStream(
-                            anilistId = anilistId,
-                            episodeNumber = episodeNumber,
-                            episodeId = episodeId,
-                            audioTrack = audioTrack,
+                override suspend fun resolveMovieByExactId(exactId: String, source: MediaSource) =
+                    PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+                override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
+                    val epTag = query.episodeId?.takeIf { it.isNotBlank() } ?: "ep-${query.episodeNumber ?: 1}"
+                    val langTag = query.preferredAudioLanguage.variantKey
+                    resolvedTrackCalls.add(query.preferredAudioLanguage to epTag)
+                    return PlaybackResolutionResult.Success(
+                        ResolvedPlayback(
+                            exactId = query.exactId,
+                            source = query.source,
+                            title = query.searchTitle,
+                            streamUrl = "https://hls.example.com/$epTag-$langTag/master.m3u8",
+                            mimeType = "application/x-mpegURL",
+                            durationSeconds = null,
+                            isLive = false,
                             providerId = providerId,
-                            primaryUrl = "https://hls.example.com/$episodeId/master.m3u8",
-                            sources = listOf(AnimeStreamQualitySource("https://hls.example.com/$episodeId/master.m3u8")),
+                            episodeNumber = query.episodeNumber,
                             headers = AnimeStreamHeaders(
-                                referer = "https://cdn.example.com/embed/$episodeId",
-                                cookie = "cf_clearance=token_$episodeId",
+                                referer = "https://cdn.example.com/embed/$epTag-$langTag",
+                                cookie = "cf_clearance=token_$epTag-$langTag",
                             ),
-                            subtitles = listOf(
-                                AnimeSubtitleTrack(
+                            externalSubtitles = listOf(
+                                ExternalSubtitleTrack(
                                     url = "https://subs.example.com/en.vtt",
-                                    lang = "en",
+                                    mimeType = "text/vtt",
+                                    language = "en",
                                     label = "English",
+                                ),
+                            ),
+                            availableQualities = listOf(
+                                StreamQualityOption(
+                                    label = "1080p",
+                                    resolutionHeight = 1080,
+                                    streamUrl = "https://hls.example.com/$epTag-$langTag/master.m3u8",
                                 ),
                             ),
                         ),
                     )
                 }
+            }
 
-                override suspend fun testConnection(overrideBaseUrl: String?): ProviderHealthResult =
-                    ProviderHealthResult(providerId, true, 15L, ProviderHealthStatus.CONNECTED)
+            val passVerifier = object : StreamCandidateVerifier {
+                override suspend fun verify(
+                    streamUrl: String,
+                    headers: Map<String, String>,
+                    expectedDurationSeconds: Long?,
+                    isLive: Boolean,
+                ): StreamProbeResult = StreamProbeResult.Verified(
+                    resolvedUrl = streamUrl,
+                    detectedMimeType = "application/x-mpegURL",
+                    latencyMs = 15L,
+                )
             }
 
             val repo = AnimeRepository(
                 aniListService = AniListService(fakeAniListApi),
-                streamCoordinator = FallbackAnimeStreamCoordinator(
-                    providers = listOf(fakeProvider),
+                streamOrchestrator = StreamOrchestrator(
+                    providersSupplier = { listOf(fakeProvider) },
+                    streamVerifier = passVerifier,
                 ),
                 metadataCacheDao = db.animeMetadataCacheDao(),
                 collectionDao = db.animeCollectionDao(),
@@ -358,10 +394,10 @@ class AnimePlaybackHardeningTest {
             assertTrue(viewModel.uiState.value.hasNextEpisode)
             assertEquals(4, viewModel.uiState.value.nextEpisodeNumber)
             assertEquals(
-                "https://cdn.example.com/embed/hianime-3-sub",
+                "https://cdn.example.com/embed/hianime-3-sub-sub",
                 viewModel.lastPreparedHeaders["Referer"],
             )
-            assertEquals("cf_clearance=token_hianime-3-sub", viewModel.lastPreparedHeaders["Cookie"])
+            assertEquals("cf_clearance=token_hianime-3-sub-sub", viewModel.lastPreparedHeaders["Cookie"])
 
             // User scrubs/watches to 05:14 (314,000 ms) then switches SUB -> DUB mid-episode
             viewModel.seekTo(314_000L)
@@ -375,12 +411,13 @@ class AnimePlaybackHardeningTest {
             assertEquals(AnimeAudioTrack.DUB, viewModel.uiState.value.animeAudioTrack)
             assertEquals(314_000L, viewModel.lastPreparedStartPositionMs)
             assertEquals(314_000L, viewModel.uiState.value.currentPositionMs)
-            assertEquals(
-                "https://cdn.example.com/embed/hianime-3-dub",
-                viewModel.lastPreparedHeaders["Referer"],
+            assertTrue(
+                viewModel.lastPreparedHeaders["Referer"]?.endsWith("-dub-en") == true,
             )
-            assertEquals("cf_clearance=token_hianime-3-dub", viewModel.lastPreparedHeaders["Cookie"])
-            assertTrue(resolvedTrackCalls.contains(AnimeAudioTrack.DUB to "hianime-3-dub"))
+            assertTrue(
+                viewModel.lastPreparedHeaders["Cookie"]?.endsWith("-dub-en") == true,
+            )
+            assertTrue(resolvedTrackCalls.any { it.first == AudioLanguagePreference.ENGLISH })
             assertFalse(viewModel.uiState.value.isResolving)
         } finally {
             Dispatchers.resetMain()

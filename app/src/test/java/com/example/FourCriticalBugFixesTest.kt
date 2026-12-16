@@ -3,16 +3,9 @@ package com.example
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.anime.data.remote.provider.AnimeStreamProvider
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
-import com.example.anime.data.remote.provider.ProviderResult
 import com.example.anime.domain.model.AnimeAudioTrack
-import com.example.anime.domain.model.AnimeErrorReason
 import com.example.anime.domain.model.AnimeResolvedStream
-import com.example.anime.domain.model.AnimeServiceResult
 import com.example.anime.domain.model.AnimeStreamQualitySource
-import com.example.anime.domain.model.ProviderHealthResult
-import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.data.download.OfflineDownloadRepository
 import com.example.data.local.OmniDatabase
 import com.example.data.remote.api.TmdbApi
@@ -29,8 +22,10 @@ import com.example.data.remote.provider.ProviderStreamResolutionRow
 import com.example.data.remote.provider.StreamCandidateVerifier
 import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.remote.provider.StreamProbeResult
+import com.example.data.remote.provider.StreamQuery
 import com.example.data.remote.provider.StreamResolutionDiagnosticReport
 import com.example.data.repository.DeepMetadataHydrator
+import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackResolutionResult
@@ -219,62 +214,60 @@ class FourCriticalBugFixesTest {
     }
 
     @Test
-    fun `FallbackAnimeStreamCoordinator returns first verified anime stream immediately without waiting on hung mirror`() = runBlocking {
+    fun `StreamOrchestrator returns first verified anime stream immediately without waiting on hung mirror`() = runBlocking {
         val slowCancelled = AtomicBoolean(false)
 
-        val fastAnimeProvider = object : AnimeStreamProvider {
+        val fastAnimeProvider = object : MediaStreamProvider {
             override val providerId: String = "fast_anime"
             override suspend fun isConfigured(): Boolean = true
-            override suspend fun getEpisodes(anilistId: Int, audioTrack: AnimeAudioTrack) =
-                ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
+            override suspend fun resolveMovieStream(tmdbId: Long) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-            override suspend fun getEpisodeStream(
-                anilistId: Int,
-                episodeNumber: Int,
-                episodeId: String,
-                audioTrack: AnimeAudioTrack,
-            ): ProviderResult<AnimeResolvedStream> {
+            override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+            override suspend fun resolveMovieByExactId(exactId: String, source: MediaSource) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+            override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
                 delay(30)
-                return ProviderResult.Success(
-                    AnimeResolvedStream(
-                        anilistId = anilistId,
-                        episodeNumber = episodeNumber,
-                        episodeId = episodeId,
-                        audioTrack = audioTrack,
+                return PlaybackResolutionResult.Success(
+                    ResolvedPlayback(
+                        exactId = query.exactId,
+                        source = query.source,
+                        title = "One Piece",
+                        streamUrl = "https://cdn.fastanime.example/ep1/master.m3u8",
+                        mimeType = "application/x-mpegURL",
+                        durationSeconds = null,
+                        isLive = false,
                         providerId = providerId,
-                        primaryUrl = "https://cdn.fastanime.example/ep1/master.m3u8",
-                        sources = listOf(AnimeStreamQualitySource("https://cdn.fastanime.example/ep1/master.m3u8", "1080p", true)),
+                        episodeNumber = query.episodeNumber,
                     ),
                 )
             }
-
-            override suspend fun testConnection(overrideBaseUrl: String?) =
-                ProviderHealthResult(providerId, true, 20L, ProviderHealthStatus.CONNECTED)
         }
 
-        val hungAnimeProvider = object : AnimeStreamProvider {
+        val hungAnimeProvider = object : MediaStreamProvider {
             override val providerId: String = "hung_anime"
             override suspend fun isConfigured(): Boolean = true
-            override suspend fun getEpisodes(anilistId: Int, audioTrack: AnimeAudioTrack) =
-                ProviderResult.Failure(providerId, AnimeErrorReason.NOT_FOUND)
+            override suspend fun resolveMovieStream(tmdbId: Long) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-            override suspend fun getEpisodeStream(
-                anilistId: Int,
-                episodeNumber: Int,
-                episodeId: String,
-                audioTrack: AnimeAudioTrack,
-            ): ProviderResult<AnimeResolvedStream> {
+            override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+            override suspend fun resolveMovieByExactId(exactId: String, source: MediaSource) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+            override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
                 try {
                     delay(20_000L)
                 } catch (ce: CancellationException) {
                     slowCancelled.set(true)
                     throw ce
                 }
-                return ProviderResult.Failure(providerId, AnimeErrorReason.NO_PLAYABLE_STREAM)
+                return PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
             }
-
-            override suspend fun testConnection(overrideBaseUrl: String?) =
-                ProviderHealthResult(providerId, false, 0L, ProviderHealthStatus.UNREACHABLE)
         }
 
         val verifier = object : StreamCandidateVerifier {
@@ -290,7 +283,7 @@ class FourCriticalBugFixesTest {
             )
         }
 
-        val coordinator = FallbackAnimeStreamCoordinator(
+        val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(hungAnimeProvider, fastAnimeProvider) },
             streamVerifier = verifier,
             perProviderTimeoutMs = 2_000L,
@@ -298,16 +291,18 @@ class FourCriticalBugFixesTest {
         )
 
         val startedMs = System.currentTimeMillis()
-        val res = coordinator.getEpisodeStream(
-            anilistId = 21,
+        val res = orchestrator.resolveStream(
+            source = MediaSource.ANIME,
+            exactId = "21",
             episodeNumber = 1,
             episodeId = "tt0388629:1:1",
-            audioTrack = AnimeAudioTrack.SUB,
+            preferredAudioLanguage = AudioLanguagePreference.JAPANESE,
             forceRefresh = true,
+            anilistId = 21,
         )
         val elapsedMs = System.currentTimeMillis() - startedMs
 
-        assertTrue("Expected fast anime stream success", res is AnimeServiceResult.Success<*>)
+        assertTrue("Expected fast anime stream success", res is PlaybackResolutionResult.Success)
         assertTrue("Must return quickly without waiting for hung mirror (elapsed=${elapsedMs}ms)", elapsedMs < 1_800L)
         assertTrue("Hung mirror must be cancelled", slowCancelled.get())
     }

@@ -6,20 +6,18 @@ import coil.annotation.ExperimentalCoilApi
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.anime.data.remote.anilist.AniListService
+import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.anime.data.remote.config.RemoteProviderConfigRepository
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
 import com.example.anime.data.repository.AnimeRepository
-import com.example.anime.domain.model.AnimeAudioTrack
-import com.example.anime.domain.model.AnimeServiceResult
 import com.example.data.download.DownloadMediaType
 import com.example.data.download.DownloadTrackInspector
 import com.example.data.download.OfflineDownloadRepository
 import com.example.data.download.OmniDownloadEngine
 import com.example.data.download.RefreshedDownloadStream
+import com.example.data.local.LocalVideoScanner
 import com.example.data.local.OmniDatabase
 import com.example.data.local.entity.OfflineDownloadEntity
 import com.example.data.remote.NetworkModule
-import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.data.remote.enrichment.EnrichmentProxyClient
 import com.example.data.remote.provider.DebridUnrestrictor
 import com.example.data.remote.provider.HttpMediaStreamProvider
@@ -28,17 +26,13 @@ import com.example.data.remote.provider.MirrorHealthScorer
 import com.example.data.remote.provider.MovieBoxStreamProvider
 import com.example.data.remote.provider.ProviderCircuitBreaker
 import com.example.data.remote.provider.ProviderHealthDiagnosticsService
-import com.example.data.remote.provider.ProviderManager
 import com.example.data.remote.provider.StreamOrchestrator
-import com.example.data.remote.provider.StremioAddonEngine
 import com.example.data.remote.provider.StremioAddonProvider
-import com.example.data.remote.provider.StremioAnimeStreamProviderAdapter
 import com.example.data.remote.provider.jsplugin.JsPluginEngine
 import com.example.data.remote.provider.jsplugin.JsPluginRepository
 import com.example.data.remote.subtitles.OnlineSubtitleSearchRepository
 import com.example.data.remote.subtitles.OpenSubtitlesV3Client
 import com.example.data.remote.subtitles.SkipSegmentsRepository
-import com.example.data.local.LocalVideoScanner
 import com.example.data.repository.AiringScheduleRepository
 import com.example.data.repository.CatalogRepository
 import com.example.data.repository.CinemetaRepository
@@ -49,7 +43,7 @@ import com.example.data.repository.MediaRatingsRepository
 import com.example.data.repository.ProgressiveSearchEngine
 import com.example.data.repository.RecommendationRepository
 import com.example.data.repository.RepoResult
-import com.example.domain.model.ExternalSubtitleTrack
+import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.resolver.PlaybackResolver
@@ -166,36 +160,34 @@ class AppContainer(context: Context) {
         tokenProvider = { service -> settingsStore.getDebridToken(service) },
     )
 
+    private fun createStremioAddonProvider(
+        providerId: String,
+        manifestUrl: String,
+    ): StremioAddonProvider = StremioAddonProvider(
+        httpClient = networkModule.mediaHttpClient,
+        moshi = networkModule.moshi,
+        manifestUrlProvider = { manifestUrl },
+        providerId = providerId,
+        debridUnrestrictor = debridUnrestrictor,
+        animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
+    )
+
     suspend fun getStremioAddonProviders(): List<StremioAddonProvider> =
         remoteProviderConfigRepository.getStreamCapableStremioAddonEndpoints().map { ep ->
-            StremioAddonProvider(
-                httpClient = networkModule.mediaHttpClient,
-                moshi = networkModule.moshi,
-                manifestUrlProvider = { ep.baseUrl },
-                providerId = ep.id,
-                debridUnrestrictor = debridUnrestrictor,
-                animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
-            )
+            createStremioAddonProvider(providerId = ep.id, manifestUrl = ep.baseUrl)
         }
 
     val streamProbeVerifier: HttpStreamProbeVerifier = HttpStreamProbeVerifier(
         baseHttpClient = networkModule.mediaHttpClient,
     )
 
-    val stremioAddonEngine: StremioAddonEngine = StremioAddonEngine(
-        addonsSupplier = { getStremioAddonProviders() },
-    )
-
-    val providerManager: ProviderManager = ProviderManager(
-        providersSupplier = {
-            listOf(
-                jsPluginEngine,
-                stremioAddonEngine,
-            )
-        },
-    )
-
-    private suspend fun lookupTitleForExtractor(exactId: String, source: com.example.domain.model.MediaSource): String? {
+    private suspend fun lookupTitleForExtractor(exactId: String, source: MediaSource): String? {
+        if (source == MediaSource.ANIME) {
+            exactId.trim().toIntOrNull()?.let { anilistId ->
+                database.animeMetadataCacheDao().getDetail(anilistId)?.title?.takeIf { it.isNotBlank() }?.let { return it }
+                AnimeIdMappingRepository.findByAnilistId(anilistId)?.canonicalTitle?.takeIf { it.isNotBlank() }?.let { return it }
+            }
+        }
         database.catalogCacheDao().findByMediaKey("${source.name}:$exactId")?.title?.takeIf { it.isNotBlank() }?.let { return it }
         if (exactId.startsWith("tt", ignoreCase = true)) {
             val details = runCatching {
@@ -209,24 +201,19 @@ class AppContainer(context: Context) {
         return null
     }
 
-    private suspend fun lookupAnimeTitleForExtractor(anilistId: Int): String? {
-        database.animeMetadataCacheDao().getDetail(anilistId)?.title?.takeIf { it.isNotBlank() }?.let { return it }
-        return AnimeIdMappingRepository.findByAnilistId(anilistId)?.canonicalTitle
-    }
-
     private suspend fun lookupTmdbIdForPlugin(
         exactId: String,
-        source: com.example.domain.model.MediaSource,
+        source: MediaSource,
     ): String? {
         val clean = exactId.trim().removePrefix("tmdb:")
-        if (source != com.example.domain.model.MediaSource.ANIME && clean.isNotEmpty() && clean.all(Char::isDigit)) {
+        if (source != MediaSource.ANIME && clean.isNotEmpty() && clean.all(Char::isDigit)) {
             return clean
         }
         if (clean.startsWith("tt", ignoreCase = true)) {
             AnimeIdMappingRepository.findByImdbId(clean)?.tmdbId?.toString()?.let { return it }
             cinemetaRepository.resolveTmdbIdForImdb(
                 imdbId = clean,
-                isSeries = source.isSeries || source == com.example.domain.model.MediaSource.ANIME,
+                isSeries = source.isSeries || source == MediaSource.ANIME,
             )?.let { return it }
         }
         clean.toIntOrNull()?.let { numeric ->
@@ -238,43 +225,46 @@ class AppContainer(context: Context) {
     val streamOrchestrator: StreamOrchestrator = StreamOrchestrator(
         providersSupplier = {
             val endpoints = remoteProviderConfigRepository.getMovieTvProviderEndpoints()
+            val stremioAddons = getStremioAddonProviders()
+            val seenIds = mutableSetOf<String>()
             buildList {
-                add(
-                    jsPluginEngine.asMediaStreamProvider(
-                        titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
-                    ),
+                val jsProvider = jsPluginEngine.asMediaStreamProvider(
+                    titleLookup = { id, src -> lookupTitleForExtractor(id, src) },
                 )
+                if (seenIds.add(jsProvider.providerId)) {
+                    add(jsProvider)
+                }
                 endpoints.forEach { ep ->
-                    add(
-                        when {
-                            ep.type.equals("moviebox", ignoreCase = true) -> {
-                                MovieBoxStreamProvider(
-                                    httpClient = networkModule.mediaHttpClient,
-                                    moshi = networkModule.moshi,
-                                    baseUrlProvider = { ep.baseUrl },
-                                    providerId = ep.id,
-                                )
-                            }
-                            ep.type.equals("stremio", ignoreCase = true) -> {
-                                StremioAddonProvider(
-                                    httpClient = networkModule.mediaHttpClient,
-                                    moshi = networkModule.moshi,
-                                    manifestUrlProvider = { ep.baseUrl },
-                                    providerId = ep.id,
-                                    debridUnrestrictor = debridUnrestrictor,
-                                    animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
-                                )
-                            }
-                            else -> {
-                                HttpMediaStreamProvider(
-                                    httpClient = networkModule.mediaHttpClient,
-                                    moshi = networkModule.moshi,
-                                    baseUrlProvider = { ep.baseUrl },
-                                    providerId = ep.id,
-                                )
-                            }
-                        },
-                    )
+                    val provider = when {
+                        ep.type.equals("moviebox", ignoreCase = true) -> {
+                            MovieBoxStreamProvider(
+                                httpClient = networkModule.mediaHttpClient,
+                                moshi = networkModule.moshi,
+                                baseUrlProvider = { ep.baseUrl },
+                                providerId = ep.id,
+                            )
+                        }
+                        ep.type.equals("stremio", ignoreCase = true) -> {
+                            stremioAddons.firstOrNull { it.providerId == ep.id }
+                                ?: createStremioAddonProvider(providerId = ep.id, manifestUrl = ep.baseUrl)
+                        }
+                        else -> {
+                            HttpMediaStreamProvider(
+                                httpClient = networkModule.mediaHttpClient,
+                                moshi = networkModule.moshi,
+                                baseUrlProvider = { ep.baseUrl },
+                                providerId = ep.id,
+                            )
+                        }
+                    }
+                    if (seenIds.add(provider.providerId)) {
+                        add(provider)
+                    }
+                }
+                stremioAddons.forEach { addon ->
+                    if (seenIds.add(addon.providerId)) {
+                        add(addon)
+                    }
                 }
             }
         },
@@ -384,34 +374,9 @@ class AppContainer(context: Context) {
         episodeProgressDao = database.episodeProgressDao(),
     )
 
-    val animeStreamCoordinator: FallbackAnimeStreamCoordinator = FallbackAnimeStreamCoordinator(
-        providersSupplier = {
-            buildList {
-                // 0. On-device Nuvio-compatible JS scraper plugins (AnimeSalt, AnimeWorld, ToonStream, etc.)
-                add(
-                    jsPluginEngine.asAnimeStreamProvider(
-                        titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
-                    ),
-                )
-                // 1. Active Stremio stream addons (WebStreamr MBG, user addons)
-                //    querying tt{imdb}:{s}:{e}, kitsu:{kitsuId}:{e}, and mal:{malId}:{e} per manifest idPrefixes
-                getStremioAddonProviders().forEach { addon ->
-                    add(
-                        StremioAnimeStreamProviderAdapter(
-                            stremioProvider = addon,
-                            titleByAnilistIdProvider = { id -> lookupAnimeTitleForExtractor(id) },
-                        ),
-                    )
-                }
-            }
-        },
-        circuitBreaker = providerCircuitBreaker,
-        streamVerifier = streamProbeVerifier,
-    )
-
     val animeRepository: AnimeRepository = AnimeRepository(
         aniListService = aniListService,
-        streamCoordinator = animeStreamCoordinator,
+        streamOrchestrator = streamOrchestrator,
         metadataCacheDao = database.animeMetadataCacheDao(),
         collectionDao = database.animeCollectionDao(),
         deepMetadataHydrator = deepMetadataHydrator,
@@ -521,71 +486,20 @@ class AppContainer(context: Context) {
             DownloadMediaType.MOVIE -> MediaSource.CINEMETA_MOVIE
         }
 
-        if (source == MediaSource.ANIME) {
-            val anilistId = entity.mediaId.toIntOrNull() ?: return null
-            val epNum = (entity.episode ?: 1).coerceAtLeast(1)
-            val epId = entity.episodeId?.takeIf { it.isNotBlank() } ?: "ep-$epNum"
-            val audioTrack = if (entity.audioLanguage.contains("dub", ignoreCase = true)) {
-                AnimeAudioTrack.DUB
-            } else {
-                AnimeAudioTrack.SUB
+        val preferredAudio = if (source == MediaSource.ANIME) {
+            when {
+                entity.audioLanguage.contains("hindi", ignoreCase = true) -> AudioLanguagePreference.HINDI
+                entity.audioLanguage.contains("dub", ignoreCase = true) -> AudioLanguagePreference.ENGLISH
+                else -> AudioLanguagePreference.JAPANESE
             }
-            val result = animeRepository.getEpisodeStream(
-                anilistId = anilistId,
-                episodeNumber = epNum,
-                episodeId = epId,
-                audioTrack = audioTrack,
-                forceRefresh = true,
-            )
-            val stream = (result as? AnimeServiceResult.Success)?.data ?: return null
-
-            val matchingAudioVariant = stream.availableAudioVariants.firstOrNull { variant ->
-                variant.label.equals(entity.audioLanguage, ignoreCase = true) ||
-                    (entity.audioLanguage.contains("hindi", ignoreCase = true) &&
-                        (variant.languageCode.equals("hi", ignoreCase = true) ||
-                            variant.label.contains("hindi", ignoreCase = true)))
-            }
-            val cleanRequestedQuality = entity.qualityLabel.replace("(Data Saver)", "", ignoreCase = true).trim()
-            val matchingQualitySource = stream.sources.firstOrNull { src ->
-                src.quality.equals(entity.qualityLabel, ignoreCase = true) ||
-                    src.quality.equals(cleanRequestedQuality, ignoreCase = true) ||
-                    (cleanRequestedQuality.isNotBlank() && src.quality.contains(cleanRequestedQuality, ignoreCase = true))
-            }
-
-            val chosenUrl = matchingAudioVariant?.streamUrl
-                ?: matchingQualitySource?.url
-                ?: stream.primaryUrl
-            val chosenHeaders = matchingAudioVariant?.headers ?: stream.headers
-            val chosenRequestHeaders = if (matchingAudioVariant != null) {
-                matchingAudioVariant.headers.toRequestProperties()
-            } else {
-                stream.requestHeaders.ifEmpty { stream.headers.toRequestProperties() }
-            }
-            val chosenMime = when {
-                chosenUrl.contains(".m3u8", ignoreCase = true) -> "application/x-mpegURL"
-                chosenUrl.contains(".mpd", ignoreCase = true) -> "application/dash+xml"
-                chosenUrl.contains(".mkv", ignoreCase = true) -> "video/x-matroska"
-                else -> "video/mp4"
-            }
-            val subs = stream.subtitles.map { sub ->
-                ExternalSubtitleTrack(
-                    label = sub.label,
-                    url = sub.url,
-                    mimeType = sub.mimeType,
-                    language = sub.lang,
-                )
-            }
-            return RefreshedDownloadStream(
-                streamUrl = chosenUrl,
-                mimeType = chosenMime,
-                headers = chosenHeaders,
-                customHeaders = chosenRequestHeaders,
-                standaloneAudioUrl = if (matchingAudioVariant == null) stream.standaloneAudioUrl else null,
-                subtitles = subs,
-            )
+        } else {
+            AudioLanguagePreference.fromCodeOrDefault(entity.audioLanguage)
         }
 
-        val streamLookupId = if (source.supportsStreamAdapter && !entity.mediaId.startsWith("tt", ignoreCase = true)) {
+        val streamLookupId = if (source != MediaSource.ANIME &&
+            source.supportsStreamAdapter &&
+            !entity.mediaId.startsWith("tt", ignoreCase = true)
+        ) {
             val detailsRes = runCatching { catalogRepository.getDetails(source, entity.mediaId) }.getOrNull()
             (detailsRes as? RepoResult.Success)?.data?.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
                 ?: entity.mediaId
@@ -593,12 +507,21 @@ class AppContainer(context: Context) {
             entity.mediaId
         }
 
+        val episodeNum = if (source == MediaSource.ANIME) {
+            (entity.episode ?: 1).coerceAtLeast(1)
+        } else {
+            entity.episode
+        }
+
         val res = playbackResolver.resolve(
             source = source,
             exactId = streamLookupId,
             seasonNumber = entity.season,
-            episodeNumber = entity.episode,
+            episodeNumber = episodeNum,
             forceRefresh = true,
+            preferredAudioLanguage = preferredAudio,
+            title = entity.title,
+            episodeId = entity.episodeId,
         )
         val playback = (res as? PlaybackResolutionResult.Success)?.playback ?: return null
 

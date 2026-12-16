@@ -589,7 +589,6 @@ class SettingsViewModel(
             container.settingsStore.saveTmdbProxyBaseUrlOverride(cleanTmdbProxy.ifEmpty { null })
             container.settingsStore.saveEnrichmentProxyBaseUrlOverride(cleanEnrichmentProxy.ifEmpty { null })
             container.settingsStore.saveMoviesAndTvPrimaryUrlOverride(cleanMoviesAndTv.ifEmpty { null })
-            container.animeStreamCoordinator.clearInMemoryHealthState()
             container.streamOrchestrator.clearInMemoryHealthState()
             container.mediaRatingsRepository.clearCaches()
             refreshAdvancedProviderState()
@@ -638,7 +637,6 @@ class SettingsViewModel(
         viewModelScope.launch {
             container.settingsStore.setJsPluginEnabled(qualifiedPluginId, enabled)
             container.streamOrchestrator.clearInMemoryHealthState()
-            container.animeStreamCoordinator.clearInMemoryHealthState()
             val updatedCatalog = runCatching {
                 container.jsPluginRepository.loadCatalog(forceRefresh = false)
             }.getOrNull()
@@ -671,7 +669,6 @@ class SettingsViewModel(
                 container.jsPluginRepository.loadCatalog(forceRefresh = true)
             }.getOrNull()
             container.streamOrchestrator.clearInMemoryHealthState()
-            container.animeStreamCoordinator.clearInMemoryHealthState()
             providerHealthFlow.update { current ->
                 current.copy(
                     isAddingJsPluginRepo = false,
@@ -696,7 +693,6 @@ class SettingsViewModel(
                 container.jsPluginRepository.loadCatalog(forceRefresh = true)
             }.getOrNull()
             container.streamOrchestrator.clearInMemoryHealthState()
-            container.animeStreamCoordinator.clearInMemoryHealthState()
             providerHealthFlow.update { current ->
                 current.copy(
                     jsPluginRepos = catalog?.repositories ?: current.jsPluginRepos,
@@ -790,7 +786,6 @@ class SettingsViewModel(
                 container.jsPluginRepository.loadCatalog(forceRefresh = true)
             }.getOrNull()
             container.streamOrchestrator.clearInMemoryHealthState()
-            container.animeStreamCoordinator.clearInMemoryHealthState()
             providerHealthFlow.update { current ->
                 current.copy(
                     isRefreshingConfig = false,
@@ -858,7 +853,6 @@ class SettingsViewModel(
             container.settingsStore.resetAllProviderOverrides()
             container.remoteProviderConfigRepository.clearCachedRemoteConfig()
             container.jsPluginRepository.clearCache()
-            container.animeStreamCoordinator.clearInMemoryHealthState()
             container.streamOrchestrator.clearInMemoryHealthState()
             container.mediaRatingsRepository.clearCaches()
             refreshAdvancedProviderState()

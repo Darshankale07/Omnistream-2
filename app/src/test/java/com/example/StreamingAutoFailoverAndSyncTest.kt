@@ -7,16 +7,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.anime.data.remote.provider.AnimeStreamProvider
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
-import com.example.anime.data.remote.provider.ProviderResult
-import com.example.anime.domain.model.AnimeAudioTrack
-import com.example.anime.domain.model.AnimeEpisode
-import com.example.anime.domain.model.AnimeErrorReason
-import com.example.anime.domain.model.AnimeResolvedStream
-import com.example.anime.domain.model.AnimeServiceResult
-import com.example.anime.domain.model.ProviderHealthResult
-import com.example.anime.domain.model.ProviderHealthStatus
 import com.example.core.SecureSettingsStore
 import com.example.data.local.OmniDatabase
 import com.example.data.remote.provider.HttpStreamProbeVerifier
@@ -25,7 +15,9 @@ import com.example.data.remote.provider.StreamCandidateVerifier
 import com.example.data.remote.provider.StreamContentFilter
 import com.example.data.remote.provider.StreamOrchestrator
 import com.example.data.remote.provider.StreamProbeResult
+import com.example.data.remote.provider.StreamQuery
 import com.example.data.remote.provider.StremioAddonProvider
+import com.example.domain.model.AudioLanguagePreference
 import com.example.domain.model.ExternalSubtitleTrack
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackErrorReason
@@ -367,43 +359,43 @@ class StreamingAutoFailoverAndSyncTest {
     }
 
     @Test
-    fun animeCoordinator_enforcesHardOverallTimeout_whenProviderHangs() = runBlocking {
-        val hangingAnimeProvider = object : AnimeStreamProvider {
+    fun streamOrchestrator_enforcesHardOverallTimeout_whenAnimeProviderHangs() = runBlocking {
+        val hangingAnimeProvider = object : MediaStreamProvider {
             override val providerId: String = "anivexa_hang"
             override suspend fun isConfigured(): Boolean = true
-            override suspend fun testConnection(overrideBaseUrl: String?): ProviderHealthResult =
-                ProviderHealthResult(providerId, true, 10L, ProviderHealthStatus.CONNECTED)
+            override suspend fun resolveMovieStream(tmdbId: Long) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-            override suspend fun getEpisodes(anilistId: Int, audioTrack: AnimeAudioTrack): ProviderResult<List<AnimeEpisode>> =
-                ProviderResult.Success(emptyList())
+            override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
 
-            override suspend fun getEpisodeStream(
-                anilistId: Int,
-                episodeNumber: Int,
-                episodeId: String,
-                audioTrack: AnimeAudioTrack,
-            ): ProviderResult<AnimeResolvedStream> {
+            override suspend fun resolveMovieByExactId(exactId: String, source: MediaSource) =
+                PlaybackResolutionResult.Failure(PlaybackErrorReason.WRONG_MEDIATYPE)
+
+            override suspend fun resolveByQuery(query: StreamQuery): PlaybackResolutionResult {
                 delay(10_000L) // simulated silent hang
-                return ProviderResult.Failure(providerId, AnimeErrorReason.NETWORK_ERROR)
+                return PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR)
             }
         }
 
-        val coordinator = FallbackAnimeStreamCoordinator(
-            providers = listOf(hangingAnimeProvider),
+        val orchestrator = StreamOrchestrator(
+            providersSupplier = { listOf(hangingAnimeProvider) },
             perProviderTimeoutMs = 300L,
             overallTimeoutMs = 450L,
         )
 
         val startedAt = System.currentTimeMillis()
-        val result = coordinator.getEpisodeStream(
-            anilistId = 21,
+        val result = orchestrator.resolveStream(
+            source = MediaSource.ANIME,
+            exactId = "21",
             episodeNumber = 1,
             episodeId = "ep-1",
-            audioTrack = AnimeAudioTrack.SUB,
+            preferredAudioLanguage = AudioLanguagePreference.JAPANESE,
+            anilistId = 21,
         )
         val elapsedMs = System.currentTimeMillis() - startedAt
 
-        assertTrue("Hanging anime provider must return clean Failure", result is AnimeServiceResult.Failure)
+        assertTrue("Hanging anime provider must return clean Failure", result is PlaybackResolutionResult.Failure)
         assertTrue("Hard overall timeout must prevent infinite hang (was ${elapsedMs}ms)", elapsedMs < 2_000L)
     }
 

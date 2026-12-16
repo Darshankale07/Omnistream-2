@@ -52,8 +52,6 @@ Lcom/example/anime/data/repository/AnimeRepository;
 HSPLcom/example/anime/data/repository/AnimeRepository;->**(**)**
 Lcom/example/anime/data/remote/anilist/AniListService;
 HSPLcom/example/anime/data/remote/anilist/AniListService;->**(**)**
-Lcom/example/anime/data/remote/provider/FallbackAnimeStreamCoordinator;
-HSPLcom/example/anime/data/remote/provider/FallbackAnimeStreamCoordinator;->**(**)**
 
 # --- Unified Media3 / ExoPlayer & Stream Startup ---
 Lcom/example/anime/ui/player/AnimeHttpDataSourceBuilder;
@@ -70,5 +68,9 @@ Lcom/example/ui/player/SubtitleTimestampShifter;
 HSPLcom/example/ui/player/SubtitleTimestampShifter;->**(**)**
 Lcom/example/data/remote/provider/StremioAddonProvider;
 HSPLcom/example/data/remote/provider/StremioAddonProvider;->**(**)**
+Lcom/example/data/remote/provider/StreamOrchestrator;
+HSPLcom/example/data/remote/provider/StreamOrchestrator;->**(**)**
+Lcom/example/data/remote/provider/StreamRaceHelperKt;
+HSPLcom/example/data/remote/provider/StreamRaceHelperKt;->**(**)**
 Lcom/example/data/remote/subtitles/OpenSubtitlesV3Client;
 HSPLcom/example/data/remote/subtitles/OpenSubtitlesV3Client;->**(**)**

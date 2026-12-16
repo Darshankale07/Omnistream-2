@@ -1,5 +1,6 @@
 package com.example.data.remote.provider
 
+import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.anime.domain.model.AnimeStreamHeaders
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
@@ -13,10 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancelChildren
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -181,7 +179,7 @@ class StreamOrchestrator(
             .distinctBy { it.providerId }
 
         if (configuredProviders.isEmpty()) {
-            return defaultCleanServerMirrors(activeProviderId = activeProviderId)
+            return emptyList()
         }
 
         val rankedProviders = configuredProviders.sortedByDescending { provider ->
@@ -216,13 +214,23 @@ class StreamOrchestrator(
         excludeProviderIds: Set<String> = emptySet(),
         forceRefresh: Boolean = false,
         expectedDurationSeconds: Long? = null,
+        title: String? = null,
+        episodeId: String? = null,
+        imdbId: String? = null,
+        tmdbId: String? = null,
+        anilistId: Int? = null,
+        malId: Int? = null,
+        kitsuId: Int? = null,
     ): PlaybackResolutionResult = withContext(Dispatchers.IO) {
         val cleanId = exactId.trim()
         if (cleanId.isEmpty()) {
             return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
         }
-        val isSeries = source.isSeries
-        if (isSeries && ((seasonNumber ?: 0) <= 0 || (episodeNumber ?: 0) <= 0)) {
+        val isEpisodic = source.isEpisodic
+        if (source.isSeries && ((seasonNumber ?: 0) <= 0 || (episodeNumber ?: 0) <= 0)) {
+            return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
+        }
+        if (source.isAnime && (episodeNumber ?: 0) <= 0) {
             return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
         }
 
@@ -240,6 +248,21 @@ class StreamOrchestrator(
             return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.PROVIDER_UNCONFIGURED)
         }
 
+        val query = buildEnrichedQuery(
+            source = source,
+            cleanId = cleanId,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
+            preferredAudioLanguage = preferredAudioLanguage,
+            title = title,
+            episodeId = episodeId,
+            imdbId = imdbId,
+            tmdbId = tmdbId,
+            anilistId = anilistId,
+            malId = malId,
+            kitsuId = kitsuId,
+        )
+
         val orderedProviders = circuitBreaker.orderCandidates(
             candidates = configuredProviders,
             idSelector = { it.providerId },
@@ -247,7 +270,7 @@ class StreamOrchestrator(
             excludeProviderIds = excludeProviderIds,
         )
 
-        var lastFailure: PlaybackErrorReason = PlaybackErrorReason.NO_PLAYABLE_STREAM
+        val failureReasons = mutableListOf<PlaybackErrorReason>()
 
         val bounded = withTimeoutOrNull(overallTimeoutMs) {
             val remainingProviders = if (preferredProviderId != null) {
@@ -256,12 +279,7 @@ class StreamOrchestrator(
                     when (
                         val chosenOutcome = probeAndVerifyBatchConcurrently(
                             candidates = listOf(chosen),
-                            source = source,
-                            exactId = cleanId,
-                            isSeries = isSeries,
-                            seasonNumber = seasonNumber ?: 0,
-                            episodeNumber = episodeNumber ?: 0,
-                            preferredAudioLanguage = preferredAudioLanguage,
+                            query = query,
                             expectedDurationSeconds = expectedDurationSeconds,
                             nowMs = now,
                             maxHeightCap = activeMaxHeightCap,
@@ -286,7 +304,7 @@ class StreamOrchestrator(
                         }
 
                         is ParallelProbeOutcome.AllFailed -> {
-                            lastFailure = chosenOutcome.lastReason
+                            failureReasons += chosenOutcome.lastReason
                         }
                     }
                     orderedProviders.filterNot { it.providerId == chosen.providerId }
@@ -298,7 +316,7 @@ class StreamOrchestrator(
             }
 
             if (remainingProviders.isEmpty()) {
-                return@withTimeoutOrNull PlaybackResolutionResult.Failure(lastFailure)
+                return@withTimeoutOrNull PlaybackResolutionResult.Failure(prioritizeFailureReason(failureReasons))
             }
 
             // Probe healthy providers concurrently first; only try circuit-tripped cooldown providers
@@ -317,12 +335,7 @@ class StreamOrchestrator(
                 when (
                     val outcome = probeAndVerifyBatchConcurrently(
                         candidates = batch,
-                        source = source,
-                        exactId = cleanId,
-                        isSeries = isSeries,
-                        seasonNumber = seasonNumber ?: 0,
-                        episodeNumber = episodeNumber ?: 0,
-                        preferredAudioLanguage = preferredAudioLanguage,
+                        query = query,
                         expectedDurationSeconds = expectedDurationSeconds,
                         nowMs = now,
                         maxHeightCap = activeMaxHeightCap,
@@ -348,18 +361,75 @@ class StreamOrchestrator(
                     }
 
                     is ParallelProbeOutcome.AllFailed -> {
-                        lastFailure = outcome.lastReason
+                        failureReasons += outcome.lastReason
                     }
                 }
             }
 
-            PlaybackResolutionResult.Failure(lastFailure)
+            PlaybackResolutionResult.Failure(prioritizeFailureReason(failureReasons))
         }
 
         bounded ?: run {
             AppLogger.w("StreamOrchestrator", "Hard ${overallTimeoutMs}ms resolver timeout hit for $cleanId")
             PlaybackResolutionResult.Failure(PlaybackErrorReason.NETWORK_ERROR)
         }
+    }
+
+    private fun buildEnrichedQuery(
+        source: MediaSource,
+        cleanId: String,
+        seasonNumber: Int?,
+        episodeNumber: Int?,
+        preferredAudioLanguage: AudioLanguagePreference,
+        title: String?,
+        episodeId: String?,
+        imdbId: String?,
+        tmdbId: String?,
+        anilistId: Int?,
+        malId: Int?,
+        kitsuId: Int?,
+    ): StreamQuery {
+        val parsedFromEpisodeId = if (source.isEpisodic && seasonNumber == null && !episodeId.isNullOrBlank()) {
+            StreamQuery.parseSeasonAndEpisodeFromId(episodeId, fallbackEpisode = episodeNumber ?: 1)
+        } else {
+            null
+        }
+        val effectiveSeason = seasonNumber ?: parsedFromEpisodeId?.first
+        val effectiveEpisode = if (source.isEpisodic) {
+            episodeNumber ?: parsedFromEpisodeId?.second
+        } else {
+            null
+        }
+        val resolvedAnilistId = anilistId ?: if (source.isAnime) cleanId.toIntOrNull() else null
+        val normalizedImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+            ?: cleanId.takeIf { it.startsWith("tt", ignoreCase = true) }
+        val mapping = when {
+            resolvedAnilistId != null && resolvedAnilistId > 0 ->
+                AnimeIdMappingRepository.findByAnilistId(resolvedAnilistId)
+            source.isAnime && normalizedImdb != null ->
+                AnimeIdMappingRepository.findByImdbId(normalizedImdb)
+            else -> null
+        }
+        val resolvedTmdbId = tmdbId?.trim()?.removePrefix("tmdb:")?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+            ?: mapping?.tmdbId?.toString()
+            ?: cleanId.removePrefix("tmdb:").takeIf {
+                !source.isAnime && it.isNotEmpty() && it.all(Char::isDigit)
+            }
+
+        return StreamQuery(
+            exactId = cleanId,
+            source = source,
+            title = title?.trim()?.takeIf { it.isNotEmpty() } ?: mapping?.canonicalTitle.orEmpty(),
+            imdbId = normalizedImdb ?: mapping?.imdbId,
+            tmdbId = resolvedTmdbId,
+            anilistId = resolvedAnilistId ?: mapping?.anilistId,
+            malId = malId ?: mapping?.malId?.takeIf { it > 0 },
+            kitsuId = kitsuId ?: mapping?.kitsuId,
+            seasonNumber = effectiveSeason,
+            episodeNumber = effectiveEpisode,
+            preferredAudioLanguage = preferredAudioLanguage,
+            episodeId = episodeId,
+        )
     }
 
     private data class VerifiedProviderCandidate(
@@ -382,12 +452,7 @@ class StreamOrchestrator(
 
     private suspend fun probeAndVerifyBatchConcurrently(
         candidates: List<MediaStreamProvider>,
-        source: MediaSource,
-        exactId: String,
-        isSeries: Boolean,
-        seasonNumber: Int,
-        episodeNumber: Int,
-        preferredAudioLanguage: AudioLanguagePreference,
+        query: StreamQuery,
         expectedDurationSeconds: Long?,
         nowMs: Long,
         maxHeightCap: Int? = null,
@@ -397,96 +462,80 @@ class StreamOrchestrator(
         }
 
         val effectiveTimeoutMs = perProviderTimeoutMs.coerceAtLeast(3_000L)
+        val graceMs = (effectiveTimeoutMs / 2L).coerceIn(150L, PROGRESSIVE_WIN_GRACE_MS)
 
-        return coroutineScope {
-            val channel = Channel<Pair<MediaStreamProvider, Pair<VerifiedProviderCandidate?, PlaybackErrorReason>>>(
-                capacity = candidates.size,
-            )
-            val jobs = candidates.map { provider ->
-                launch(Dispatchers.IO) {
-                    val timedOutcome = withTimeoutOrNull(effectiveTimeoutMs) {
-                        invokeAndVerifyProvider(
-                            provider = provider,
-                            source = source,
-                            exactId = exactId,
-                            isSeries = isSeries,
-                            seasonNumber = seasonNumber,
-                            episodeNumber = episodeNumber,
-                            preferredAudioLanguage = preferredAudioLanguage,
-                            expectedDurationSeconds = expectedDurationSeconds,
-                            nowMs = nowMs,
-                        )
-                    }
-                    val result = timedOutcome ?: (
-                        provider to Pair<VerifiedProviderCandidate?, PlaybackErrorReason>(
-                            null,
-                            PlaybackErrorReason.NETWORK_ERROR,
-                        )
-                        )
-                    channel.trySend(result)
-                }
-            }
-
-            val verified = mutableListOf<VerifiedProviderCandidate>()
-            var lastFailure = PlaybackErrorReason.NO_PLAYABLE_STREAM
-            var received = 0
-            var graceDeadlineMs: Long? = null
-
-            while (received < candidates.size) {
-                val waitMs = graceDeadlineMs?.let { (it - System.currentTimeMillis()).coerceAtLeast(1L) }
-                val item = if (waitMs != null) {
-                    withTimeoutOrNull(waitMs) { channel.receive() }
-                } else {
-                    channel.receive()
-                }
-                if (item == null) {
-                    // First verified stream already secured; cancel remaining slow/dead providers immediately
-                    break
-                }
-                received++
-                val (provider, outcome) = item
+        val outcomes = raceWithGraceWindow(
+            items = candidates,
+            perItemTimeoutMs = effectiveTimeoutMs + 100L,
+            overallTimeoutMs = overallTimeoutMs.coerceAtLeast(effectiveTimeoutMs),
+            graceWindowMs = graceMs,
+            hasSuccess = { (_, outcome) -> outcome.first != null },
+            shouldFinishImmediately = { (_, outcome) ->
                 val winner = outcome.first
-                val failureReason = outcome.second
-                if (winner != null) {
-                    circuitBreaker.recordSuccess(provider.providerId, winner.totalLatencyMs)
-                    verified += winner
-                    if (candidates.size == 1) {
-                        break
-                    }
-                    if (graceDeadlineMs == null) {
-                        val graceMs = (effectiveTimeoutMs / 2L).coerceIn(150L, PROGRESSIVE_WIN_GRACE_MS)
-                        graceDeadlineMs = System.currentTimeMillis() + graceMs
-                    }
-                } else {
-                    recordProviderFailure(provider.providerId, failureReason)
-                    lastFailure = failureReason
-                }
-            }
+                winner != null && (
+                    candidates.size == 1 ||
+                        (query.source.isAnime &&
+                            query.preferredAudioLanguage == AudioLanguagePreference.HINDI &&
+                            matchesPreferredAudio(
+                                playback = winner.playback,
+                                providerId = winner.provider.providerId,
+                                preferredAudioLanguage = query.preferredAudioLanguage,
+                                source = query.source,
+                            ) >= 2)
+                    )
+            },
+            worker = { provider ->
+                withTimeoutOrNull(effectiveTimeoutMs) {
+                    invokeAndVerifyProvider(
+                        provider = provider,
+                        query = query,
+                        expectedDurationSeconds = expectedDurationSeconds,
+                        nowMs = nowMs,
+                    )
+                } ?: (
+                    provider to Pair<VerifiedProviderCandidate?, PlaybackErrorReason>(
+                        null,
+                        PlaybackErrorReason.NETWORK_ERROR,
+                    )
+                    )
+            },
+        )
 
-            jobs.forEach { it.cancel() }
-            channel.close()
-            coroutineContext.cancelChildren()
-
-            if (verified.isEmpty()) {
-                ParallelProbeOutcome.AllFailed(lastFailure)
+        val verified = mutableListOf<VerifiedProviderCandidate>()
+        val failureReasons = mutableListOf<PlaybackErrorReason>()
+        outcomes.forEach { (provider, outcome) ->
+            val winner = outcome.first
+            val failureReason = outcome.second
+            if (winner != null) {
+                circuitBreaker.recordSuccess(provider.providerId, winner.totalLatencyMs)
+                verified += winner
             } else {
-                val ranked = rankVerifiedCandidates(
-                    candidates = verified,
-                    preferredAudioLanguage = preferredAudioLanguage,
-                    maxHeightCap = maxHeightCap,
-                )
-                ParallelProbeOutcome.VerifiedPool(ranked)
+                recordProviderFailure(provider.providerId, failureReason)
+                failureReasons += failureReason
             }
+        }
+
+        return if (verified.isEmpty()) {
+            ParallelProbeOutcome.AllFailed(prioritizeFailureReason(failureReasons))
+        } else {
+            val ranked = rankVerifiedCandidates(
+                candidates = verified,
+                preferredAudioLanguage = query.preferredAudioLanguage,
+                source = query.source,
+                maxHeightCap = maxHeightCap,
+            )
+            ParallelProbeOutcome.VerifiedPool(ranked)
         }
     }
 
     private fun rankVerifiedCandidates(
         candidates: List<VerifiedProviderCandidate>,
         preferredAudioLanguage: AudioLanguagePreference,
+        source: MediaSource,
         maxHeightCap: Int?,
     ): List<VerifiedProviderCandidate> = candidates.sortedWith(
         compareByDescending<VerifiedProviderCandidate> {
-            matchesPreferredAudio(it.playback, it.provider.providerId, preferredAudioLanguage)
+            matchesPreferredAudio(it.playback, it.provider.providerId, preferredAudioLanguage, source)
         }.thenByDescending {
             if (it.ewmaScore >= 0.45) 1 else 0
         }.thenByDescending {
@@ -501,6 +550,7 @@ class StreamOrchestrator(
         playback: ResolvedPlayback,
         providerId: String,
         preferredAudioLanguage: AudioLanguagePreference,
+        source: MediaSource = playback.source,
     ): Int {
         if (preferredAudioLanguage == AudioLanguagePreference.AUTO) {
             val dynamicLangs = StreamContentFilter.activePreferredAudioLanguages()
@@ -519,23 +569,39 @@ class StreamOrchestrator(
             }
             return 0
         }
-        if (playback.audioLanguages.any { lang ->
-                preferredAudioLanguage.matchesLanguage(lang) ||
-                    (preferredAudioLanguage == AudioLanguagePreference.HINDI &&
-                        (lang.equals("Hindi", true) || lang.equals("Dual Audio", true) || lang.equals("Multi Audio", true)))
+
+        fun matchesTag(rawTag: String?): Boolean {
+            val tag = rawTag?.trim()?.lowercase().orEmpty()
+            if (tag.isEmpty()) return false
+            if (preferredAudioLanguage.matchesLanguage(tag)) return true
+            if (preferredAudioLanguage == AudioLanguagePreference.HINDI &&
+                (tag == "hindi" || tag == "dual audio" || tag == "multi audio")
+            ) {
+                return true
             }
-        ) {
+            if (source.isAnime) {
+                if (preferredAudioLanguage == AudioLanguagePreference.JAPANESE &&
+                    (tag == "sub" || tag == "subbed")
+                ) {
+                    return true
+                }
+                if (preferredAudioLanguage == AudioLanguagePreference.ENGLISH &&
+                    (tag == "dub" || tag == "dubbed")
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        if (playback.audioLanguages.any(::matchesTag)) {
             return 2
         }
-        if (playback.standaloneAudioLanguage != null &&
-            preferredAudioLanguage.matchesLanguage(playback.standaloneAudioLanguage)
-        ) {
+        if (matchesTag(playback.standaloneAudioLanguage)) {
             return 2
         }
         if (playback.availableAudioVariants.any { v ->
-                preferredAudioLanguage.matchesLanguage(v.languageCode) ||
-                    preferredAudioLanguage.matchesLanguage(v.label) ||
-                    preferredAudioLanguage.matchesLanguage(v.id)
+                matchesTag(v.languageCode) || matchesTag(v.label) || matchesTag(v.id)
             }
         ) {
             return 2
@@ -544,7 +610,8 @@ class StreamOrchestrator(
             val lowerId = providerId.lowercase()
             if (lowerId.contains("hindi") || lowerId.contains("bolly") || lowerId.contains("desi") ||
                 lowerId.contains("vega") || lowerId.contains("hdhub") || lowerId.contains("moviesdrive") ||
-                lowerId.contains("multimovies") || lowerId.contains("india")
+                lowerId.contains("multimovies") || lowerId.contains("india") ||
+                lowerId.contains("animesalt") || lowerId.contains("toonstream")
             ) {
                 return 1
             }
@@ -607,30 +674,13 @@ class StreamOrchestrator(
 
     private suspend fun invokeAndVerifyProvider(
         provider: MediaStreamProvider,
-        source: MediaSource,
-        exactId: String,
-        isSeries: Boolean,
-        seasonNumber: Int,
-        episodeNumber: Int,
-        preferredAudioLanguage: AudioLanguagePreference,
+        query: StreamQuery,
         expectedDurationSeconds: Long?,
         nowMs: Long,
     ): Pair<MediaStreamProvider, Pair<VerifiedProviderCandidate?, PlaybackErrorReason>> {
         val startNano = System.nanoTime()
         val rawResult = try {
-            if (isSeries) {
-                provider.resolveEpisodeByExactId(
-                    exactId = exactId,
-                    source = source,
-                    seasonNumber = seasonNumber,
-                    episodeNumber = episodeNumber,
-                )
-            } else {
-                provider.resolveMovieByExactId(
-                    exactId = exactId,
-                    source = source,
-                )
-            }
+            provider.resolveByQuery(query)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -656,7 +706,7 @@ class StreamOrchestrator(
                 actualDurationSeconds = playback.durationSeconds,
                 expectedDurationSeconds = expectedDurationSeconds,
                 isLive = playback.isLive,
-                isMovie = !isSeries,
+                isMovie = !query.source.isEpisodic,
             )
         ) {
             return provider to (null to PlaybackErrorReason.NO_PLAYABLE_STREAM)
@@ -725,7 +775,7 @@ class StreamOrchestrator(
                 .flatMap { listOfNotNull(it.languageCode, it.label, it.id) }
                 .map { it.trim().lowercase() }
             val allTags = (variantTags + lowerLabel).filter { it.isNotEmpty() }
-            return when (preferredAudioLanguage) {
+            return when (query.preferredAudioLanguage) {
                 AudioLanguagePreference.AUTO -> {
                     val dynamicLangs = StreamContentFilter.activePreferredAudioLanguages()
                     val idx = dynamicLangs.indexOfFirst { pref ->
@@ -735,9 +785,15 @@ class StreamOrchestrator(
                 }
                 else -> {
                     val matched = allTags.any { tag ->
-                        preferredAudioLanguage.matchesLanguage(tag) ||
-                            (preferredAudioLanguage == AudioLanguagePreference.HINDI &&
-                                (tag.contains("hindi") || tag.contains("dual audio") || tag.contains("multi audio")))
+                        query.preferredAudioLanguage.matchesLanguage(tag) ||
+                            (query.preferredAudioLanguage == AudioLanguagePreference.HINDI &&
+                                (tag.contains("hindi") || tag.contains("dual audio") || tag.contains("multi audio"))) ||
+                            (query.source.isAnime &&
+                                query.preferredAudioLanguage == AudioLanguagePreference.JAPANESE &&
+                                (tag == "sub" || tag == "subbed")) ||
+                            (query.source.isAnime &&
+                                query.preferredAudioLanguage == AudioLanguagePreference.ENGLISH &&
+                                (tag == "dub" || tag == "dubbed"))
                     }
                     if (matched) 10 else 0
                 }
@@ -1057,24 +1113,3 @@ internal fun formatCleanServerLabel(index: Int): String = when (index) {
     2 -> "Server 3 • Backup"
     else -> "Server ${index + 1} • Backup"
 }
-
-internal fun defaultCleanServerMirrors(activeProviderId: String? = null): List<ServerStatusItem> = listOf(
-    ServerStatusItem(
-        id = "server_auto_1",
-        displayName = "Server 1 • Auto",
-        health = if (activeProviderId == "server_auto_1") ServerHealthBadge.ACTIVE else ServerHealthBadge.AVAILABLE,
-        isActive = activeProviderId == "server_auto_1",
-    ),
-    ServerStatusItem(
-        id = "server_hd_2",
-        displayName = "Server 2 • HD Mirror",
-        health = if (activeProviderId == "server_hd_2") ServerHealthBadge.ACTIVE else ServerHealthBadge.AVAILABLE,
-        isActive = activeProviderId == "server_hd_2",
-    ),
-    ServerStatusItem(
-        id = "server_backup_3",
-        displayName = "Server 3 • Backup",
-        health = if (activeProviderId == "server_backup_3") ServerHealthBadge.ACTIVE else ServerHealthBadge.AVAILABLE,
-        isActive = activeProviderId == "server_backup_3",
-    ),
-)

@@ -73,6 +73,8 @@ class PlaybackResolver(
         preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.AUTO,
         preferredProviderId: String? = null,
         excludeProviderIds: Set<String> = emptySet(),
+        title: String = "",
+        episodeId: String? = null,
     ): PlaybackResolutionResult = withContext(Dispatchers.IO) {
         val cleanId = exactId.trim()
         if (cleanId.isEmpty()) {
@@ -84,6 +86,8 @@ class PlaybackResolver(
             MediaSource.CINEMETA_SERIES,
             MediaSource.TMDB_MOVIE,
             MediaSource.TMDB_TV,
+            MediaSource.TVMAZE_TV,
+            MediaSource.ANIME,
             -> {
                 val orchestrator = streamOrchestrator
                     ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.INVALID_SOURCE)
@@ -97,28 +101,13 @@ class PlaybackResolver(
                     excludeProviderIds = excludeProviderIds,
                     forceRefresh = forceRefresh,
                     expectedDurationSeconds = expectedDurationSeconds,
-                )
-            }
-
-            MediaSource.TVMAZE_TV -> {
-                val orchestrator = streamOrchestrator
-                    ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.INVALID_SOURCE)
-                orchestrator.resolveStream(
-                    source = source,
-                    exactId = cleanId,
-                    seasonNumber = seasonNumber,
-                    episodeNumber = episodeNumber,
-                    preferredAudioLanguage = preferredAudioLanguage,
-                    preferredProviderId = preferredProviderId,
-                    excludeProviderIds = excludeProviderIds,
-                    forceRefresh = forceRefresh,
-                    expectedDurationSeconds = expectedDurationSeconds,
+                    title = title.ifBlank { null },
+                    episodeId = episodeId,
                 )
             }
 
             MediaSource.ARCHIVE_MOVIE -> resolveArchiveMovie(cleanId, expectedDurationSeconds)
             MediaSource.IPTV_CHANNEL -> resolveIptvChannel(cleanId)
-            MediaSource.ANIME -> PlaybackResolutionResult.Failure(PlaybackErrorReason.INVALID_SOURCE)
         }
     }
 

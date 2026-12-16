@@ -1739,7 +1739,7 @@ class PlayerViewModel(
                 it.copy(
                     serverStatuses = statuses,
                     activeServerDisplayName = activeLabel,
-                    availableServers = statuses.map { s -> s.id }.ifEmpty { it.availableServers },
+                    availableServers = statuses.map { s -> s.id }.ifEmpty { resolvedPlayback?.availableServers.orEmpty() },
                 )
             }
         }
@@ -1785,7 +1785,7 @@ class PlayerViewModel(
             ?: when (source) {
                 MediaSource.ARCHIVE_MOVIE -> "Archive.org Direct"
                 MediaSource.IPTV_CHANNEL -> "Live TV"
-                else -> "Server 1 • Auto"
+                else -> "Auto"
             }
         _uiState.update {
             it.copy(
@@ -1848,9 +1848,33 @@ class PlayerViewModel(
         val wasPlaying = _playerFlow.value?.playWhenReady ?: true
         lastKnownPositionMs = exactPos
 
-        val matchingPref = AudioLanguagePreference.fromCodeOrDefault(variant.languageCode)
-        preferredAudioPref = matchingPref
-        viewModelScope.launch { settingsStore?.saveMoviesSeriesAudioLanguage(matchingPref) }
+        if (source.isAnime) {
+            val mappedTrack = when (AudioLanguagePreference.fromCodeOrDefault(variant.languageCode)) {
+                AudioLanguagePreference.ENGLISH -> AnimeAudioTrack.DUB
+                AudioLanguagePreference.HINDI -> AnimeAudioTrack.HINDI
+                AudioLanguagePreference.JAPANESE -> AnimeAudioTrack.SUB
+                else -> if (
+                    variant.label.contains("Hindi", ignoreCase = true) ||
+                    variant.languageCode.equals("hin", ignoreCase = true)
+                ) {
+                    AnimeAudioTrack.HINDI
+                } else if (
+                    variant.label.contains("sub", ignoreCase = true) ||
+                    variant.label.contains("original", ignoreCase = true) ||
+                    variant.id.contains("sub", ignoreCase = true)
+                ) {
+                    AnimeAudioTrack.SUB
+                } else {
+                    AnimeAudioTrack.DUB
+                }
+            }
+            _uiState.update { it.copy(animeAudioTrack = mappedTrack) }
+            viewModelScope.launch { settingsStore?.saveAnimeAudioMode(mappedTrack) }
+        } else {
+            val matchingPref = AudioLanguagePreference.fromCodeOrDefault(variant.languageCode)
+            preferredAudioPref = matchingPref
+            viewModelScope.launch { settingsStore?.saveMoviesSeriesAudioLanguage(matchingPref) }
+        }
 
         val effectiveHeaders = if (variant.effectiveHeadersMap().isNotEmpty()) variant.headers else current.headers
         val effectiveMap = if (variant.effectiveHeadersMap().isNotEmpty()) {

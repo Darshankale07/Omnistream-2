@@ -29,8 +29,8 @@ import com.example.anime.data.remote.anilist.AniListStudioConnectionDto
 import com.example.anime.data.remote.anilist.AniListStudioNodeDto
 import com.example.anime.data.remote.anilist.AniListTitleDto
 import com.example.anime.data.remote.anilist.AniListTrailerDto
-import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
 import com.example.anime.data.repository.AnimeRepository
+import com.example.data.remote.provider.StreamOrchestrator
 import com.example.anime.ui.detail.AnimeDetailScreen
 import com.example.anime.ui.detail.AnimeDetailViewModel
 import com.example.data.local.OmniDatabase
@@ -266,8 +266,8 @@ class DetailsRedesignTest {
         val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
         val animeRepository = AnimeRepository(
             aniListService = AniListService(fakeAniListApi),
-            streamCoordinator = FallbackAnimeStreamCoordinator(
-                providers = emptyList(),
+            streamOrchestrator = StreamOrchestrator(
+                providersSupplier = { emptyList() },
             ),
             metadataCacheDao = database.animeMetadataCacheDao(),
             collectionDao = database.animeCollectionDao(),
