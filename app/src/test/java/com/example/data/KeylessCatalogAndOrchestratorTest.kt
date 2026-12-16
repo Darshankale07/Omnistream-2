@@ -8,8 +8,6 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.anime.domain.model.AnimeStreamHeaders
 import com.example.data.local.OmniDatabase
-import com.example.data.local.dao.MediaStreamCacheDao
-import com.example.data.local.entity.MediaStreamCacheEntity
 import com.example.data.remote.api.CinemetaApi
 import com.example.data.remote.api.ImdbSuggestionApi
 import com.example.data.remote.dto.CinemetaCatalogResponseDto
@@ -204,7 +202,7 @@ class KeylessCatalogAndOrchestratorTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun `stream orchestrator trips 5m circuit breaker on 503 fails over to healthy mirror and recovers from cached 403`() =
+    fun `stream orchestrator trips 5m circuit breaker on 503 fails over to healthy mirror and always resolves fresh urls`() =
         runTest {
             var nowMs = 1_000_000L
             val breaker = ProviderCircuitBreaker(
@@ -212,7 +210,6 @@ class KeylessCatalogAndOrchestratorTest {
                 consecutiveFailureThreshold = 2,
                 clock = { nowMs },
             )
-            val cacheDao = FakeMediaStreamCacheDao()
 
             var server1Calls = 0
             var server1ShouldFail = true
@@ -262,8 +259,6 @@ class KeylessCatalogAndOrchestratorTest {
 
             val orchestrator = StreamOrchestrator(
                 providersSupplier = { listOf(server1, server2) },
-                streamCacheDao = cacheDao,
-                moshi = moshi,
                 circuitBreaker = breaker,
                 clock = { nowMs },
             )
@@ -276,36 +271,23 @@ class KeylessCatalogAndOrchestratorTest {
             assertTrue(firstResult is PlaybackResolutionResult.Success)
             val firstPlayback = (firstResult as PlaybackResolutionResult.Success).playback
             assertEquals("server-mirror", firstPlayback.providerId)
+            assertFalse(firstPlayback.fromCache)
             assertTrue(breaker.isCircuitOpen("server-primary"))
             assertEquals(1, server1Calls)
             assertEquals(1, server2Calls)
 
-            // 2. Subsequent resolve within TTL returns cached playback without calling providers
-            val cachedResult = orchestrator.resolveStream(
+            // 2. Subsequent resolve always resolves a fresh stream URL on demand (no Room stream caching)
+            val freshSecondResult = orchestrator.resolveStream(
                 source = MediaSource.CINEMETA_MOVIE,
                 exactId = "tt29383379",
             )
-            assertTrue(cachedResult is PlaybackResolutionResult.Success)
-            assertTrue((cachedResult as PlaybackResolutionResult.Success).playback.fromCache)
-            assertEquals(1, server2Calls)
-
-            // 3. ExoPlayer hits HTTP 403 on cached mirror URL -> evicts cache and retries mirror once
-            val recoveredFromCache = orchestrator.recoverAfterHttpError(
-                source = MediaSource.CINEMETA_MOVIE,
-                exactId = "tt29383379",
-                failedProviderId = "server-mirror",
-                httpStatusCode = 403,
-                wasFromCache = true,
-                alreadyRetriedSameProvider = false,
-            )
-            assertTrue(recoveredFromCache is PlaybackResolutionResult.Success)
-            val refreshed = (recoveredFromCache as PlaybackResolutionResult.Success).playback
-            assertEquals("server-mirror", refreshed.providerId)
-            assertEquals("https://mirror.example.com/hls/stream-2.m3u8", refreshed.streamUrl)
+            assertTrue(freshSecondResult is PlaybackResolutionResult.Success)
+            val refreshed = (freshSecondResult as PlaybackResolutionResult.Success).playback
             assertFalse(refreshed.fromCache)
+            assertEquals("https://mirror.example.com/hls/stream-2.m3u8", refreshed.streamUrl)
             assertEquals(2, server2Calls)
 
-            // 4. Advance clock past 5 minutes so primary circuit closes, then Switch Server to primary
+            // 3. Advance clock past 5 minutes so primary circuit closes, then Switch Server to primary
             nowMs += (5L * 60L * 1000L) + 1_000L
             assertFalse(breaker.isCircuitOpen("server-primary"))
             server1ShouldFail = false
@@ -387,9 +369,9 @@ class KeylessCatalogAndOrchestratorTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun `room migration 5 to 6 preserves existing media stream cache rows and adds new columns`() = runTest {
+    fun `room migration 5 to 13 preserves watchlist while dropping legacy stream cache tables`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val dbName = "omnistream_migration_5_6_test.db"
+        val dbName = "omnistream_migration_5_13_test.db"
         context.deleteDatabase(dbName)
 
         // Create a v5 schema database via FrameworkSQLiteOpenHelperFactory
@@ -414,6 +396,17 @@ class KeylessCatalogAndOrchestratorTest {
         helper.writableDatabase.use { v5Db ->
             v5Db.execSQL(
                 """
+                INSERT INTO `watchlist` (
+                    `mediaKey`, `exactId`, `source`, `title`, `subtitle`,
+                    `overview`, `posterUrl`, `backdropUrl`, `year`, `rating`, `durationSeconds`, `addedAt`
+                ) VALUES (
+                    'TMDB_MOVIE:550', '550', 'TMDB_MOVIE', 'Fight Club', '1999',
+                    'Preserved', NULL, NULL, '1999', 8.8, 8340, 1000
+                )
+                """.trimIndent(),
+            )
+            v5Db.execSQL(
+                """
                 INSERT INTO `media_stream_cache` (
                     `cacheKey`, `tmdbId`, `mediaType`, `seasonNumber`, `episodeNumber`,
                     `providerId`, `streamUrl`, `mimeType`, `refererHeader`, `originHeader`,
@@ -428,46 +421,22 @@ class KeylessCatalogAndOrchestratorTest {
         }
         helper.close()
 
-        // Open with Room v8 applying full migration chain MIGRATION_1_2 .. MIGRATION_7_8
+        // Open with Room v13 applying full migration chain MIGRATION_1_2 .. MIGRATION_12_13
         val migratedDb = Room.databaseBuilder(context, OmniDatabase::class.java, dbName)
-            .addMigrations(
-                OmniDatabase.MIGRATION_1_2,
-                OmniDatabase.MIGRATION_2_3,
-                OmniDatabase.MIGRATION_3_4,
-                OmniDatabase.MIGRATION_4_5,
-                OmniDatabase.MIGRATION_5_6,
-                OmniDatabase.MIGRATION_6_7,
-                OmniDatabase.MIGRATION_7_8,
-                OmniDatabase.MIGRATION_8_9,
-                OmniDatabase.MIGRATION_9_10,
-                OmniDatabase.MIGRATION_10_11,
-                OmniDatabase.MIGRATION_11_12,
-            )
+            .addMigrations(*OmniDatabase.ALL_MIGRATIONS)
             .allowMainThreadQueries()
             .build()
 
         try {
-            val restored = migratedDb.mediaStreamCacheDao().getByKey("movie:550")
-            assertNotNull(restored)
-            assertEquals("https://cdn.example.com/550/index.m3u8", restored!!.streamUrl)
-            assertEquals("", restored.contentId)
-            assertEquals("auto", restored.audioVariant)
-            assertEquals("[]", restored.variantsJson)
+            val savedWatchlist = migratedDb.watchlistDao().getByMediaKey("TMDB_MOVIE:550")
+            assertNotNull(savedWatchlist)
+            assertEquals("Fight Club", savedWatchlist!!.title)
 
-            // Verify new v6 fields can be written and queried back
-            migratedDb.mediaStreamCacheDao().upsert(
-                restored.copy(
-                    cacheKey = "movie:tt29383379",
-                    contentId = "tt29383379",
-                    audioVariant = "dub-hi",
-                    variantsJson = """[{"id":"dub-hi","label":"Hindi","streamUrl":"https://cdn.example.com/hi.m3u8"}]""",
-                ),
-            )
-            val newRow = migratedDb.mediaStreamCacheDao().getByKey("movie:tt29383379")
-            assertNotNull(newRow)
-            assertEquals("tt29383379", newRow!!.contentId)
-            assertEquals("dub-hi", newRow.audioVariant)
-            assertTrue(newRow.variantsJson.contains("dub-hi"))
+            migratedDb.openHelper.readableDatabase.query(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('media_stream_cache','anime_stream_cache')",
+            ).use { cursor ->
+                assertFalse("Legacy expiring stream cache tables must be dropped in v13", cursor.moveToFirst())
+            }
         } finally {
             migratedDb.close()
             context.deleteDatabase(dbName)
@@ -557,26 +526,5 @@ class KeylessCatalogAndOrchestratorTest {
             seasonNumber: Int,
             episodeNumber: Int,
         ): PlaybackResolutionResult = onResolve(exactId)
-    }
-
-    private class FakeMediaStreamCacheDao : MediaStreamCacheDao {
-        private val store = LinkedHashMap<String, MediaStreamCacheEntity>()
-        override suspend fun getByKey(cacheKey: String): MediaStreamCacheEntity? = store[cacheKey]
-        override suspend fun upsert(entity: MediaStreamCacheEntity) {
-            store[entity.cacheKey] = entity
-        }
-
-        override suspend fun deleteByKey(cacheKey: String) {
-            store.remove(cacheKey)
-        }
-
-        override suspend fun deleteExpired(nowMs: Long) {
-            val expired = store.values.filter { it.expiresAt <= nowMs }.map { it.cacheKey }
-            expired.forEach { store.remove(it) }
-        }
-
-        override suspend fun clearAll() {
-            store.clear()
-        }
     }
 }

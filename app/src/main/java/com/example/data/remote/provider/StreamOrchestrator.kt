@@ -3,18 +3,12 @@ package com.example.data.remote.provider
 import com.example.anime.domain.model.AnimeStreamHeaders
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
-import com.example.data.local.dao.MediaStreamCacheDao
-import com.example.data.local.entity.MediaStreamCacheEntity
 import com.example.domain.model.AudioLanguagePreference
-import com.example.domain.model.ExternalSubtitleTrack
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackErrorReason
 import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.model.ResolvedPlayback
-import com.example.domain.model.StreamAudioVariant
 import com.example.domain.model.VerifiedBackupStream
-import com.squareup.moshi.Moshi
-import com.squareup.moshi.Types
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -153,44 +147,23 @@ class ProviderCircuitBreaker(
     }
 }
 
-data class CachedAudioVariantDto(
-    val id: String,
-    val label: String,
-    val languageCode: String? = null,
-    val streamUrl: String,
-    val mimeType: String = "application/x-mpegURL",
-    val referer: String? = null,
-    val origin: String? = null,
-    val userAgent: String? = null,
-    val cookie: String? = null,
-)
-
 /**
  * Central resilient backend orchestration engine for Movies & TV Series streams.
+ * - Resolves fresh CDN stream URLs on demand on every playback / download-resume request.
  * - Supports ordered failover across multiple HTTPS providers with 5-minute circuit breaking.
  * - Strictly enforces exact ID resolution (`imdbId` or `tmdbId` + season/episode).
  * - Automatically selects the best dubbed/subbed audio variant matching [AudioLanguagePreference].
- * - Evicts cached streams on HTTP 403/404/410, retries once, and fails over to the next healthy server.
  */
 class StreamOrchestrator(
     private val providersSupplier: suspend () -> List<MediaStreamProvider>,
-    private val streamCacheDao: MediaStreamCacheDao,
-    moshi: Moshi,
     val circuitBreaker: ProviderCircuitBreaker = ProviderCircuitBreaker(),
     val mirrorHealthScorer: MirrorHealthScorer = MirrorHealthScorer(),
-    private val cacheTtlMs: Long = MediaStreamCoordinator.DEFAULT_STREAM_CACHE_TTL_MS,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val streamVerifier: StreamCandidateVerifier? = null,
     private val perProviderTimeoutMs: Long = DEFAULT_PER_PROVIDER_TIMEOUT_MS,
     private val maxVideoHeightCapProvider: suspend () -> Int? = { null },
     private val overallTimeoutMs: Long = DEFAULT_OVERALL_TIMEOUT_MS,
 ) {
-    private val subtitleListType = Types.newParameterizedType(List::class.java, CachedSubtitleDto::class.java)
-    private val subtitleListAdapter = moshi.adapter<List<CachedSubtitleDto>>(subtitleListType)
-
-    private val variantListType = Types.newParameterizedType(List::class.java, CachedAudioVariantDto::class.java)
-    private val variantListAdapter = moshi.adapter<List<CachedAudioVariantDto>>(variantListType)
-
     suspend fun hasConfiguredProvider(): Boolean =
         providersSupplier().any { it.isConfigured() }
 
@@ -255,9 +228,6 @@ class StreamOrchestrator(
 
         val now = clock()
         mirrorHealthScorer.hydrateIfNeeded()
-        val safeSeason = if (isSeries) seasonNumber ?: 1 else 0
-        val safeEpisode = if (isSeries) episodeNumber ?: 1 else 0
-        val cacheKey = buildCacheKey(source, cleanId, safeSeason, safeEpisode)
 
         val configuredProviders = providersSupplier()
             .filter { it.isConfigured() && !StreamContentFilter.isBlockedAddonEndpoint(it.providerId, null) }
@@ -265,50 +235,6 @@ class StreamOrchestrator(
         val serverIds = configuredProviders.map { it.providerId }
 
         val activeMaxHeightCap = runCatching { maxVideoHeightCapProvider() }.getOrNull()
-
-        if (!forceRefresh && preferredProviderId == null && excludeProviderIds.isEmpty()) {
-            val cached = streamCacheDao.getByKey(cacheKey)
-            if (cached != null && cached.expiresAt > now && !circuitBreaker.isCircuitOpen(cached.providerId)) {
-                val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(cached.streamUrl)
-                if (safeUrl != null && !StreamContentFilter.isBlockedAddonEndpoint(cached.providerId, safeUrl)) {
-                    val restored = applyHeightCapToPlayback(
-                        playback = restoreFromCache(
-                            cached = cached,
-                            source = source,
-                            exactId = cleanId,
-                            preferredAudioLanguage = preferredAudioLanguage,
-                            serverIds = serverIds,
-                        ),
-                        maxHeightCap = activeMaxHeightCap,
-                    )
-                    val cacheStillValid = if (streamVerifier != null) {
-                        when (
-                            streamVerifier.verify(
-                                streamUrl = restored.streamUrl,
-                                headers = restored.effectiveHeadersMap(),
-                                expectedDurationSeconds = expectedDurationSeconds,
-                                isLive = restored.isLive,
-                            )
-                        ) {
-                            is StreamProbeResult.Verified -> true
-                            is StreamProbeResult.Rejected -> {
-                                streamCacheDao.deleteByKey(cacheKey)
-                                false
-                            }
-                        }
-                    } else {
-                        true
-                    }
-                    if (cacheStillValid) {
-                        return@withContext PlaybackResolutionResult.Success(restored)
-                    }
-                } else {
-                    streamCacheDao.deleteByKey(cacheKey)
-                }
-            }
-        } else if (forceRefresh) {
-            streamCacheDao.deleteByKey(cacheKey)
-        }
 
         if (configuredProviders.isEmpty()) {
             return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.PROVIDER_UNCONFIGURED)
@@ -322,7 +248,6 @@ class StreamOrchestrator(
         )
 
         var lastFailure: PlaybackErrorReason = PlaybackErrorReason.NO_PLAYABLE_STREAM
-        val softFallbackPool = java.util.Collections.synchronizedList(mutableListOf<VerifiedProviderCandidate>())
 
         val bounded = withTimeoutOrNull(overallTimeoutMs) {
             val remainingProviders = if (preferredProviderId != null) {
@@ -334,13 +259,12 @@ class StreamOrchestrator(
                             source = source,
                             exactId = cleanId,
                             isSeries = isSeries,
-                            seasonNumber = safeSeason,
-                            episodeNumber = safeEpisode,
+                            seasonNumber = seasonNumber ?: 0,
+                            episodeNumber = episodeNumber ?: 0,
                             preferredAudioLanguage = preferredAudioLanguage,
                             expectedDurationSeconds = expectedDurationSeconds,
                             nowMs = now,
                             maxHeightCap = activeMaxHeightCap,
-                            softFallbackPool = softFallbackPool,
                         )
                     ) {
                         is ParallelProbeOutcome.VerifiedPool -> {
@@ -355,11 +279,6 @@ class StreamOrchestrator(
                                 ),
                                 preferredAudioLanguage = preferredAudioLanguage,
                                 serverIds = serverIds,
-                                cacheKey = cacheKey,
-                                cleanId = cleanId,
-                                source = source,
-                                seasonNumber = safeSeason,
-                                episodeNumber = safeEpisode,
                                 now = now,
                                 maxHeightCap = activeMaxHeightCap,
                             )
@@ -379,39 +298,6 @@ class StreamOrchestrator(
             }
 
             if (remainingProviders.isEmpty()) {
-                val fallbackWinner = pickBestSoftFallback(
-                    softFallbackPool = softFallbackPool,
-                    preferredAudioLanguage = preferredAudioLanguage,
-                    maxHeightCap = activeMaxHeightCap,
-                )
-                if (fallbackWinner != null) {
-                    val rankedFallbacks = rankVerifiedCandidates(
-                        candidates = synchronized(softFallbackPool) { softFallbackPool.toList() },
-                        preferredAudioLanguage = preferredAudioLanguage,
-                        maxHeightCap = activeMaxHeightCap,
-                    )
-                    val capped = applyHeightCapToPlayback(fallbackWinner.playback, activeMaxHeightCap)
-                    val adapted = finalizeWinningPlayback(
-                        provider = fallbackWinner.provider,
-                        playback = capped,
-                        verifiedBackups = buildVerifiedBackupList(capped.streamUrl, rankedFallbacks),
-                        preferredAudioLanguage = preferredAudioLanguage,
-                        serverIds = serverIds,
-                        cacheKey = cacheKey,
-                        cleanId = cleanId,
-                        source = source,
-                        seasonNumber = safeSeason,
-                        episodeNumber = safeEpisode,
-                        now = now,
-                        maxHeightCap = activeMaxHeightCap,
-                        persistToCache = false,
-                    )
-                    AppLogger.w(
-                        "StreamOrchestrator",
-                        "Using HTTP 403 soft-fallback stream from ${fallbackWinner.provider.providerId} for $cleanId",
-                    )
-                    return@withTimeoutOrNull PlaybackResolutionResult.Success(adapted)
-                }
                 return@withTimeoutOrNull PlaybackResolutionResult.Failure(lastFailure)
             }
 
@@ -434,13 +320,12 @@ class StreamOrchestrator(
                         source = source,
                         exactId = cleanId,
                         isSeries = isSeries,
-                        seasonNumber = safeSeason,
-                        episodeNumber = safeEpisode,
+                        seasonNumber = seasonNumber ?: 0,
+                        episodeNumber = episodeNumber ?: 0,
                         preferredAudioLanguage = preferredAudioLanguage,
                         expectedDurationSeconds = expectedDurationSeconds,
                         nowMs = now,
                         maxHeightCap = activeMaxHeightCap,
-                        softFallbackPool = softFallbackPool,
                     )
                 ) {
                     is ParallelProbeOutcome.VerifiedPool -> {
@@ -456,11 +341,6 @@ class StreamOrchestrator(
                             verifiedBackups = backups,
                             preferredAudioLanguage = preferredAudioLanguage,
                             serverIds = serverIds,
-                            cacheKey = cacheKey,
-                            cleanId = cleanId,
-                            source = source,
-                            seasonNumber = safeSeason,
-                            episodeNumber = safeEpisode,
                             now = now,
                             maxHeightCap = activeMaxHeightCap,
                         )
@@ -471,40 +351,6 @@ class StreamOrchestrator(
                         lastFailure = outcome.lastReason
                     }
                 }
-            }
-
-            val fallbackWinner = pickBestSoftFallback(
-                softFallbackPool = softFallbackPool,
-                preferredAudioLanguage = preferredAudioLanguage,
-                maxHeightCap = activeMaxHeightCap,
-            )
-            if (fallbackWinner != null) {
-                val rankedFallbacks = rankVerifiedCandidates(
-                    candidates = synchronized(softFallbackPool) { softFallbackPool.toList() },
-                    preferredAudioLanguage = preferredAudioLanguage,
-                    maxHeightCap = activeMaxHeightCap,
-                )
-                val capped = applyHeightCapToPlayback(fallbackWinner.playback, activeMaxHeightCap)
-                val adapted = finalizeWinningPlayback(
-                    provider = fallbackWinner.provider,
-                    playback = capped,
-                    verifiedBackups = buildVerifiedBackupList(capped.streamUrl, rankedFallbacks),
-                    preferredAudioLanguage = preferredAudioLanguage,
-                    serverIds = serverIds,
-                    cacheKey = cacheKey,
-                    cleanId = cleanId,
-                    source = source,
-                    seasonNumber = safeSeason,
-                    episodeNumber = safeEpisode,
-                    now = now,
-                    maxHeightCap = activeMaxHeightCap,
-                    persistToCache = false,
-                )
-                AppLogger.w(
-                    "StreamOrchestrator",
-                    "0 strictly verified streams passed; falling back to HTTP 403 soft-fallback candidate from ${fallbackWinner.provider.providerId} for $cleanId",
-                )
-                return@withTimeoutOrNull PlaybackResolutionResult.Success(adapted)
             }
 
             PlaybackResolutionResult.Failure(lastFailure)
@@ -522,7 +368,6 @@ class StreamOrchestrator(
         val totalLatencyMs: Long,
         val ewmaScore: Double,
         val backupCandidates: List<VerifiedBackupStream> = emptyList(),
-        val isSoftFallback: Boolean = false,
     )
 
     private sealed interface ParallelProbeOutcome {
@@ -546,7 +391,6 @@ class StreamOrchestrator(
         expectedDurationSeconds: Long?,
         nowMs: Long,
         maxHeightCap: Int? = null,
-        softFallbackPool: MutableList<VerifiedProviderCandidate>? = null,
     ): ParallelProbeOutcome {
         if (candidates.isEmpty()) {
             return ParallelProbeOutcome.AllFailed(PlaybackErrorReason.NO_PLAYABLE_STREAM)
@@ -571,7 +415,6 @@ class StreamOrchestrator(
                             preferredAudioLanguage = preferredAudioLanguage,
                             expectedDurationSeconds = expectedDurationSeconds,
                             nowMs = nowMs,
-                            softFallbackPool = softFallbackPool,
                         )
                     }
                     val result = timedOutcome ?: (
@@ -653,16 +496,6 @@ class StreamOrchestrator(
             (it.totalLatencyMs - ewmaBonusMs).coerceAtLeast(1L)
         },
     )
-
-    private fun pickBestSoftFallback(
-        softFallbackPool: List<VerifiedProviderCandidate>,
-        preferredAudioLanguage: AudioLanguagePreference,
-        maxHeightCap: Int?,
-    ): VerifiedProviderCandidate? {
-        val snapshot = synchronized(softFallbackPool) { softFallbackPool.toList() }
-        if (snapshot.isEmpty()) return null
-        return rankVerifiedCandidates(snapshot, preferredAudioLanguage, maxHeightCap).firstOrNull()
-    }
 
     private fun matchesPreferredAudio(
         playback: ResolvedPlayback,
@@ -782,7 +615,6 @@ class StreamOrchestrator(
         preferredAudioLanguage: AudioLanguagePreference,
         expectedDurationSeconds: Long?,
         nowMs: Long,
-        softFallbackPool: MutableList<VerifiedProviderCandidate>? = null,
     ): Pair<MediaStreamProvider, Pair<VerifiedProviderCandidate?, PlaybackErrorReason>> {
         val startNano = System.nanoTime()
         val rawResult = try {
@@ -999,54 +831,6 @@ class StreamOrchestrator(
         )
 
         if (verifiedCandidates.isEmpty()) {
-            val soft403Candidates = probeResults.mapNotNull { (cand, res) ->
-                val rejected = res as? StreamProbeResult.Rejected ?: return@mapNotNull null
-                if (rejected.isSoftFallback403Eligible &&
-                    !StreamContentFilter.isBlockedAddonEndpoint(provider.providerId, cand.url) &&
-                    !StreamContentFilter.isBlockedAddonEndpoint(playback.providerId, cand.url)
-                ) {
-                    cand
-                } else {
-                    null
-                }
-            }
-            if (soft403Candidates.isNotEmpty() && softFallbackPool != null) {
-                val primarySoft = soft403Candidates.first()
-                val elapsed = ((System.nanoTime() - startNano) / 1_000_000L).coerceAtLeast(1L)
-                val softUrls = soft403Candidates.map { it.url }.toSet()
-                val softPlayback = playback.copy(
-                    streamUrl = primarySoft.url,
-                    mimeType = primarySoft.mimeType,
-                    headers = primarySoft.headers,
-                    requestHeaders = primarySoft.headersMap,
-                    availableQualities = filteredQualities.filter { it.streamUrl in softUrls }.ifEmpty { filteredQualities },
-                    availableAudioVariants = filteredAudioVariants,
-                )
-                val softBackups = soft403Candidates.drop(1).map { cand ->
-                    VerifiedBackupStream(
-                        streamUrl = cand.url,
-                        mimeType = cand.mimeType,
-                        headers = cand.headers,
-                        requestHeaders = cand.headersMap,
-                        providerId = playback.providerId ?: provider.providerId,
-                        label = cand.label,
-                        latencyMs = elapsed,
-                        subtitles = playback.externalSubtitles,
-                    )
-                }
-                softFallbackPool += VerifiedProviderCandidate(
-                    provider = provider,
-                    playback = softPlayback,
-                    totalLatencyMs = elapsed,
-                    ewmaScore = mirrorHealthScorer.effectiveHealthScore(provider.providerId, nowMs),
-                    backupCandidates = softBackups,
-                    isSoftFallback = true,
-                )
-                AppLogger.d(
-                    "StreamOrchestrator",
-                    "Queued ${soft403Candidates.size} HTTP 403 soft-fallback candidate(s) from ${provider.providerId}",
-                )
-            }
             val any429Or403 = probeResults.any {
                 val status = (it.second as? StreamProbeResult.Rejected)?.httpStatus
                 status == 403 || status == 429
@@ -1143,20 +927,14 @@ class StreamOrchestrator(
         )
     }
 
-    private suspend fun finalizeWinningPlayback(
+    private fun finalizeWinningPlayback(
         provider: MediaStreamProvider,
         playback: ResolvedPlayback,
         verifiedBackups: List<VerifiedBackupStream>,
         preferredAudioLanguage: AudioLanguagePreference,
         serverIds: List<String>,
-        cacheKey: String,
-        cleanId: String,
-        source: MediaSource,
-        seasonNumber: Int,
-        episodeNumber: Int,
         now: Long,
         maxHeightCap: Int? = null,
-        persistToCache: Boolean = true,
     ): ResolvedPlayback {
         val resolvedProviderId = playback.providerId ?: provider.providerId
         val rankedQualities = mirrorHealthScorer.orderQualityMirrors(
@@ -1201,212 +979,25 @@ class StreamOrchestrator(
                 verifiedBackups = verifiedBackups.filterNot { it.streamUrl == playback.streamUrl },
             )
         }
-        val adapted = applyHeightCapToPlayback(
+        return applyHeightCapToPlayback(
             playback = applyPreferredAudioVariant(
                 playback = withBestMirror,
                 preferredAudioLanguage = preferredAudioLanguage,
             ),
             maxHeightCap = maxHeightCap,
-        )
-        if (persistToCache) {
-            cacheResolvedPlayback(
-                cacheKey = cacheKey,
-                cleanId = cleanId,
-                source = source,
-                seasonNumber = seasonNumber,
-                episodeNumber = episodeNumber,
-                playback = adapted,
-                now = now,
-            )
-        }
-        return adapted
+        ).copy(fromCache = false)
     }
 
-    /**
-     * Automatic stream recovery when ExoPlayer hits HTTP 403/404/410 on an active stream.
-     * Evicts the Room cache row, refreshes once on the same server if it came from cache,
-     * and otherwise trips failover to the next healthy provider.
-     */
-    suspend fun recoverAfterHttpError(
-        source: MediaSource,
-        exactId: String,
-        seasonNumber: Int? = null,
-        episodeNumber: Int? = null,
-        failedProviderId: String?,
-        httpStatusCode: Int?,
-        wasFromCache: Boolean,
-        alreadyRetriedSameProvider: Boolean,
-        preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.AUTO,
-    ): PlaybackResolutionResult = withContext(Dispatchers.IO) {
-        val cleanId = exactId.trim()
-        val safeSeason = if (source.isSeries) seasonNumber ?: 1 else 0
-        val safeEpisode = if (source.isSeries) episodeNumber ?: 1 else 0
-        streamCacheDao.deleteByKey(buildCacheKey(source, cleanId, safeSeason, safeEpisode))
-
-        val canRetrySame = wasFromCache && !alreadyRetriedSameProvider && !failedProviderId.isNullOrBlank()
-        if (!canRetrySame && !failedProviderId.isNullOrBlank()) {
-            circuitBreaker.recordFailure(failedProviderId, httpStatusCode ?: 503)
-            mirrorHealthScorer.recordPlaybackFailure(failedProviderId)
-        }
-
-        val excluded = if (!canRetrySame && !failedProviderId.isNullOrBlank()) {
-            setOf(failedProviderId)
-        } else {
-            emptySet()
-        }
-
-        resolveStream(
-            source = source,
-            exactId = cleanId,
-            seasonNumber = seasonNumber,
-            episodeNumber = episodeNumber,
-            preferredAudioLanguage = preferredAudioLanguage,
-            preferredProviderId = if (canRetrySame) failedProviderId else null,
-            excludeProviderIds = excluded,
-            forceRefresh = true,
-        )
+    fun recordPlaybackFailure(providerId: String?, httpStatus: Int? = null) {
+        if (providerId.isNullOrBlank()) return
+        circuitBreaker.recordFailure(providerId, httpStatus ?: 503)
+        mirrorHealthScorer.recordPlaybackFailure(providerId)
     }
 
-    suspend fun invalidateCache(
-        source: MediaSource,
-        exactId: String,
-        seasonNumber: Int? = null,
-        episodeNumber: Int? = null,
-    ) = withContext(Dispatchers.IO) {
-        val safeSeason = if (source.isSeries) seasonNumber ?: 1 else 0
-        val safeEpisode = if (source.isSeries) episodeNumber ?: 1 else 0
-        streamCacheDao.deleteByKey(buildCacheKey(source, exactId.trim(), safeSeason, safeEpisode))
-    }
-
-    suspend fun clearCache() = withContext(Dispatchers.IO) {
-        streamCacheDao.clearAll()
+    suspend fun clearInMemoryHealthState() = withContext(Dispatchers.IO) {
         circuitBreaker.clearAll()
         mirrorHealthScorer.clearAll()
     }
-
-    private fun restoreFromCache(
-        cached: MediaStreamCacheEntity,
-        source: MediaSource,
-        exactId: String,
-        preferredAudioLanguage: AudioLanguagePreference,
-        serverIds: List<String>,
-    ): ResolvedPlayback {
-        val subs = parseCachedSubtitles(cached.subtitlesJson)
-        val variants = parseCachedVariants(cached.variantsJson)
-        val base = ResolvedPlayback(
-            exactId = exactId,
-            source = source,
-            title = exactId,
-            streamUrl = cached.streamUrl,
-            mimeType = cached.mimeType,
-            durationSeconds = null,
-            isLive = false,
-            externalSubtitles = subs,
-            headers = AnimeStreamHeaders(
-                referer = cached.refererHeader,
-                origin = cached.originHeader,
-                userAgent = cached.userAgentHeader,
-                cookie = cached.cookieHeader,
-            ).sanitized(),
-            providerId = cached.providerId,
-            seasonNumber = if (source.isSeries) cached.seasonNumber else null,
-            episodeNumber = if (source.isSeries) cached.episodeNumber else null,
-            fromCache = true,
-            availableAudioVariants = variants,
-            activeAudioVariantId = cached.audioVariant.takeIf { it.isNotBlank() },
-            availableServers = serverIds,
-        )
-        return applyPreferredAudioVariant(base, preferredAudioLanguage)
-    }
-
-    private suspend fun cacheResolvedPlayback(
-        cacheKey: String,
-        cleanId: String,
-        source: MediaSource,
-        seasonNumber: Int,
-        episodeNumber: Int,
-        playback: ResolvedPlayback,
-        now: Long,
-    ) {
-        val subsJson = subtitleListAdapter.toJson(
-            playback.externalSubtitles.map {
-                CachedSubtitleDto(
-                    label = it.label,
-                    url = it.url,
-                    mimeType = it.mimeType,
-                    language = it.language,
-                )
-            },
-        )
-        val variantsJson = variantListAdapter.toJson(
-            playback.availableAudioVariants.map {
-                CachedAudioVariantDto(
-                    id = it.id,
-                    label = it.label,
-                    languageCode = it.languageCode,
-                    streamUrl = it.streamUrl,
-                    mimeType = it.mimeType,
-                    referer = it.headers.referer,
-                    origin = it.headers.origin,
-                    userAgent = it.headers.userAgent,
-                    cookie = it.headers.cookie,
-                )
-            },
-        )
-        streamCacheDao.upsert(
-            MediaStreamCacheEntity(
-                cacheKey = cacheKey,
-                tmdbId = cleanId.toLongOrNull() ?: 0L,
-                mediaType = source.name,
-                seasonNumber = seasonNumber,
-                episodeNumber = episodeNumber,
-                providerId = playback.providerId ?: HttpMediaStreamProvider.PROVIDER_ID,
-                streamUrl = playback.streamUrl,
-                mimeType = playback.mimeType,
-                refererHeader = playback.headers.referer,
-                originHeader = playback.headers.origin,
-                userAgentHeader = playback.headers.userAgent,
-                cookieHeader = playback.headers.cookie,
-                subtitlesJson = subsJson,
-                cachedAt = now,
-                expiresAt = now + cacheTtlMs,
-                contentId = cleanId,
-                audioVariant = playback.activeAudioVariantId ?: "auto",
-                variantsJson = variantsJson,
-            ),
-        )
-    }
-
-    private fun parseCachedSubtitles(rawJson: String): List<ExternalSubtitleTrack> = runCatching {
-        subtitleListAdapter.fromJson(rawJson).orEmpty().mapNotNull { dto ->
-            val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(dto.url) ?: return@mapNotNull null
-            ExternalSubtitleTrack(
-                label = dto.label,
-                url = safeUrl,
-                mimeType = dto.mimeType,
-                language = dto.language,
-            )
-        }
-    }.getOrDefault(emptyList())
-
-    private fun parseCachedVariants(rawJson: String): List<StreamAudioVariant> = runCatching {
-        variantListAdapter.fromJson(rawJson).orEmpty().mapNotNull { dto ->
-            val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(dto.streamUrl) ?: return@mapNotNull null
-            StreamAudioVariant(
-                id = dto.id,
-                label = dto.label,
-                languageCode = dto.languageCode,
-                streamUrl = safeUrl,
-                mimeType = dto.mimeType,
-                headers = AnimeStreamHeaders(
-                    referer = dto.referer,
-                    origin = dto.origin,
-                    userAgent = dto.userAgent,
-                    cookie = dto.cookie,
-                ).sanitized(),
-            )
-        }
-    }.getOrDefault(emptyList())
 
     companion object {
         private const val EWMA_TIER_GAP = 0.12
@@ -1416,17 +1007,6 @@ class StreamOrchestrator(
         const val CANDIDATE_PROBE_BATCH_SIZE: Int = 6
         const val EARLY_STOP_VERIFIED_COUNT: Int = 3
         private const val PROGRESSIVE_WIN_GRACE_MS: Long = 350L
-
-        fun buildCacheKey(
-            source: MediaSource,
-            exactId: String,
-            seasonNumber: Int = 0,
-            episodeNumber: Int = 0,
-        ): String = if (source.isSeries) {
-            "series:$exactId:s$seasonNumber:e$episodeNumber"
-        } else {
-            "movie:$exactId"
-        }
 
         /**
          * Picks the best matching dubbed/subbed variant from [playback.availableAudioVariants]

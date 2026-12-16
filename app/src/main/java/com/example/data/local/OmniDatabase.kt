@@ -8,11 +8,9 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.anime.data.local.dao.AnimeCollectionDao
 import com.example.anime.data.local.dao.AnimeMetadataCacheDao
-import com.example.anime.data.local.dao.AnimeStreamCacheDao
 import com.example.anime.data.local.entity.AnimeCollectionEntity
 import com.example.anime.data.local.entity.AnimeDetailCacheEntity
 import com.example.anime.data.local.entity.AnimeFeedCacheEntity
-import com.example.anime.data.local.entity.AnimeStreamCacheEntity
 import com.example.data.local.dao.AiringScheduleCacheDao
 import com.example.data.local.dao.CatalogCacheDao
 import com.example.data.local.dao.ContentReactionDao
@@ -20,7 +18,6 @@ import com.example.data.local.dao.EpisodeProgressDao
 import com.example.data.local.dao.ImdbChartCacheDao
 import com.example.data.local.dao.MediaCollectionDao
 import com.example.data.local.dao.MediaRatingsCacheDao
-import com.example.data.local.dao.MediaStreamCacheDao
 import com.example.data.local.dao.MirrorHealthDao
 import com.example.data.local.dao.NetworkResponseCacheDao
 import com.example.data.local.dao.OfflineDownloadDao
@@ -35,7 +32,6 @@ import com.example.data.local.entity.EpisodeProgressEntity
 import com.example.data.local.entity.ImdbChartCacheEntity
 import com.example.data.local.entity.MediaCollectionEntity
 import com.example.data.local.entity.MediaRatingsCacheEntity
-import com.example.data.local.entity.MediaStreamCacheEntity
 import com.example.data.local.entity.MirrorHealthEntity
 import com.example.data.local.entity.NetworkResponseCacheEntity
 import com.example.data.local.entity.OfflineDownloadEntity
@@ -51,11 +47,9 @@ import com.example.data.local.entity.WatchlistEntity
         PlaybackHistoryEntity::class,
         AnimeFeedCacheEntity::class,
         AnimeDetailCacheEntity::class,
-        AnimeStreamCacheEntity::class,
         AnimeCollectionEntity::class,
         MediaCollectionEntity::class,
         EpisodeProgressEntity::class,
-        MediaStreamCacheEntity::class,
         MediaRatingsCacheEntity::class,
         WatchAvailabilityCacheEntity::class,
         ImdbChartCacheEntity::class,
@@ -66,7 +60,7 @@ import com.example.data.local.entity.WatchlistEntity
         MirrorHealthEntity::class,
         NetworkResponseCacheEntity::class,
     ],
-    version = 12,
+    version = 13,
     exportSchema = false,
 )
 abstract class OmniDatabase : RoomDatabase() {
@@ -75,7 +69,6 @@ abstract class OmniDatabase : RoomDatabase() {
     abstract fun playbackHistoryDao(): PlaybackHistoryDao
     abstract fun mediaCollectionDao(): MediaCollectionDao
     abstract fun episodeProgressDao(): EpisodeProgressDao
-    abstract fun mediaStreamCacheDao(): MediaStreamCacheDao
     abstract fun mediaRatingsCacheDao(): MediaRatingsCacheDao
     abstract fun watchAvailabilityCacheDao(): WatchAvailabilityCacheDao
     abstract fun imdbChartCacheDao(): ImdbChartCacheDao
@@ -87,7 +80,6 @@ abstract class OmniDatabase : RoomDatabase() {
     abstract fun networkResponseCacheDao(): NetworkResponseCacheDao
 
     abstract fun animeMetadataCacheDao(): AnimeMetadataCacheDao
-    abstract fun animeStreamCacheDao(): AnimeStreamCacheDao
     abstract fun animeCollectionDao(): AnimeCollectionDao
 
     companion object {
@@ -604,12 +596,15 @@ abstract class OmniDatabase : RoomDatabase() {
             }
         }
 
-        fun build(context: Context): OmniDatabase = Room.databaseBuilder(
-            context.applicationContext,
-            OmniDatabase::class.java,
-            "omnistream.db",
-        )
-            .addMigrations(
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DROP TABLE IF EXISTS `media_stream_cache`")
+                db.execSQL("DROP TABLE IF EXISTS `anime_stream_cache`")
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration>
+            get() = arrayOf(
                 MIGRATION_1_2,
                 MIGRATION_2_3,
                 MIGRATION_3_4,
@@ -621,7 +616,15 @@ abstract class OmniDatabase : RoomDatabase() {
                 MIGRATION_9_10,
                 MIGRATION_10_11,
                 MIGRATION_11_12,
+                MIGRATION_12_13,
             )
+
+        fun build(context: Context): OmniDatabase = Room.databaseBuilder(
+            context.applicationContext,
+            OmniDatabase::class.java,
+            "omnistream.db",
+        )
+            .addMigrations(*ALL_MIGRATIONS)
             .build()
     }
 }

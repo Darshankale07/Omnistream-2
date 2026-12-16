@@ -108,8 +108,6 @@ class UnifiedPlayerAndDownloadsTest {
         try {
             val emptyOrchestrator = StreamOrchestrator(
                 providersSupplier = { emptyList() },
-                streamCacheDao = db.mediaStreamCacheDao(),
-                moshi = moshi,
             )
             val failingArchiveApi = object : ArchiveApi {
                 override suspend fun searchMovies(

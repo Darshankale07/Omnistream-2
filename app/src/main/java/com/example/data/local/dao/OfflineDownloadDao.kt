@@ -104,6 +104,44 @@ interface OfflineDownloadDao {
     @Query("UPDATE offline_downloads SET localSubtitlePaths = :localSubtitlePaths WHERE downloadId = :downloadId")
     suspend fun updateLocalSubtitles(downloadId: String, localSubtitlePaths: String)
 
+    @Query(
+        """
+        UPDATE offline_downloads
+        SET streamUrl = :streamUrl,
+            mimeType = :mimeType,
+            refererHeader = :refererHeader,
+            originHeader = :originHeader,
+            userAgentHeader = :userAgentHeader,
+            cookieHeader = :cookieHeader,
+            customHeadersJson = :customHeadersJson,
+            standaloneAudioUrl = :standaloneAudioUrl,
+            localAudioPath = :localAudioPath,
+            bytesDownloaded = :bytesDownloaded,
+            totalBytes = :totalBytes,
+            audioDownloadedBytes = :audioDownloadedBytes,
+            audioTotalBytes = :audioTotalBytes,
+            status = :status
+        WHERE downloadId = :downloadId
+        """,
+    )
+    suspend fun updateResolvedStream(
+        downloadId: String,
+        streamUrl: String,
+        mimeType: String,
+        refererHeader: String?,
+        originHeader: String?,
+        userAgentHeader: String?,
+        cookieHeader: String?,
+        customHeadersJson: String,
+        standaloneAudioUrl: String?,
+        localAudioPath: String?,
+        bytesDownloaded: Long,
+        totalBytes: Long,
+        audioDownloadedBytes: Long,
+        audioTotalBytes: Long,
+        status: String,
+    )
+
     @Query("DELETE FROM offline_downloads WHERE downloadId = :downloadId")
     suspend fun deleteById(downloadId: String)
 

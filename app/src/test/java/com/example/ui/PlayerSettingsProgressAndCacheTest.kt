@@ -315,8 +315,6 @@ class PlayerSettingsProgressAndCacheTest {
             aniListService = AniListService(emptyAniListApi()),
             streamCoordinator = FallbackAnimeStreamCoordinator(
                 providers = emptyList(),
-                streamCacheDao = database.animeStreamCacheDao(),
-                moshi = moshi,
             ),
             metadataCacheDao = database.animeMetadataCacheDao(),
             collectionDao = database.animeCollectionDao(),
@@ -501,21 +499,9 @@ class PlayerSettingsProgressAndCacheTest {
         }
         helper.close()
 
-        // Migrate non-destructively to v11
+        // Migrate non-destructively to v13
         val migratedDb = Room.databaseBuilder(context, OmniDatabase::class.java, dbName)
-            .addMigrations(
-                OmniDatabase.MIGRATION_1_2,
-                OmniDatabase.MIGRATION_2_3,
-                OmniDatabase.MIGRATION_3_4,
-                OmniDatabase.MIGRATION_4_5,
-                OmniDatabase.MIGRATION_5_6,
-                OmniDatabase.MIGRATION_6_7,
-                OmniDatabase.MIGRATION_7_8,
-                OmniDatabase.MIGRATION_8_9,
-                OmniDatabase.MIGRATION_9_10,
-                OmniDatabase.MIGRATION_10_11,
-                OmniDatabase.MIGRATION_11_12,
-            )
+            .addMigrations(*OmniDatabase.ALL_MIGRATIONS)
             .allowMainThreadQueries()
             .build()
 

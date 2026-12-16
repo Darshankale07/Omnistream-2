@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.media3.common.C
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.anime.data.local.entity.AnimeStreamCacheEntity
 import com.example.anime.data.remote.anilist.AniListDetailDataDto
 import com.example.anime.data.remote.anilist.AniListDetailGraphQlResponse
 import com.example.anime.data.remote.anilist.AniListGraphQlApi
@@ -127,10 +126,9 @@ class AnimePlaybackHardeningTest {
     }
 
     @Test
-    fun `http 403 on cached stream invalidates cache retries same provider once and falls back to Miruro strictly by anilistId and episodeNumber`() =
+    fun `anime coordinator always resolves fresh urls without caching and fails over cleanly via excludeProviderIds`() =
         runTest {
             var anivexaCalls = 0
-            var anivexaShouldFailOnFresh = false
             var miruroRequestedEpNumber: Int? = null
 
             val primaryProvider = object : AnimeStreamProvider {
@@ -148,10 +146,7 @@ class AnimePlaybackHardeningTest {
                     audioTrack: AnimeAudioTrack,
                 ): ProviderResult<AnimeResolvedStream> {
                     anivexaCalls++
-                    if (anivexaShouldFailOnFresh) {
-                        return ProviderResult.Failure(providerId, AnimeErrorReason.NETWORK_ERROR)
-                    }
-                    val token = if (anivexaCalls == 1) "expired-token" else "fresh-token"
+                    val token = "fresh-token-$anivexaCalls"
                     return ProviderResult.Success(
                         AnimeResolvedStream(
                             anilistId = anilistId,
@@ -206,55 +201,37 @@ class AnimePlaybackHardeningTest {
 
             val coordinator = FallbackAnimeStreamCoordinator(
                 providers = listOf(primaryProvider, fallbackProvider),
-                streamCacheDao = db.animeStreamCacheDao(),
-                moshi = moshi,
             )
 
-            // 1. Seed Room cache with initial (expiring) stream
-            val initial = coordinator.getEpisodeStream(
+            // 1. First resolution calls provider -> fresh token 1, fromCache = false
+            val first = coordinator.getEpisodeStream(
                 anilistId = 21,
                 episodeNumber = 5,
                 episodeId = "hianime-5",
                 audioTrack = AnimeAudioTrack.SUB,
             )
-            assertTrue(initial is AnimeServiceResult.Success)
-            assertEquals(
-                "https://cdn.anivexa.example/expired-token/master.m3u8",
-                (initial as AnimeServiceResult.Success).data.primaryUrl,
-            )
+            assertTrue(first is AnimeServiceResult.Success)
+            val firstSuccess = first as AnimeServiceResult.Success
+            assertFalse(firstSuccess.fromCache)
+            assertEquals("https://cdn.anivexa.example/fresh-token-1/master.m3u8", firstSuccess.data.primaryUrl)
 
-            // Confirm cache hit before 403
-            val cached = coordinator.getEpisodeStream(21, 5, "hianime-5", AnimeAudioTrack.SUB)
-            assertTrue((cached as AnimeServiceResult.Success).fromCache)
-            assertEquals(1, anivexaCalls)
-
-            // 2. Simulate HTTP 403 on cached stream -> invalidates cache and re-fetches fresh URL from Anivexa once
-            miruroRequestedEpNumber = null
-            val recoveredSame = coordinator.recoverAfterPlaybackHttpError(
-                anilistId = 21,
-                episodeNumber = 5,
-                episodeId = "hianime-5",
-                audioTrack = AnimeAudioTrack.SUB,
-                failedProviderId = "anivexa",
-                wasFromCache = true,
-                alreadyRetriedSameProvider = false,
-            )
-            assertTrue(recoveredSame is AnimeServiceResult.Success)
-            assertEquals("anivexa", (recoveredSame as AnimeServiceResult.Success).data.providerId)
-            assertEquals("https://cdn.anivexa.example/fresh-token/master.m3u8", recoveredSame.data.primaryUrl)
+            // 2. Second resolution also calls provider on demand -> fresh token 2, never stale cached token
+            val second = coordinator.getEpisodeStream(21, 5, "hianime-5", AnimeAudioTrack.SUB)
+            assertTrue(second is AnimeServiceResult.Success)
+            val secondSuccess = second as AnimeServiceResult.Success
+            assertFalse(secondSuccess.fromCache)
+            assertEquals("https://cdn.anivexa.example/fresh-token-2/master.m3u8", secondSuccess.data.primaryUrl)
             assertEquals(2, anivexaCalls)
-            assertNull(miruroRequestedEpNumber)
 
-            // 3. Simulate fresh Anivexa URL also failing with 403 -> falls back to Miruro with exact episodeNumber=5
-            anivexaShouldFailOnFresh = true
-            val recoveredFallback = coordinator.recoverAfterPlaybackHttpError(
+            // 3. Simulate mid-stream HTTP 403 -> record failure & resolve excluding failed provider -> clean failover to Miruro
+            coordinator.recordPlaybackFailure("anivexa", httpStatus = 403)
+            val recoveredFallback = coordinator.getEpisodeStream(
                 anilistId = 21,
                 episodeNumber = 5,
                 episodeId = "hianime-5",
                 audioTrack = AnimeAudioTrack.SUB,
-                failedProviderId = "anivexa",
-                wasFromCache = false,
-                alreadyRetriedSameProvider = true,
+                forceRefresh = true,
+                excludeProviderIds = setOf("anivexa"),
             )
             assertTrue(recoveredFallback is AnimeServiceResult.Success)
             val fbData = (recoveredFallback as AnimeServiceResult.Success).data
@@ -352,8 +329,6 @@ class AnimePlaybackHardeningTest {
                 aniListService = AniListService(fakeAniListApi),
                 streamCoordinator = FallbackAnimeStreamCoordinator(
                     providers = listOf(fakeProvider),
-                    streamCacheDao = db.animeStreamCacheDao(),
-                    moshi = moshi,
                 ),
                 metadataCacheDao = db.animeMetadataCacheDao(),
                 collectionDao = db.animeCollectionDao(),

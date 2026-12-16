@@ -10,8 +10,6 @@ import com.example.data.download.DownloadMediaType
 import com.example.data.download.DownloadStatus
 import com.example.data.download.DownloadedSubtitleTrack
 import com.example.data.local.OmniDatabase
-import com.example.data.local.dao.MediaStreamCacheDao
-import com.example.data.local.entity.MediaStreamCacheEntity
 import com.example.data.local.entity.OfflineDownloadEntity
 import com.example.data.remote.provider.MediaStreamProvider
 import com.example.data.remote.provider.MovieBoxStreamProvider
@@ -111,37 +109,17 @@ class MovieBoxAndDownloadsTest {
         helper.close()
 
         val migratedDb = Room.databaseBuilder(context, OmniDatabase::class.java, dbName)
-            .addMigrations(
-                OmniDatabase.MIGRATION_1_2,
-                OmniDatabase.MIGRATION_2_3,
-                OmniDatabase.MIGRATION_3_4,
-                OmniDatabase.MIGRATION_4_5,
-                OmniDatabase.MIGRATION_5_6,
-                OmniDatabase.MIGRATION_6_7,
-                OmniDatabase.MIGRATION_7_8,
-                OmniDatabase.MIGRATION_8_9,
-                OmniDatabase.MIGRATION_9_10,
-                OmniDatabase.MIGRATION_10_11,
-                OmniDatabase.MIGRATION_11_12,
-            )
+            .addMigrations(*OmniDatabase.ALL_MIGRATIONS)
             .allowMainThreadQueries()
             .build()
 
         try {
-            val restoredMedia = migratedDb.mediaStreamCacheDao().getByKey("movie:tt29383379")
-            assertNotNull(restoredMedia)
-            assertEquals("https://cdn.example.com/marco/1080p.mp4", restoredMedia!!.streamUrl)
-            assertNull(restoredMedia.cookieHeader)
-
-            migratedDb.mediaStreamCacheDao().upsert(restoredMedia.copy(cookieHeader = "signCookie=abc123"))
-            assertEquals(
-                "signCookie=abc123",
-                migratedDb.mediaStreamCacheDao().getByKey("movie:tt29383379")?.cookieHeader,
-            )
-
-            val restoredAnime = migratedDb.animeStreamCacheDao().getValidStream("16498:ep1:SUB", nowMs = 2000L)
-            assertNotNull(restoredAnime)
-            assertNull(restoredAnime!!.cookieHeader)
+            // Verify legacy expiring stream cache tables were dropped in MIGRATION_12_13
+            migratedDb.openHelper.writableDatabase.query(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('media_stream_cache','anime_stream_cache')",
+            ).use { cursor ->
+                assertEquals(0, cursor.count)
+            }
 
             // Verify new offline_downloads table supports full insert & query
             val dlEntity = OfflineDownloadEntity(
@@ -380,8 +358,6 @@ class MovieBoxAndDownloadsTest {
 
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(blockedMovieBox, healthyFallback) },
-            streamCacheDao = FakeMediaStreamCacheDao(),
-            moshi = moshi,
             circuitBreaker = breaker,
             clock = { nowMs },
         )
@@ -565,25 +541,5 @@ class MovieBoxAndDownloadsTest {
             )
             """.trimIndent(),
         )
-    }
-
-    private class FakeMediaStreamCacheDao : MediaStreamCacheDao {
-        private val store = LinkedHashMap<String, MediaStreamCacheEntity>()
-        override suspend fun getByKey(cacheKey: String): MediaStreamCacheEntity? = store[cacheKey]
-        override suspend fun upsert(entity: MediaStreamCacheEntity) {
-            store[entity.cacheKey] = entity
-        }
-
-        override suspend fun deleteByKey(cacheKey: String) {
-            store.remove(cacheKey)
-        }
-
-        override suspend fun deleteExpired(nowMs: Long) {
-            store.values.filter { it.expiresAt <= nowMs }.map { it.cacheKey }.forEach { store.remove(it) }
-        }
-
-        override suspend fun clearAll() {
-            store.clear()
-        }
     }
 }

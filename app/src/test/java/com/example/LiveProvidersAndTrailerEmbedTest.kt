@@ -322,8 +322,6 @@ class LiveProvidersAndTrailerEmbedTest {
             )
             val orchestrator = StreamOrchestrator(
                 providersSupplier = { listOf(provider) },
-                streamCacheDao = db.mediaStreamCacheDao(),
-                moshi = moshi,
             )
             val resolver = PlaybackResolver(
                 archiveApi = dummyArchiveApi(),

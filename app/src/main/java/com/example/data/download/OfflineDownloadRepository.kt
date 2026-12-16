@@ -155,7 +155,7 @@ class OfflineDownloadRepository(
         downloadEngine.pauseDownload(downloadId)
     }
 
-    suspend fun resumeDownload(downloadId: String) = withContext(Dispatchers.IO) {
+    suspend fun resumeDownload(downloadId: String): DownloadResumeResult = withContext(Dispatchers.IO) {
         downloadEngine.resumeDownload(downloadId)
     }
 

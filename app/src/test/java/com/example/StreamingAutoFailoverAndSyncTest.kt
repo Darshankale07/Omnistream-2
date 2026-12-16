@@ -220,8 +220,6 @@ class StreamingAutoFailoverAndSyncTest {
             providersSupplier = {
                 listOf(brokenProvider, hangingProvider, slowerHealthyProvider, fastestHealthyProvider, backupHealthyProvider)
             },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
             streamVerifier = fakeVerifier,
             perProviderTimeoutMs = 400L,
         )
@@ -392,8 +390,6 @@ class StreamingAutoFailoverAndSyncTest {
 
         val coordinator = FallbackAnimeStreamCoordinator(
             providers = listOf(hangingAnimeProvider),
-            streamCacheDao = db.animeStreamCacheDao(),
-            moshi = moshi,
             perProviderTimeoutMs = 300L,
             overallTimeoutMs = 450L,
         )

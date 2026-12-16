@@ -232,6 +232,22 @@ data class DownloadRequestSpec(
     }
 }
 
+data class RefreshedDownloadStream(
+    val streamUrl: String,
+    val mimeType: String,
+    val headers: AnimeStreamHeaders = AnimeStreamHeaders(),
+    val customHeaders: Map<String, String> = headers.sanitized().toRequestProperties(),
+    val standaloneAudioUrl: String? = null,
+    val subtitles: List<ExternalSubtitleTrack> = emptyList(),
+)
+
+sealed interface DownloadResumeResult {
+    data object Resumed : DownloadResumeResult
+    data object AlreadyCompleted : DownloadResumeResult
+    data object NotFound : DownloadResumeResult
+    data class Failed(val message: String) : DownloadResumeResult
+}
+
 fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 MB"
     val kb = 1024.0

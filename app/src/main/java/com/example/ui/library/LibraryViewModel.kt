@@ -373,9 +373,14 @@ class LibraryViewModel(
         viewModelScope.launch { repo.pauseDownload(downloadId) }
     }
 
-    fun resumeDownload(downloadId: String) {
+    fun resumeDownload(downloadId: String, onError: ((String) -> Unit)? = null) {
         val repo = offlineDownloadRepository ?: return
-        viewModelScope.launch { repo.resumeDownload(downloadId) }
+        viewModelScope.launch {
+            val result = repo.resumeDownload(downloadId)
+            if (result is com.example.data.download.DownloadResumeResult.Failed) {
+                onError?.invoke(result.message)
+            }
+        }
     }
 
     fun cancelDownload(downloadId: String) {

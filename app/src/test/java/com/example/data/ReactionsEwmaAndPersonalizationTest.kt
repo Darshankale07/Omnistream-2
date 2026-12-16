@@ -393,8 +393,6 @@ class ReactionsEwmaAndPersonalizationTest {
         )
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(flakyProvider, reliableProvider) },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
             mirrorHealthScorer = scorer,
             clock = { clockMs.get() },
         )

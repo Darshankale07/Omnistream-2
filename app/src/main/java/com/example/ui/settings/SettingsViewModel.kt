@@ -474,7 +474,7 @@ class SettingsViewModel(
         if (trimmed.isEmpty()) return
         viewModelScope.launch {
             container.settingsStore.saveDebridToken(service, trimmed)
-            container.streamOrchestrator.clearCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
             onDone()
         }
     }
@@ -482,7 +482,7 @@ class SettingsViewModel(
     fun clearDebridToken(service: DebridServiceType, onDone: () -> Unit) {
         viewModelScope.launch {
             container.settingsStore.clearDebridToken(service)
-            container.streamOrchestrator.clearCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
             onDone()
         }
     }
@@ -589,8 +589,8 @@ class SettingsViewModel(
             container.settingsStore.saveTmdbProxyBaseUrlOverride(cleanTmdbProxy.ifEmpty { null })
             container.settingsStore.saveEnrichmentProxyBaseUrlOverride(cleanEnrichmentProxy.ifEmpty { null })
             container.settingsStore.saveMoviesAndTvPrimaryUrlOverride(cleanMoviesAndTv.ifEmpty { null })
-            container.animeStreamCoordinator.clearStreamCache()
-            container.mediaStreamCoordinator.clearCache()
+            container.animeStreamCoordinator.clearInMemoryHealthState()
+            container.streamOrchestrator.clearInMemoryHealthState()
             container.mediaRatingsRepository.clearCaches()
             refreshAdvancedProviderState()
             onResult(true)
@@ -617,7 +617,7 @@ class SettingsViewModel(
                 return@launch
             }
             container.settingsStore.addStremioAddonManifestUrl(normalized)
-            container.streamOrchestrator.clearCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
             advancedProvidersFlow.update { it.copy(isValidatingStremioAddon = false) }
             refreshAdvancedProviderState()
             val label = manifest?.let { "${it.name} v${it.version}" } ?: normalized
@@ -628,7 +628,7 @@ class SettingsViewModel(
     fun removeStremioAddon(manifestUrl: String, onDone: () -> Unit) {
         viewModelScope.launch {
             container.settingsStore.removeStremioAddonManifestUrl(manifestUrl)
-            container.streamOrchestrator.clearCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
             refreshAdvancedProviderState()
             onDone()
         }
@@ -637,8 +637,8 @@ class SettingsViewModel(
     fun toggleJsPluginEnabled(qualifiedPluginId: String, enabled: Boolean) {
         viewModelScope.launch {
             container.settingsStore.setJsPluginEnabled(qualifiedPluginId, enabled)
-            container.streamOrchestrator.clearCache()
-            container.animeStreamCoordinator.clearStreamCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
+            container.animeStreamCoordinator.clearInMemoryHealthState()
             val updatedCatalog = runCatching {
                 container.jsPluginRepository.loadCatalog(forceRefresh = false)
             }.getOrNull()
@@ -670,8 +670,8 @@ class SettingsViewModel(
             val catalog = runCatching {
                 container.jsPluginRepository.loadCatalog(forceRefresh = true)
             }.getOrNull()
-            container.streamOrchestrator.clearCache()
-            container.animeStreamCoordinator.clearStreamCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
+            container.animeStreamCoordinator.clearInMemoryHealthState()
             providerHealthFlow.update { current ->
                 current.copy(
                     isAddingJsPluginRepo = false,
@@ -695,8 +695,8 @@ class SettingsViewModel(
             val catalog = runCatching {
                 container.jsPluginRepository.loadCatalog(forceRefresh = true)
             }.getOrNull()
-            container.streamOrchestrator.clearCache()
-            container.animeStreamCoordinator.clearStreamCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
+            container.animeStreamCoordinator.clearInMemoryHealthState()
             providerHealthFlow.update { current ->
                 current.copy(
                     jsPluginRepos = catalog?.repositories ?: current.jsPluginRepos,
@@ -789,8 +789,8 @@ class SettingsViewModel(
             val pluginCatalog = runCatching {
                 container.jsPluginRepository.loadCatalog(forceRefresh = true)
             }.getOrNull()
-            container.streamOrchestrator.clearCache()
-            container.animeStreamCoordinator.clearStreamCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
+            container.animeStreamCoordinator.clearInMemoryHealthState()
             providerHealthFlow.update { current ->
                 current.copy(
                     isRefreshingConfig = false,
@@ -830,7 +830,7 @@ class SettingsViewModel(
             val resolved = runCatching {
                 container.remoteProviderConfigRepository.refreshIfStale(forceRefresh = true)
             }.getOrNull()
-            container.streamOrchestrator.clearCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
             refreshAdvancedProviderState()
             if (trimmed.isEmpty()) {
                 onResult(true, "Reset to default GitHub providers.json URL.")
@@ -847,7 +847,7 @@ class SettingsViewModel(
             container.settingsStore.saveProvidersConfigUrlOverride(null)
             container.remoteProviderConfigRepository.clearCachedRemoteConfig()
             runCatching { container.remoteProviderConfigRepository.refreshIfStale(forceRefresh = true) }
-            container.streamOrchestrator.clearCache()
+            container.streamOrchestrator.clearInMemoryHealthState()
             refreshAdvancedProviderState()
             onDone()
         }
@@ -858,9 +858,8 @@ class SettingsViewModel(
             container.settingsStore.resetAllProviderOverrides()
             container.remoteProviderConfigRepository.clearCachedRemoteConfig()
             container.jsPluginRepository.clearCache()
-            container.animeStreamCoordinator.clearStreamCache()
-            container.mediaStreamCoordinator.clearCache()
-            container.streamOrchestrator.clearCache()
+            container.animeStreamCoordinator.clearInMemoryHealthState()
+            container.streamOrchestrator.clearInMemoryHealthState()
             container.mediaRatingsRepository.clearCaches()
             refreshAdvancedProviderState()
             onDone()

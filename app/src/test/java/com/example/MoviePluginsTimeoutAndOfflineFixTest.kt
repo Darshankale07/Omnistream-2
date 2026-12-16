@@ -137,8 +137,6 @@ class MoviePluginsTimeoutAndOfflineFixTest {
 
             val orchestrator = StreamOrchestrator(
                 providersSupplier = { listOf(timeoutProvider) },
-                streamCacheDao = db.mediaStreamCacheDao(),
-                moshi = moshi,
                 perProviderTimeoutMs = 2_000L,
                 overallTimeoutMs = 3_000L,
             )
@@ -555,8 +553,6 @@ class MoviePluginsTimeoutAndOfflineFixTest {
 
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(provider) },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
             streamVerifier = verifier,
         )
 
@@ -575,10 +571,10 @@ class MoviePluginsTimeoutAndOfflineFixTest {
     }
 
     // -------------------------------------------------------------------------
-    // 5. Reject JSON/HTML Error Payloads from HTTP 403 Soft-Fallback Queue
+    // 5. Reject All HTTP 403 Error Payloads Cleanly (HEAD -> Range GET Fallback Only)
     // -------------------------------------------------------------------------
     @Test
-    fun streamProbeVerifier_rejectsJsonAndErrorBodiesFromSoftFallback403_whileAllowingPlainCdn403() = runBlocking {
+    fun streamProbeVerifier_rejectsAllHttp403BodiesCleanly_whilePassingHead403WhenRangeGetSucceeds() = runBlocking {
         val mockClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val url = chain.request().url.toString()
@@ -607,6 +603,17 @@ class MoviePluginsTimeoutAndOfflineFixTest {
                         "text/plain",
                         "Forbidden",
                     )
+                    url.contains("/head-blocked-get-ok") -> if (chain.request().method == "HEAD") {
+                        buildResponse(chain.request(), 403, "text/plain", "Method Not Allowed")
+                    } else {
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(206)
+                            .message("Partial Content")
+                            .body(ByteArray(256) { 0x11 }.toResponseBody("video/mp4".toMediaType()))
+                            .build()
+                    }
                     else -> buildResponse(chain.request(), 404, "text/plain", "Not Found")
                 }
             }
@@ -616,24 +623,18 @@ class MoviePluginsTimeoutAndOfflineFixTest {
 
         val jsonRes = verifier.verify("https://proxy.example.org/expired-json.m3u8") as StreamProbeResult.Rejected
         assertEquals(403, jsonRes.httpStatus)
-        assertTrue(jsonRes.isJsonOrErrorPayload)
-        assertFalse("JSON 403 error payload must NOT enter soft-fallback queue", jsonRes.isSoftFallback403Eligible)
 
         val plainJsonRes = verifier.verify("https://proxy.example.org/plain-json-body.m3u8") as StreamProbeResult.Rejected
         assertEquals(403, plainJsonRes.httpStatus)
-        assertTrue(plainJsonRes.isJsonOrErrorPayload)
-        assertFalse("Text body starting with { or containing 'Invalid or expired' must NOT enter soft-fallback", plainJsonRes.isSoftFallback403Eligible)
 
         val htmlRes = verifier.verify("https://proxy.example.org/html-cf.m3u8") as StreamProbeResult.Rejected
         assertEquals(403, htmlRes.httpStatus)
-        assertTrue(htmlRes.isHtmlErrorPage)
-        assertFalse("HTML 403 challenge page must NOT enter soft-fallback", htmlRes.isSoftFallback403Eligible)
 
         val cdnRes = verifier.verify("https://proxy.example.org/cdn-protected.m3u8") as StreamProbeResult.Rejected
         assertEquals(403, cdnRes.httpStatus)
-        assertFalse(cdnRes.isHtmlErrorPage)
-        assertFalse(cdnRes.isJsonOrErrorPayload)
-        assertTrue("Clean CDN 403 rejection should stay eligible for soft-fallback", cdnRes.isSoftFallback403Eligible)
+
+        val headBlockedValid = verifier.verify("https://proxy.example.org/head-blocked-get-ok.mp4")
+        assertTrue("Valid CDN blocking HEAD must pass when Range GET succeeds", headBlockedValid is StreamProbeResult.Verified)
     }
 
     private suspend fun awaitUntil(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {

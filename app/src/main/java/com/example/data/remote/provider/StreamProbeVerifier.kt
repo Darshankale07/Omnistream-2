@@ -377,18 +377,7 @@ sealed interface StreamProbeResult {
         val reason: String,
         val httpStatus: Int? = null,
         val errorBodySnippet: String? = null,
-        val isHtmlErrorPage: Boolean = false,
-        val isJsonOrErrorPayload: Boolean = false,
-    ) : StreamProbeResult {
-        /**
-         * Some streaming CDNs / protected HLS proxies return HTTP 403 to lightweight
-         * pre-probe requests while still playing cleanly in ExoPlayer with full session headers.
-         * Keep non-HTML, non-JSON/error 403 rejections eligible for soft-fallback when 0 strictly
-         * verified streams pass.
-         */
-        val isSoftFallback403Eligible: Boolean
-            get() = httpStatus == 403 && !isHtmlErrorPage && !isJsonOrErrorPayload
-    }
+    ) : StreamProbeResult
 }
 
 interface StreamCandidateVerifier {
@@ -798,8 +787,6 @@ class HttpStreamProbeVerifier(
             reason = reason,
             httpStatus = response.code,
             errorBodySnippet = normalizedSnippet,
-            isHtmlErrorPage = isHtmlPage,
-            isJsonOrErrorPayload = isJsonOrErrorPayload,
         )
     }
 

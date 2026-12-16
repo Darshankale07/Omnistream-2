@@ -30,6 +30,7 @@ import com.example.core.UrlSecurity
 import com.example.data.local.dao.OfflineDownloadDao
 import com.example.data.local.entity.OfflineDownloadEntity
 import com.example.data.remote.provider.StreamContentFilter
+import com.example.domain.model.MediaSource
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import kotlinx.coroutines.CoroutineScope
@@ -66,6 +67,7 @@ class OmniDownloadEngine(
     private val moshi: Moshi,
     private val httpClient: OkHttpClient = OkHttpClient(),
     private val hostHeaderRulesProvider: ((String) -> Map<String, String>)? = null,
+    private val freshStreamResolver: (suspend (OfflineDownloadEntity) -> RefreshedDownloadStream?)? = null,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -76,6 +78,7 @@ class OmniDownloadEngine(
     private val headersByHost = ConcurrentHashMap<String, Map<String, String>>()
     private val titlesByDownloadId = ConcurrentHashMap<String, String>()
     private val activeAudioJobs = ConcurrentHashMap<String, Job>()
+    private val supplantedDownloadUris = ConcurrentHashMap<String, MutableSet<String>>()
 
     @Volatile
     private var wifiOnlyEnabled: Boolean = true
@@ -157,6 +160,12 @@ class OmniDownloadEngine(
 
         override fun onDownloadRemoved(downloadManager: DownloadManager, download: Download) {
             val id = download.request.id
+            val removedUri = download.request.uri.toString()
+            if (supplantedDownloadUris[id]?.remove(removedUri) == true) {
+                // Intentional in-place URI replacement during download resume:
+                // keep the Room record and already-saved companion files intact.
+                return
+            }
             activeAudioJobs.remove(id)?.cancel()
             headersByDownloadId.remove(id)
             titlesByDownloadId.remove(id)
@@ -368,17 +377,137 @@ class OmniDownloadEngine(
         }
     }
 
-    suspend fun resumeDownload(downloadId: String) {
+    suspend fun resumeDownload(downloadId: String): DownloadResumeResult {
         val existing = offlineDownloadDao.getById(downloadId)
-        if (existing != null) {
+            ?: return DownloadResumeResult.NotFound
+
+        if (DownloadStatus.fromNameOrDefault(existing.status) == DownloadStatus.COMPLETED) {
+            return DownloadResumeResult.AlreadyCompleted
+        }
+
+        val isStaticDirectSource = existing.mediaSource == MediaSource.ARCHIVE_MOVIE.name ||
+            existing.streamUrl.startsWith("content://", ignoreCase = true) ||
+            existing.mediaId.startsWith("direct_", ignoreCase = true)
+
+        val resolver = freshStreamResolver
+        if (isStaticDirectSource || resolver == null) {
             val headersMap = extractEntityHeadersMap(existing)
             registerHeaders(existing.downloadId, existing.streamUrl, headersMap)
             titlesByDownloadId[existing.downloadId] = existing.title
             if (!existing.standaloneAudioUrl.isNullOrBlank() && existing.localAudioPath.isNullOrBlank()) {
                 launchStandaloneAudioDownload(existing.downloadId, existing.standaloneAudioUrl, headersMap)
             }
+            offlineDownloadDao.updateStatus(downloadId, DownloadStatus.QUEUED.name)
+            resumeMedia3Download(downloadId)
+            return DownloadResumeResult.Resumed
         }
-        offlineDownloadDao.updateStatus(downloadId, DownloadStatus.QUEUED.name)
+
+        val refreshed = runCatching { resolver.invoke(existing) }.getOrNull()
+            ?: return DownloadResumeResult.Failed(RESUME_REFRESH_FAILED_MESSAGE)
+
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(refreshed.streamUrl)
+            ?.takeIf { isDownloadableStream(it, existing.title) }
+            ?: return DownloadResumeResult.Failed(RESUME_REFRESH_FAILED_MESSAGE)
+
+        val normalizedMime = normalizeMimeType(refreshed.mimeType, safeUrl)
+        val sanitizedHeaders = refreshed.headers.sanitized()
+        val mergedHeadersMap = LinkedHashMap<String, String>().apply {
+            putAll(sanitizedHeaders.toRequestProperties())
+            putAll(refreshed.customHeaders.filterKeys { it.isNotBlank() }.filterValues { it.isNotBlank() })
+        }
+        val customHeadersJson = serializeHeadersMap(mergedHeadersMap)
+        val safeStandaloneAudio = refreshed.standaloneAudioUrl?.let { UrlSecurity.sanitizeHttpsUrlOrNull(it) }
+        val uriChanged = !safeUrl.equals(existing.streamUrl, ignoreCase = true)
+        val audioUrlChanged = safeStandaloneAudio != existing.standaloneAudioUrl
+
+        activeAudioJobs.remove(downloadId)?.cancel()
+        if (uriChanged) {
+            headersByUrl.remove(existing.streamUrl)
+            supplantedDownloadUris.getOrPut(downloadId) { ConcurrentHashMap.newKeySet() }.add(existing.streamUrl)
+        }
+        registerHeaders(downloadId, safeUrl, mergedHeadersMap)
+        if (safeStandaloneAudio != null) {
+            registerHeaders(downloadId, safeStandaloneAudio, mergedHeadersMap)
+        }
+        titlesByDownloadId[downloadId] = existing.title
+
+        offlineDownloadDao.updateResolvedStream(
+            downloadId = downloadId,
+            streamUrl = safeUrl,
+            mimeType = normalizedMime,
+            refererHeader = sanitizedHeaders.referer,
+            originHeader = sanitizedHeaders.origin,
+            userAgentHeader = sanitizedHeaders.userAgent,
+            cookieHeader = sanitizedHeaders.cookie,
+            customHeadersJson = customHeadersJson,
+            standaloneAudioUrl = safeStandaloneAudio,
+            localAudioPath = if (audioUrlChanged) null else existing.localAudioPath,
+            bytesDownloaded = if (uriChanged) 0L else existing.bytesDownloaded,
+            totalBytes = if (uriChanged) 0L else existing.totalBytes,
+            audioDownloadedBytes = if (audioUrlChanged) 0L else existing.audioDownloadedBytes,
+            audioTotalBytes = if (audioUrlChanged) 0L else existing.audioTotalBytes,
+            status = DownloadStatus.QUEUED.name,
+        )
+
+        if (uriChanged) {
+            // Remove the stale incomplete Media3 download entry and any cached spans for the expired URI
+            // before enqueueing the freshly resolved DownloadRequest.
+            runCatching { downloadManager.removeDownload(downloadId) }
+            runCatching { downloadCache.removeResource(existing.streamUrl) }
+
+            val freshRequest = DownloadRequest.Builder(downloadId, Uri.parse(safeUrl))
+                .setMimeType(normalizedMime)
+                .setData(existing.title.trim().ifBlank { existing.mediaId }.toByteArray(Charsets.UTF_8))
+                .build()
+            runCatching {
+                downloadManager.requirements = buildRequirements(wifiOnlyEnabled)
+                downloadManager.addDownload(freshRequest)
+                downloadManager.setStopReason(downloadId, Download.STOP_REASON_NONE)
+                ensureProgressPollerRunning()
+            }.onFailure { inner ->
+                AppLogger.w("OmniDownloadEngine", "Direct DownloadManager add failed on resume", inner)
+                offlineDownloadDao.updateStatus(downloadId, DownloadStatus.FAILED.name)
+            }
+            enqueueMedia3DownloadRequest(downloadId, freshRequest)
+        } else {
+            resumeMedia3Download(downloadId)
+        }
+
+        val needsAudioFetch = safeStandaloneAudio != null &&
+            (audioUrlChanged || existing.localAudioPath.isNullOrBlank())
+        if (needsAudioFetch && safeStandaloneAudio != null) {
+            launchStandaloneAudioDownload(downloadId, safeStandaloneAudio, mergedHeadersMap)
+        }
+        if (refreshed.subtitles.isNotEmpty() && existing.localSubtitlePaths == "[]") {
+            enqueueSubtitleWorker(downloadId, refreshed.subtitles, sanitizedHeaders)
+        }
+
+        return DownloadResumeResult.Resumed
+    }
+
+    private suspend fun enqueueMedia3DownloadRequest(downloadId: String, request: DownloadRequest) {
+        runCatching {
+            downloadManager.requirements = buildRequirements(wifiOnlyEnabled)
+            DownloadService.sendAddDownload(
+                appContext,
+                OmniDownloadService::class.java,
+                request,
+                /* foreground = */ false,
+            )
+            ensureProgressPollerRunning()
+        }.onFailure { err ->
+            AppLogger.w("OmniDownloadEngine", "Foreground service add failed; falling back to direct manager", err)
+            runCatching {
+                downloadManager.addDownload(request)
+                ensureProgressPollerRunning()
+            }.onFailure { inner ->
+                AppLogger.w("OmniDownloadEngine", "Direct DownloadManager add failed", inner)
+                offlineDownloadDao.updateStatus(downloadId, DownloadStatus.FAILED.name)
+            }
+        }
+    }
+
+    private fun resumeMedia3Download(downloadId: String) {
         runCatching {
             DownloadService.sendSetStopReason(
                 appContext,
@@ -728,6 +857,8 @@ class OmniDownloadEngine(
         const val MIN_RETRY_COUNT = 3
         private const val PROGRESS_POLL_INTERVAL_MS = 1_000L
         private const val MAX_POSTER_BYTES = 5 * 1024 * 1024 // 5 MB safety cap
+        const val RESUME_REFRESH_FAILED_MESSAGE =
+            "Could not refresh download link. Check your internet connection and try again."
 
         private val singletonCaches = ConcurrentHashMap<String, Cache>()
 

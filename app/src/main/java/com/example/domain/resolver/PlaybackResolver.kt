@@ -19,7 +19,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 
-import com.example.data.remote.provider.MediaStreamCoordinator
 import com.example.data.remote.provider.StreamOrchestrator
 import com.example.domain.model.AudioLanguagePreference
 
@@ -34,7 +33,6 @@ import com.example.domain.model.AudioLanguagePreference
 class PlaybackResolver(
     private val archiveApi: ArchiveApi,
     private val iptvApi: IptvApi,
-    private val mediaStreamCoordinator: MediaStreamCoordinator? = null,
     private val streamOrchestrator: StreamOrchestrator? = null,
 ) {
     private val iptvMutex = Mutex()
@@ -47,8 +45,7 @@ class PlaybackResolver(
     }
 
     suspend fun isMediaStreamProviderConfigured(): Boolean =
-        streamOrchestrator?.hasConfiguredProvider() == true ||
-            mediaStreamCoordinator?.isConfigured() == true
+        streamOrchestrator?.hasConfiguredProvider() == true
 
     suspend fun getAvailableServers(): List<String> =
         streamOrchestrator?.getAvailableServerIds().orEmpty()
@@ -62,61 +59,8 @@ class PlaybackResolver(
         streamOrchestrator?.resetCircuit(providerId)
     }
 
-    suspend fun invalidateMediaStreamCache(
-        source: MediaSource,
-        exactId: String,
-        seasonNumber: Int? = null,
-        episodeNumber: Int? = null,
-    ) {
-        streamOrchestrator?.invalidateCache(
-            source = source,
-            exactId = exactId,
-            seasonNumber = seasonNumber,
-            episodeNumber = episodeNumber,
-        )
-        val tmdbId = exactId.trim().toLongOrNull() ?: return
-        mediaStreamCoordinator?.invalidateCache(
-            source = source,
-            tmdbId = tmdbId,
-            seasonNumber = seasonNumber ?: 0,
-            episodeNumber = episodeNumber ?: 0,
-        )
-    }
-
-    suspend fun recoverAfterHttpError(
-        source: MediaSource,
-        exactId: String,
-        seasonNumber: Int? = null,
-        episodeNumber: Int? = null,
-        failedProviderId: String?,
-        httpStatusCode: Int?,
-        wasFromCache: Boolean,
-        alreadyRetriedSameProvider: Boolean,
-        preferredAudioLanguage: AudioLanguagePreference = AudioLanguagePreference.AUTO,
-    ): PlaybackResolutionResult {
-        val orchestrator = streamOrchestrator
-        if (orchestrator != null && source.supportsStreamAdapter) {
-            return orchestrator.recoverAfterHttpError(
-                source = source,
-                exactId = exactId,
-                seasonNumber = seasonNumber,
-                episodeNumber = episodeNumber,
-                failedProviderId = failedProviderId,
-                httpStatusCode = httpStatusCode,
-                wasFromCache = wasFromCache,
-                alreadyRetriedSameProvider = alreadyRetriedSameProvider,
-                preferredAudioLanguage = preferredAudioLanguage,
-            )
-        }
-        invalidateMediaStreamCache(source, exactId, seasonNumber, episodeNumber)
-        return resolve(
-            source = source,
-            exactId = exactId,
-            seasonNumber = seasonNumber,
-            episodeNumber = episodeNumber,
-            forceRefresh = true,
-            preferredAudioLanguage = preferredAudioLanguage,
-        )
+    fun recordPlaybackFailure(providerId: String?, httpStatus: Int? = null) {
+        streamOrchestrator?.recordPlaybackFailure(providerId = providerId, httpStatus = httpStatus)
     }
 
     suspend fun resolve(
@@ -142,39 +86,18 @@ class PlaybackResolver(
             MediaSource.TMDB_TV,
             -> {
                 val orchestrator = streamOrchestrator
-                if (orchestrator != null) {
-                    return@withContext orchestrator.resolveStream(
-                        source = source,
-                        exactId = cleanId,
-                        seasonNumber = seasonNumber,
-                        episodeNumber = episodeNumber,
-                        preferredAudioLanguage = preferredAudioLanguage,
-                        preferredProviderId = preferredProviderId,
-                        excludeProviderIds = excludeProviderIds,
-                        forceRefresh = forceRefresh,
-                        expectedDurationSeconds = expectedDurationSeconds,
-                    )
-                }
-
-                // Legacy fallback path for unit tests constructing PlaybackResolver with MediaStreamCoordinator only
-                val coordinator = mediaStreamCoordinator
                     ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.INVALID_SOURCE)
-                val tmdbId = cleanId.toLongOrNull()
-                    ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
-                if (source.isSeries) {
-                    val s = seasonNumber?.takeIf { it > 0 }
-                        ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
-                    val e = episodeNumber?.takeIf { it > 0 }
-                        ?: return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
-                    coordinator.resolveEpisode(
-                        tmdbId = tmdbId,
-                        seasonNumber = s,
-                        episodeNumber = e,
-                        forceRefresh = forceRefresh,
-                    )
-                } else {
-                    coordinator.resolveMovie(tmdbId = tmdbId, forceRefresh = forceRefresh)
-                }
+                orchestrator.resolveStream(
+                    source = source,
+                    exactId = cleanId,
+                    seasonNumber = seasonNumber,
+                    episodeNumber = episodeNumber,
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    preferredProviderId = preferredProviderId,
+                    excludeProviderIds = excludeProviderIds,
+                    forceRefresh = forceRefresh,
+                    expectedDurationSeconds = expectedDurationSeconds,
+                )
             }
 
             MediaSource.TVMAZE_TV -> {

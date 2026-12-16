@@ -516,8 +516,6 @@ class StremioAndUnifiedPlayerTest {
 
             val orchestrator = StreamOrchestrator(
                 providersSupplier = { listOf(stubProvider) },
-                streamCacheDao = db.mediaStreamCacheDao(),
-                moshi = moshi,
             )
             val dummyArchiveApi = object : ArchiveApi {
                 override suspend fun searchMovies(

@@ -135,9 +135,6 @@ class AnimeRepositoryAndFallbackTest {
 
         val coordinator = FallbackAnimeStreamCoordinator(
             providers = listOf(primaryDown, fallbackUp),
-            streamCacheDao = db.animeStreamCacheDao(),
-            moshi = moshi,
-            streamTtlMs = 15L * 60L * 1000L,
             clock = { currentTimeMs },
         )
 
@@ -148,7 +145,7 @@ class AnimeRepositoryAndFallbackTest {
         assertEquals(1, primaryDown.episodeCalls)
         assertEquals(1, fallbackUp.episodeCalls)
 
-        // 2. First stream fetch resolves via Miruro fallback and stores in Room cache
+        // 2. First stream fetch resolves cleanly via Miruro fallback
         val firstStream = coordinator.getEpisodeStream(
             anilistId = 21,
             episodeNumber = 1,
@@ -159,27 +156,16 @@ class AnimeRepositoryAndFallbackTest {
         assertEquals("miruro", firstStream.data.providerId)
         assertEquals(1, fallbackUp.streamCalls)
 
-        // 3. Second stream fetch 5 minutes later returns cached HLS stream without hitting providers
+        // 3. Subsequent stream fetch 5 minutes later resolves fresh on demand (never serves stale cached URL)
         currentTimeMs += 5L * 60L * 1000L
-        val cachedStream = coordinator.getEpisodeStream(
+        val freshStream = coordinator.getEpisodeStream(
             anilistId = 21,
             episodeNumber = 1,
             episodeId = "zoro-1",
         )
-        assertTrue(cachedStream is AnimeServiceResult.Success)
-        assertTrue((cachedStream as AnimeServiceResult.Success).fromCache)
-        assertEquals("https://stream.example.com/", cachedStream.data.headers.referer)
-        assertEquals(1, fallbackUp.streamCalls)
-
-        // 4. After 15-minute TTL expires, coordinator fetches fresh stream from providers
-        currentTimeMs += 11L * 60L * 1000L
-        val refreshedStream = coordinator.getEpisodeStream(
-            anilistId = 21,
-            episodeNumber = 1,
-            episodeId = "zoro-1",
-        )
-        assertTrue(refreshedStream is AnimeServiceResult.Success)
-        assertFalse((refreshedStream as AnimeServiceResult.Success).fromCache)
+        assertTrue(freshStream is AnimeServiceResult.Success)
+        assertFalse((freshStream as AnimeServiceResult.Success).fromCache)
+        assertEquals("https://stream.example.com/", freshStream.data.headers.referer)
         assertEquals(2, fallbackUp.streamCalls)
     }
 
@@ -222,8 +208,6 @@ class AnimeRepositoryAndFallbackTest {
 
         val coordinator = FallbackAnimeStreamCoordinator(
             providers = emptyList(),
-            streamCacheDao = db.animeStreamCacheDao(),
-            moshi = moshi,
             clock = { currentTimeMs },
         )
         val repo = AnimeRepository(

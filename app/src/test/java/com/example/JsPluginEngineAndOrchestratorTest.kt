@@ -585,8 +585,6 @@ class JsPluginEngineAndOrchestratorTest {
 
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(jsEngine.asMediaStreamProvider(), emptyAddonProvider) },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
         )
 
         // 1. Released movie resolves cleanly through JS plugin with full headers preserved

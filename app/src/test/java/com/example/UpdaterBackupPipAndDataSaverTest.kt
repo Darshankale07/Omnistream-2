@@ -451,8 +451,6 @@ class UpdaterBackupPipAndDataSaverTest {
         var currentCap: Int? = 480
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(multiQualityProvider) },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
             maxVideoHeightCapProvider = { currentCap },
         )
 

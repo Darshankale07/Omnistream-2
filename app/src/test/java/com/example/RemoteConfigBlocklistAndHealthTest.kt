@@ -332,8 +332,6 @@ class RemoteConfigBlocklistAndHealthTest {
 
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(penguProvider, loginWallProvider, shortPromoMovieProvider, goodHindiProvider) },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
         )
 
         val result = orchestrator.resolveStream(

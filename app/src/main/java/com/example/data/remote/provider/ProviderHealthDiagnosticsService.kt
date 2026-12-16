@@ -116,7 +116,6 @@ data class ProviderStreamResolutionRow(
     val sampleStreamSummary: String? = null,
     val failureReason: String? = null,
     val explicitStatusBadge: String? = null,
-    val softFallbackCount: Int = 0,
     val errorDetailSnippet: String? = null,
     val consoleLogs: List<String> = emptyList(),
 ) {
@@ -181,23 +180,18 @@ data class StreamResolutionDiagnosticReport(
     val totalVerifiedPlayable: Int
         get() = rows.sumOf { it.verifiedPlayableCount }
 
-    val totalSoftFallbackQueued: Int
-        get() = rows.sumOf { it.softFallbackCount }
-
     val passingProviderCount: Int
         get() = rows.count { it.statusBadge == "OK" }
 
     fun toPlainTextLog(): String = buildString {
         appendLine("OmniStream Stream Resolution Diagnostics")
         appendLine("Tested: $testQuerySummary")
-        val softSummary = if (totalSoftFallbackQueued > 0) " • $totalSoftFallbackQueued soft-fallback" else ""
-        appendLine("Summary: $passingProviderCount/${rows.size} OK • $totalVerifiedPlayable verified / $totalRawCandidates raw$softSummary")
+        appendLine("Summary: $passingProviderCount/${rows.size} OK • $totalVerifiedPlayable verified / $totalRawCandidates raw")
         appendLine("----------------------------------------")
         rows.forEach { row ->
             append("[${row.statusBadge}] ${row.providerName} (${row.latencyMs}ms)")
-            if (row.rawCandidatesCount > 0 || row.verifiedPlayableCount > 0 || row.softFallbackCount > 0) {
-                val softPart = if (row.softFallbackCount > 0) ", soft-fallback=${row.softFallbackCount}" else ""
-                append(" [raw=${row.rawCandidatesCount}, ok=${row.verifiedPlayableCount}$softPart]")
+            if (row.rawCandidatesCount > 0 || row.verifiedPlayableCount > 0) {
+                append(" [raw=${row.rawCandidatesCount}, ok=${row.verifiedPlayableCount}]")
             }
             appendLine()
             appendLine("  -> ${row.oneLineReason}")
@@ -1029,7 +1023,6 @@ class ProviderHealthDiagnosticsService(
                         sampleStreamSummary = if (d.verifiedCount > 0) "${d.verifiedCount} playable (${d.latencyMs}ms)" else null,
                         failureReason = d.errorMessage,
                         explicitStatusBadge = d.statusBadge,
-                        softFallbackCount = d.softFallbackCount,
                         errorDetailSnippet = d.errorDetailSnippet,
                         consoleLogs = d.consoleLogs,
                     )
@@ -1049,7 +1042,6 @@ class ProviderHealthDiagnosticsService(
                             sampleStreamSummary = if (d.verifiedCount > 0) "${d.verifiedCount} playable (${d.latencyMs}ms)" else null,
                             failureReason = d.errorMessage,
                             explicitStatusBadge = d.statusBadge,
-                            softFallbackCount = d.softFallbackCount,
                             errorDetailSnippet = d.errorDetailSnippet,
                             consoleLogs = d.consoleLogs,
                         )
@@ -1182,7 +1174,6 @@ class ProviderHealthDiagnosticsService(
         }
         val verified = probeResults.filter { it.second is StreamProbeResult.Verified }
         val rejected = probeResults.mapNotNull { it.second as? StreamProbeResult.Rejected }
-        val softFallbackCount = rejected.count { it.isSoftFallback403Eligible }
         val errorDetailSnippet = rejected.firstNotNullOfOrNull { it.errorBodySnippet }?.take(200)
         val elapsed = (clock() - startedMs).coerceAtLeast(1L)
         val sampleSummary = verified.firstOrNull()?.let { (cand, res) ->
@@ -1193,8 +1184,7 @@ class ProviderHealthDiagnosticsService(
         val failureReason = if (verified.isEmpty()) {
             val firstRej = rejected.firstOrNull()
             val statusPart = firstRej?.httpStatus?.let { "HTTP $it — " }.orEmpty()
-            val softNote = if (softFallbackCount > 0) " ($softFallbackCount soft-fallback queued)" else ""
-            "0/${sampleToProbe.size} probed passed: $statusPart${firstRej?.reason ?: "Verification rejected"}$softNote"
+            "0/${sampleToProbe.size} probed passed: $statusPart${firstRej?.reason ?: "Verification rejected"}"
         } else {
             null
         }
@@ -1208,7 +1198,6 @@ class ProviderHealthDiagnosticsService(
             latencyMs = elapsed,
             sampleStreamSummary = sampleSummary,
             failureReason = failureReason,
-            softFallbackCount = softFallbackCount,
             errorDetailSnippet = errorDetailSnippet,
         )
     }

@@ -103,8 +103,6 @@ class AniListSectionUpgradeTest {
         val service = AniListService(api = api, clock = clock)
         val coordinator = FallbackAnimeStreamCoordinator(
             providers = emptyList(),
-            streamCacheDao = db.animeStreamCacheDao(),
-            moshi = moshi,
         )
         return AnimeRepository(
             aniListService = service,
@@ -362,8 +360,6 @@ class AniListSectionUpgradeTest {
         val service = AniListService(api = api, clock = { nowMs })
         val coordinator = FallbackAnimeStreamCoordinator(
             providers = emptyList(),
-            streamCacheDao = db.animeStreamCacheDao(),
-            moshi = moshi,
         )
         val animeRepo = AnimeRepository(
             aniListService = service,
@@ -576,21 +572,9 @@ class AniListSectionUpgradeTest {
         }
         supportHelper.close()
 
-        // Open with Room v9 applying full non-destructive migration chain including MIGRATION_8_9
+        // Open with Room v13 applying full non-destructive migration chain including MIGRATION_12_13
         val migratedDb = Room.databaseBuilder(context, OmniDatabase::class.java, dbName)
-            .addMigrations(
-                OmniDatabase.MIGRATION_1_2,
-                OmniDatabase.MIGRATION_2_3,
-                OmniDatabase.MIGRATION_3_4,
-                OmniDatabase.MIGRATION_4_5,
-                OmniDatabase.MIGRATION_5_6,
-                OmniDatabase.MIGRATION_6_7,
-                OmniDatabase.MIGRATION_7_8,
-                OmniDatabase.MIGRATION_8_9,
-                OmniDatabase.MIGRATION_9_10,
-                OmniDatabase.MIGRATION_10_11,
-                OmniDatabase.MIGRATION_11_12,
-            )
+            .addMigrations(*OmniDatabase.ALL_MIGRATIONS)
             .allowMainThreadQueries()
             .build()
 

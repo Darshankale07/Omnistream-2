@@ -142,37 +142,6 @@ data class AnimeDetailCacheEntity(
 }
 
 /**
- * Short-TTL Room cache for resolved HLS stream payloads keyed by anilistId + episodeId + audioTrack,
- * including explicit per-stream HTTP headers (Referer, Origin, User-Agent) and external subtitles JSON.
- */
-@Entity(
-    tableName = "anime_stream_cache",
-    indices = [Index(value = ["expiresAt"])],
-)
-data class AnimeStreamCacheEntity(
-    @PrimaryKey val cacheKey: String,
-    val anilistId: Int,
-    val episodeNumber: Int = 1,
-    val episodeId: String,
-    val audioTrack: String,
-    val providerId: String,
-    val primaryUrl: String,
-    val refererHeader: String? = null,
-    val originHeader: String? = null,
-    val userAgentHeader: String? = null,
-    val cookieHeader: String? = null,
-    val subtitlesJson: String = "[]",
-    val payloadJson: String,
-    val cachedAt: Long,
-    val expiresAt: Long,
-) {
-    companion object {
-        fun buildKey(anilistId: Int, episodeId: String, audioTrack: AnimeAudioTrack): String =
-            "$anilistId::${episodeId.trim()}::${audioTrack.name}"
-    }
-}
-
-/**
  * User's personal Anime Collection (Watching, Completed, Plan to Watch, Dropped) + last watched episode.
  */
 @Entity(

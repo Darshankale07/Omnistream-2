@@ -9,17 +9,21 @@ import com.example.anime.data.remote.anilist.AniListService
 import com.example.anime.data.remote.config.RemoteProviderConfigRepository
 import com.example.anime.data.remote.provider.FallbackAnimeStreamCoordinator
 import com.example.anime.data.repository.AnimeRepository
+import com.example.anime.domain.model.AnimeAudioTrack
+import com.example.anime.domain.model.AnimeServiceResult
+import com.example.data.download.DownloadMediaType
 import com.example.data.download.DownloadTrackInspector
 import com.example.data.download.OfflineDownloadRepository
 import com.example.data.download.OmniDownloadEngine
+import com.example.data.download.RefreshedDownloadStream
 import com.example.data.local.OmniDatabase
+import com.example.data.local.entity.OfflineDownloadEntity
 import com.example.data.remote.NetworkModule
 import com.example.anime.data.remote.anilist.AnimeIdMappingRepository
 import com.example.data.remote.enrichment.EnrichmentProxyClient
 import com.example.data.remote.provider.DebridUnrestrictor
 import com.example.data.remote.provider.HttpMediaStreamProvider
 import com.example.data.remote.provider.HttpStreamProbeVerifier
-import com.example.data.remote.provider.MediaStreamCoordinator
 import com.example.data.remote.provider.MirrorHealthScorer
 import com.example.data.remote.provider.MovieBoxStreamProvider
 import com.example.data.remote.provider.ProviderCircuitBreaker
@@ -44,10 +48,15 @@ import com.example.data.repository.LibraryRepository
 import com.example.data.repository.MediaRatingsRepository
 import com.example.data.repository.ProgressiveSearchEngine
 import com.example.data.repository.RecommendationRepository
+import com.example.data.repository.RepoResult
+import com.example.domain.model.ExternalSubtitleTrack
+import com.example.domain.model.MediaSource
+import com.example.domain.model.PlaybackResolutionResult
 import com.example.domain.resolver.PlaybackResolver
 import com.example.ui.clips.ClipsRepository
 import com.example.ui.livetv.RadioBrowserRepository
 import com.example.ui.player.PipActionController
+import com.example.ui.player.PlayerViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -169,16 +178,6 @@ class AppContainer(context: Context) {
             )
         }
 
-    val mediaStreamCoordinator: MediaStreamCoordinator = MediaStreamCoordinator(
-        primaryProvider = HttpMediaStreamProvider(
-            httpClient = networkModule.mediaHttpClient,
-            moshi = networkModule.moshi,
-            baseUrlProvider = { remoteProviderConfigRepository.getMoviesAndTvPrimaryBaseUrl() },
-        ),
-        streamCacheDao = database.mediaStreamCacheDao(),
-        moshi = networkModule.moshi,
-    )
-
     val streamProbeVerifier: HttpStreamProbeVerifier = HttpStreamProbeVerifier(
         baseHttpClient = networkModule.mediaHttpClient,
     )
@@ -279,8 +278,6 @@ class AppContainer(context: Context) {
                 }
             }
         },
-        streamCacheDao = database.mediaStreamCacheDao(),
-        moshi = networkModule.moshi,
         circuitBreaker = providerCircuitBreaker,
         mirrorHealthScorer = mirrorHealthScorer,
         streamVerifier = streamProbeVerifier,
@@ -299,7 +296,6 @@ class AppContainer(context: Context) {
     val playbackResolver: PlaybackResolver = PlaybackResolver(
         archiveApi = networkModule.archiveApi,
         iptvApi = networkModule.iptvApi,
-        mediaStreamCoordinator = mediaStreamCoordinator,
         streamOrchestrator = streamOrchestrator,
     )
 
@@ -409,8 +405,6 @@ class AppContainer(context: Context) {
                 }
             }
         },
-        streamCacheDao = database.animeStreamCacheDao(),
-        moshi = networkModule.moshi,
         circuitBreaker = providerCircuitBreaker,
         streamVerifier = streamProbeVerifier,
     )
@@ -431,6 +425,7 @@ class AppContainer(context: Context) {
         moshi = networkModule.moshi,
         httpClient = networkModule.mediaHttpClient,
         hostHeaderRulesProvider = { host -> remoteProviderConfigRepository.resolveHeaderRulesForHost(host) },
+        freshStreamResolver = { entity -> resolveFreshDownloadStream(entity) },
     ).also { engine ->
         appScope.launch {
             runCatching {
@@ -517,13 +512,138 @@ class AppContainer(context: Context) {
         .crossfade(200)
         .build()
 
+    private suspend fun resolveFreshDownloadStream(entity: OfflineDownloadEntity): RefreshedDownloadStream? {
+        if (!PlayerViewModel.isDeviceOnline(appContext)) return null
+        val mediaType = DownloadMediaType.fromNameOrDefault(entity.mediaType)
+        val source = MediaSource.fromNameOrNull(entity.mediaSource) ?: when (mediaType) {
+            DownloadMediaType.ANIME -> MediaSource.ANIME
+            DownloadMediaType.SERIES -> MediaSource.CINEMETA_SERIES
+            DownloadMediaType.MOVIE -> MediaSource.CINEMETA_MOVIE
+        }
+
+        if (source == MediaSource.ANIME) {
+            val anilistId = entity.mediaId.toIntOrNull() ?: return null
+            val epNum = (entity.episode ?: 1).coerceAtLeast(1)
+            val epId = entity.episodeId?.takeIf { it.isNotBlank() } ?: "ep-$epNum"
+            val audioTrack = if (entity.audioLanguage.contains("dub", ignoreCase = true)) {
+                AnimeAudioTrack.DUB
+            } else {
+                AnimeAudioTrack.SUB
+            }
+            val result = animeRepository.getEpisodeStream(
+                anilistId = anilistId,
+                episodeNumber = epNum,
+                episodeId = epId,
+                audioTrack = audioTrack,
+                forceRefresh = true,
+            )
+            val stream = (result as? AnimeServiceResult.Success)?.data ?: return null
+
+            val matchingAudioVariant = stream.availableAudioVariants.firstOrNull { variant ->
+                variant.label.equals(entity.audioLanguage, ignoreCase = true) ||
+                    (entity.audioLanguage.contains("hindi", ignoreCase = true) &&
+                        (variant.languageCode.equals("hi", ignoreCase = true) ||
+                            variant.label.contains("hindi", ignoreCase = true)))
+            }
+            val cleanRequestedQuality = entity.qualityLabel.replace("(Data Saver)", "", ignoreCase = true).trim()
+            val matchingQualitySource = stream.sources.firstOrNull { src ->
+                src.quality.equals(entity.qualityLabel, ignoreCase = true) ||
+                    src.quality.equals(cleanRequestedQuality, ignoreCase = true) ||
+                    (cleanRequestedQuality.isNotBlank() && src.quality.contains(cleanRequestedQuality, ignoreCase = true))
+            }
+
+            val chosenUrl = matchingAudioVariant?.streamUrl
+                ?: matchingQualitySource?.url
+                ?: stream.primaryUrl
+            val chosenHeaders = matchingAudioVariant?.headers ?: stream.headers
+            val chosenRequestHeaders = if (matchingAudioVariant != null) {
+                matchingAudioVariant.headers.toRequestProperties()
+            } else {
+                stream.requestHeaders.ifEmpty { stream.headers.toRequestProperties() }
+            }
+            val chosenMime = when {
+                chosenUrl.contains(".m3u8", ignoreCase = true) -> "application/x-mpegURL"
+                chosenUrl.contains(".mpd", ignoreCase = true) -> "application/dash+xml"
+                chosenUrl.contains(".mkv", ignoreCase = true) -> "video/x-matroska"
+                else -> "video/mp4"
+            }
+            val subs = stream.subtitles.map { sub ->
+                ExternalSubtitleTrack(
+                    label = sub.label,
+                    url = sub.url,
+                    mimeType = sub.mimeType,
+                    language = sub.lang,
+                )
+            }
+            return RefreshedDownloadStream(
+                streamUrl = chosenUrl,
+                mimeType = chosenMime,
+                headers = chosenHeaders,
+                customHeaders = chosenRequestHeaders,
+                standaloneAudioUrl = if (matchingAudioVariant == null) stream.standaloneAudioUrl else null,
+                subtitles = subs,
+            )
+        }
+
+        val streamLookupId = if (source.supportsStreamAdapter && !entity.mediaId.startsWith("tt", ignoreCase = true)) {
+            val detailsRes = runCatching { catalogRepository.getDetails(source, entity.mediaId) }.getOrNull()
+            (detailsRes as? RepoResult.Success)?.data?.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
+                ?: entity.mediaId
+        } else {
+            entity.mediaId
+        }
+
+        val res = playbackResolver.resolve(
+            source = source,
+            exactId = streamLookupId,
+            seasonNumber = entity.season,
+            episodeNumber = entity.episode,
+            forceRefresh = true,
+        )
+        val playback = (res as? PlaybackResolutionResult.Success)?.playback ?: return null
+
+        val matchingAudioVariant = playback.availableAudioVariants.firstOrNull { variant ->
+            variant.label.equals(entity.audioLanguage, ignoreCase = true) ||
+                (entity.audioLanguage.contains("hindi", ignoreCase = true) &&
+                    (variant.languageCode.equals("hi", ignoreCase = true) ||
+                        variant.label.contains("hindi", ignoreCase = true)))
+        }
+        val cleanRequestedQuality = entity.qualityLabel.replace("(Data Saver)", "", ignoreCase = true).trim()
+        val matchingQuality = playback.availableQualities.firstOrNull { opt ->
+            opt.label.equals(entity.qualityLabel, ignoreCase = true) ||
+                opt.label.equals(cleanRequestedQuality, ignoreCase = true) ||
+                (cleanRequestedQuality.isNotBlank() && opt.label.contains(cleanRequestedQuality, ignoreCase = true))
+        }
+
+        val chosenUrl = matchingAudioVariant?.streamUrl
+            ?: matchingQuality?.streamUrl
+            ?: playback.streamUrl
+        val chosenMime = matchingAudioVariant?.mimeType
+            ?: matchingQuality?.mimeType
+            ?: playback.mimeType
+        val chosenHeaders = matchingAudioVariant?.headers
+            ?: matchingQuality?.headers
+            ?: playback.headers
+        val chosenRequestHeaders = matchingAudioVariant?.headers?.toRequestProperties()
+            ?: matchingQuality?.effectiveHeadersMap()
+            ?: playback.effectiveHeadersMap()
+
+        return RefreshedDownloadStream(
+            streamUrl = chosenUrl,
+            mimeType = chosenMime,
+            headers = chosenHeaders,
+            customHeaders = chosenRequestHeaders,
+            standaloneAudioUrl = if (matchingAudioVariant == null) playback.standaloneAudioUrl else null,
+            subtitles = playback.externalSubtitles,
+        )
+    }
+
     @OptIn(ExperimentalCoilApi::class)
     suspend fun clearAllCaches() {
         catalogRepository.clearCache()
         mediaRatingsRepository.clearCaches()
         airingScheduleRepository.clearCache()
-        mediaStreamCoordinator.clearCache()
-        streamOrchestrator.clearCache()
+        streamOrchestrator.clearInMemoryHealthState()
         animeRepository.clearCaches()
         skipSegmentsRepository.clearCache()
         remoteProviderConfigRepository.clearCachedRemoteConfig()

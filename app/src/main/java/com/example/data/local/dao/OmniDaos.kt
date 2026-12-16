@@ -11,7 +11,6 @@ import com.example.data.local.entity.EpisodeProgressEntity
 import com.example.data.local.entity.ImdbChartCacheEntity
 import com.example.data.local.entity.MediaCollectionEntity
 import com.example.data.local.entity.MediaRatingsCacheEntity
-import com.example.data.local.entity.MediaStreamCacheEntity
 import com.example.data.local.entity.PlaybackHistoryEntity
 import com.example.data.local.entity.WatchAvailabilityCacheEntity
 import com.example.data.local.entity.WatchlistEntity
@@ -191,24 +190,6 @@ interface EpisodeProgressDao {
     suspend fun deleteForShow(mediaKey: String)
 
     @Query("DELETE FROM episode_progress")
-    suspend fun clearAll()
-}
-
-@Dao
-interface MediaStreamCacheDao {
-    @Query("SELECT * FROM media_stream_cache WHERE cacheKey = :cacheKey LIMIT 1")
-    suspend fun getByKey(cacheKey: String): MediaStreamCacheEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(entity: MediaStreamCacheEntity)
-
-    @Query("DELETE FROM media_stream_cache WHERE cacheKey = :cacheKey")
-    suspend fun deleteByKey(cacheKey: String)
-
-    @Query("DELETE FROM media_stream_cache WHERE expiresAt <= :nowMs")
-    suspend fun deleteExpired(nowMs: Long)
-
-    @Query("DELETE FROM media_stream_cache")
     suspend fun clearAll()
 }
 

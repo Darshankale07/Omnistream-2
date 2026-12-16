@@ -152,8 +152,6 @@ class FourCriticalBugFixesTest {
 
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(hungProvider, fastProvider) },
-            streamCacheDao = database.mediaStreamCacheDao(),
-            moshi = moshi,
             streamVerifier = verifier,
             perProviderTimeoutMs = 2_000L,
             overallTimeoutMs = 5_000L,
@@ -204,8 +202,6 @@ class FourCriticalBugFixesTest {
 
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(stalledProvider) },
-            streamCacheDao = database.mediaStreamCacheDao(),
-            moshi = moshi,
             perProviderTimeoutMs = 400L,
             overallTimeoutMs = 600L,
         )
@@ -296,8 +292,6 @@ class FourCriticalBugFixesTest {
 
         val coordinator = FallbackAnimeStreamCoordinator(
             providersSupplier = { listOf(hungAnimeProvider, fastAnimeProvider) },
-            streamCacheDao = database.animeStreamCacheDao(),
-            moshi = moshi,
             streamVerifier = verifier,
             perProviderTimeoutMs = 2_000L,
             overallTimeoutMs = 5_000L,

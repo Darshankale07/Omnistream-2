@@ -39,7 +39,9 @@ import com.example.data.remote.dto.TvMazeScheduleEntryDto
 import com.example.data.remote.dto.TvMazeSearchResultDto
 import com.example.data.remote.dto.TvMazeShowDto
 import com.example.data.remote.provider.HttpMediaStreamProvider
-import com.example.data.remote.provider.MediaStreamCoordinator
+import com.example.data.remote.provider.StreamCandidateVerifier
+import com.example.data.remote.provider.StreamOrchestrator
+import com.example.data.remote.provider.StreamProbeResult
 import com.example.data.repository.CatalogRepository
 import com.example.data.repository.LibraryRepository
 import com.example.data.repository.RepoResult
@@ -504,15 +506,26 @@ class MoviesAndTvUpgradeTest {
             moshi = moshi,
             baseUrlProvider = { "https://stream.omnistream.example" },
         )
-        val coordinator = MediaStreamCoordinator(
-            primaryProvider = provider,
-            streamCacheDao = database.mediaStreamCacheDao(),
-            moshi = moshi,
+        val passThroughVerifier = object : StreamCandidateVerifier {
+            override suspend fun verify(
+                streamUrl: String,
+                headers: Map<String, String>,
+                expectedDurationSeconds: Long?,
+                isLive: Boolean,
+            ): StreamProbeResult = StreamProbeResult.Verified(
+                latencyMs = 10L,
+                resolvedUrl = streamUrl,
+                detectedMimeType = "application/x-mpegURL",
+            )
+        }
+        val orchestrator = StreamOrchestrator(
+            providersSupplier = { listOf(provider) },
+            streamVerifier = passThroughVerifier,
         )
         val resolver = PlaybackResolver(
             archiveApi = EmptyArchiveApi(),
             iptvApi = EmptyIptvApi(),
-            mediaStreamCoordinator = coordinator,
+            streamOrchestrator = orchestrator,
         )
 
         // 1. Movie resolves by exact tmdbId with headers & external .vtt subtitles
@@ -527,19 +540,15 @@ class MoviesAndTvUpgradeTest {
         assertEquals("en", movieStream.externalSubtitles.first().language)
         assertFalse(movieStream.fromCache)
 
-        // 2. Second resolution serves from Room stream cache without another network hit
-        val cachedMovieRes = resolver.resolve(MediaSource.TMDB_MOVIE, "603")
-        assertTrue(cachedMovieRes is PlaybackResolutionResult.Success)
-        assertTrue((cachedMovieRes as PlaybackResolutionResult.Success).playback.fromCache)
-        assertEquals(1, networkCalls.get())
-
-        // 3. Cache invalidation + forceRefresh fetches fresh URL (simulating HTTP 403 recovery)
-        resolver.invalidateMediaStreamCache(MediaSource.TMDB_MOVIE, "603")
-        val refreshedRes = resolver.resolve(MediaSource.TMDB_MOVIE, "603", forceRefresh = true)
-        assertTrue(refreshedRes is PlaybackResolutionResult.Success)
+        // 2. Second resolution fetches a fresh URL on demand (no stale Room URL caching)
+        val freshMovieRes = resolver.resolve(MediaSource.TMDB_MOVIE, "603")
+        assertTrue(freshMovieRes is PlaybackResolutionResult.Success)
+        val refreshedPlayback = (freshMovieRes as PlaybackResolutionResult.Success).playback
+        assertFalse(refreshedPlayback.fromCache)
+        assertEquals(2, networkCalls.get())
         assertEquals(
             "https://cdn.omnistream.example/movie/603/v2/master.m3u8",
-            (refreshedRes as PlaybackResolutionResult.Success).playback.streamUrl,
+            refreshedPlayback.streamUrl,
         )
 
         // 4. TV episode resolves strictly by tmdbId + season + episode
@@ -559,10 +568,10 @@ class MoviesAndTvUpgradeTest {
         assertTrue(insecureRes is PlaybackResolutionResult.Failure)
         assertEquals(PlaybackErrorReason.NON_HTTPS_STREAM, (insecureRes as PlaybackResolutionResult.Failure).reason)
 
-        // 7. TVmaze IDs are NEVER sent to MediaStreamProvider (prevents cross-ID mismatch)
+        // 7. TVmaze ID with no matching stream fails cleanly (no fuzzy fallback)
         val tvMazeRes = resolver.resolve(MediaSource.TVMAZE_TV, "169", seasonNumber = 1, episodeNumber = 1)
         assertTrue(tvMazeRes is PlaybackResolutionResult.Failure)
-        assertEquals(PlaybackErrorReason.INVALID_SOURCE, (tvMazeRes as PlaybackResolutionResult.Failure).reason)
+        assertEquals(PlaybackErrorReason.NO_PLAYABLE_STREAM, (tvMazeRes as PlaybackResolutionResult.Failure).reason)
 
         // 8. TMDB_TV without season/episode is strictly rejected
         val missingEpRes = resolver.resolve(MediaSource.TMDB_TV, "1396")

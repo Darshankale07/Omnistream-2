@@ -40,7 +40,7 @@ import kotlinx.coroutines.withContext
 /**
  * Single entry point for Anime discovery, detail metadata, episode/HLS resolution, and User Collection.
  * - Long TTL (6h) for AniList metadata to respect rate limits and keep load times instant.
- * - Short TTL (15m) for resolved stream links managed by FallbackAnimeStreamCoordinator.
+ * - Fresh stream URLs resolved on demand by FallbackAnimeStreamCoordinator (never persisted to disk).
  */
 class AnimeRepository(
     private val aniListService: AniListService,
@@ -263,24 +263,9 @@ class AnimeRepository(
             excludeProviderIds = excludeProviderIds,
         )
 
-    suspend fun recoverStreamAfterHttpError(
-        anilistId: Int,
-        episodeNumber: Int,
-        episodeId: String,
-        audioTrack: AnimeAudioTrack,
-        failedProviderId: String,
-        wasFromCache: Boolean,
-        alreadyRetriedSameProvider: Boolean,
-    ): AnimeServiceResult<AnimeResolvedStream> =
-        streamCoordinator.recoverAfterPlaybackHttpError(
-            anilistId = anilistId,
-            episodeNumber = episodeNumber,
-            episodeId = episodeId,
-            audioTrack = audioTrack,
-            failedProviderId = failedProviderId,
-            wasFromCache = wasFromCache,
-            alreadyRetriedSameProvider = alreadyRetriedSameProvider,
-        )
+    fun recordPlaybackFailure(providerId: String?, httpStatus: Int? = null) {
+        streamCoordinator.recordPlaybackFailure(providerId = providerId, httpStatus = httpStatus)
+    }
 
     suspend fun testProviderConnection(
         providerId: String,
@@ -471,7 +456,7 @@ class AnimeRepository(
     suspend fun clearCaches() = withContext(Dispatchers.IO) {
         metadataCacheDao.clearAllFeeds()
         metadataCacheDao.clearAllDetails()
-        streamCoordinator.clearStreamCache()
+        streamCoordinator.clearInMemoryHealthState()
     }
 
     private fun AnimeItem.toFeedCacheEntity(

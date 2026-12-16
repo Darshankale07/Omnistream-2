@@ -3,8 +3,6 @@ package com.example.data.remote.provider
 import com.example.anime.domain.model.AnimeStreamHeaders
 import com.example.core.AppLogger
 import com.example.core.UrlSecurity
-import com.example.data.local.dao.MediaStreamCacheDao
-import com.example.data.local.entity.MediaStreamCacheEntity
 import com.example.domain.model.ExternalSubtitleTrack
 import com.example.domain.model.MediaSource
 import com.example.domain.model.PlaybackErrorReason
@@ -13,7 +11,6 @@ import com.example.domain.model.ResolvedPlayback
 import com.example.domain.model.StreamAudioVariant
 import com.squareup.moshi.Json
 import com.squareup.moshi.Moshi
-import com.squareup.moshi.Types
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -61,13 +58,6 @@ data class MediaStreamResponseDto(
     val dubs: List<MediaStreamVariantDto>? = null,
     val subtitles: List<MediaStreamSubtitleDto>? = null,
     val tracks: List<MediaStreamSubtitleDto>? = null,
-)
-
-data class CachedSubtitleDto(
-    val label: String,
-    val url: String,
-    val mimeType: String,
-    val language: String? = null,
 )
 
 /**
@@ -346,183 +336,5 @@ class HttpMediaStreamProvider(
 
     companion object {
         const val PROVIDER_ID = "media_hls"
-    }
-}
-
-/**
- * Coordinates strict exact-ID Movie/TV stream resolution with Room caching (15 min TTL)
- * and HTTP 403/404/410 cache invalidation.
- */
-class MediaStreamCoordinator(
-    private val primaryProvider: MediaStreamProvider,
-    private val streamCacheDao: MediaStreamCacheDao,
-    moshi: Moshi,
-    private val cacheTtlMs: Long = DEFAULT_STREAM_CACHE_TTL_MS,
-    private val clock: () -> Long = { System.currentTimeMillis() },
-) {
-    private val subtitleListType = Types.newParameterizedType(List::class.java, CachedSubtitleDto::class.java)
-    private val subtitleListAdapter = moshi.adapter<List<CachedSubtitleDto>>(subtitleListType)
-
-    suspend fun isConfigured(): Boolean = primaryProvider.isConfigured()
-
-    suspend fun resolveMovie(
-        tmdbId: Long,
-        forceRefresh: Boolean = false,
-    ): PlaybackResolutionResult = resolveInternal(
-        source = MediaSource.TMDB_MOVIE,
-        tmdbId = tmdbId,
-        seasonNumber = 0,
-        episodeNumber = 0,
-        forceRefresh = forceRefresh,
-    )
-
-    suspend fun resolveEpisode(
-        tmdbId: Long,
-        seasonNumber: Int,
-        episodeNumber: Int,
-        forceRefresh: Boolean = false,
-    ): PlaybackResolutionResult = resolveInternal(
-        source = MediaSource.TMDB_TV,
-        tmdbId = tmdbId,
-        seasonNumber = seasonNumber,
-        episodeNumber = episodeNumber,
-        forceRefresh = forceRefresh,
-    )
-
-    suspend fun invalidateCache(
-        source: MediaSource,
-        tmdbId: Long,
-        seasonNumber: Int = 0,
-        episodeNumber: Int = 0,
-    ) = withContext(Dispatchers.IO) {
-        val key = buildCacheKey(source, tmdbId, seasonNumber, episodeNumber)
-        streamCacheDao.deleteByKey(key)
-    }
-
-    suspend fun clearCache() = withContext(Dispatchers.IO) {
-        streamCacheDao.clearAll()
-    }
-
-    private suspend fun resolveInternal(
-        source: MediaSource,
-        tmdbId: Long,
-        seasonNumber: Int,
-        episodeNumber: Int,
-        forceRefresh: Boolean,
-    ): PlaybackResolutionResult = withContext(Dispatchers.IO) {
-        if (tmdbId <= 0L) {
-            return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
-        }
-        if (source == MediaSource.TMDB_TV && (seasonNumber <= 0 || episodeNumber <= 0)) {
-            return@withContext PlaybackResolutionResult.Failure(PlaybackErrorReason.ID_MISMATCH)
-        }
-
-        val now = clock()
-        val cacheKey = buildCacheKey(source, tmdbId, seasonNumber, episodeNumber)
-
-        if (forceRefresh) {
-            streamCacheDao.deleteByKey(cacheKey)
-        } else {
-            val cached = streamCacheDao.getByKey(cacheKey)
-            if (cached != null && cached.expiresAt > now) {
-                val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(cached.streamUrl)
-                if (safeUrl != null) {
-                    val subs = parseCachedSubtitles(cached.subtitlesJson)
-                    return@withContext PlaybackResolutionResult.Success(
-                        ResolvedPlayback(
-                            exactId = tmdbId.toString(),
-                            source = source,
-                            title = tmdbId.toString(),
-                            streamUrl = safeUrl,
-                            mimeType = cached.mimeType,
-                            durationSeconds = null,
-                            isLive = false,
-                            externalSubtitles = subs,
-                            headers = AnimeStreamHeaders(
-                                referer = cached.refererHeader,
-                                origin = cached.originHeader,
-                                userAgent = cached.userAgentHeader,
-                                cookie = cached.cookieHeader,
-                            ).sanitized(),
-                            providerId = cached.providerId,
-                            seasonNumber = if (source == MediaSource.TMDB_TV) cached.seasonNumber else null,
-                            episodeNumber = if (source == MediaSource.TMDB_TV) cached.episodeNumber else null,
-                            fromCache = true,
-                        ),
-                    )
-                }
-            }
-        }
-
-        val fresh = if (source == MediaSource.TMDB_MOVIE) {
-            primaryProvider.resolveMovieStream(tmdbId)
-        } else {
-            primaryProvider.resolveEpisodeStream(tmdbId, seasonNumber, episodeNumber)
-        }
-
-        if (fresh is PlaybackResolutionResult.Success) {
-            val playback = fresh.playback
-            val subsJson = subtitleListAdapter.toJson(
-                playback.externalSubtitles.map {
-                    CachedSubtitleDto(
-                        label = it.label,
-                        url = it.url,
-                        mimeType = it.mimeType,
-                        language = it.language,
-                    )
-                },
-            )
-            streamCacheDao.upsert(
-                MediaStreamCacheEntity(
-                    cacheKey = cacheKey,
-                    tmdbId = tmdbId,
-                    mediaType = source.name,
-                    seasonNumber = seasonNumber,
-                    episodeNumber = episodeNumber,
-                    providerId = playback.providerId ?: primaryProvider.providerId,
-                    streamUrl = playback.streamUrl,
-                    mimeType = playback.mimeType,
-                    refererHeader = playback.headers.referer,
-                    originHeader = playback.headers.origin,
-                    userAgentHeader = playback.headers.userAgent,
-                    cookieHeader = playback.headers.cookie,
-                    subtitlesJson = subsJson,
-                    cachedAt = now,
-                    expiresAt = now + cacheTtlMs,
-                ),
-            )
-        }
-        fresh
-    }
-
-    private fun parseCachedSubtitles(rawJson: String): List<ExternalSubtitleTrack> {
-        return try {
-            subtitleListAdapter.fromJson(rawJson).orEmpty().mapNotNull { dto ->
-                val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(dto.url) ?: return@mapNotNull null
-                ExternalSubtitleTrack(
-                    label = dto.label,
-                    url = safeUrl,
-                    mimeType = dto.mimeType,
-                    language = dto.language,
-                )
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    companion object {
-        const val DEFAULT_STREAM_CACHE_TTL_MS: Long = 15L * 60L * 1000L
-
-        fun buildCacheKey(
-            source: MediaSource,
-            tmdbId: Long,
-            seasonNumber: Int = 0,
-            episodeNumber: Int = 0,
-        ): String = if (source == MediaSource.TMDB_TV) {
-            "tv:$tmdbId:s$seasonNumber:e$episodeNumber"
-        } else {
-            "movie:$tmdbId"
-        }
     }
 }

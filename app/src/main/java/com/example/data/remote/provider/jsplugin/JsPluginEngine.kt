@@ -434,20 +434,17 @@ data class JsPluginDiagnosticResult(
     val verifiedCount: Int,
     val latencyMs: Long,
     val errorMessage: String? = null,
-    val softFallbackCount: Int = 0,
     val errorDetailSnippet: String? = null,
     val consoleLogs: List<String> = emptyList(),
-    val statusBadge: String = classifyPluginStatus(verifiedCount, rawCandidateCount, errorMessage, softFallbackCount),
+    val statusBadge: String = classifyPluginStatus(verifiedCount, rawCandidateCount, errorMessage),
 ) {
     companion object {
         fun classifyPluginStatus(
             verifiedCount: Int,
             rawCandidateCount: Int,
             errorMessage: String?,
-            softFallbackCount: Int = 0,
         ): String {
             if (verifiedCount > 0) return "OK"
-            if (softFallbackCount > 0) return "403"
             val err = errorMessage?.lowercase().orEmpty()
             return when {
                 err.contains("timed out") || err.contains("timeout") -> "Timeout"
@@ -696,7 +693,6 @@ class JsPluginEngine(
                         )
                     }
                     var verifiedCount = 0
-                    var softFallbackCount = 0
                     var verifyErr: String? = null
                     var detailSnippet: String? = exec.errorMessage
                         ?.takeIf { it.startsWith("JS Error:", ignoreCase = true) }
@@ -708,9 +704,6 @@ class JsPluginEngine(
                             when (val probe = verifier.verify(cand.url, cand.headers)) {
                                 is StreamProbeResult.Verified -> verifiedCount++
                                 is StreamProbeResult.Rejected -> {
-                                    if (probe.isSoftFallback403Eligible) {
-                                        softFallbackCount++
-                                    }
                                     if (verifyErr == null) {
                                         val statusPrefix = probe.httpStatus?.let { "HTTP $it — " }.orEmpty()
                                         verifyErr = "$statusPrefix${probe.reason}"
@@ -734,11 +727,6 @@ class JsPluginEngine(
                         detailSnippet = "console: ${capturedLogs.joinToString(" | ")}".take(200)
                     }
 
-                    val softFallbackSuffix = if (verifiedCount == 0 && softFallbackCount > 0) {
-                        " ($softFallbackCount soft-fallback queued)"
-                    } else {
-                        ""
-                    }
                     JsPluginDiagnosticResult(
                         pluginId = plugin.id,
                         pluginName = plugin.name,
@@ -748,10 +736,9 @@ class JsPluginEngine(
                         latencyMs = exec.latencyMs,
                         errorMessage = when {
                             exec.candidates.isEmpty() -> exec.errorMessage ?: "0 streams"
-                            verifiedCount == 0 && verifyErr != null -> "Verify failed: $verifyErr$softFallbackSuffix"
+                            verifiedCount == 0 && verifyErr != null -> "Verify failed: $verifyErr"
                             else -> null
                         },
-                        softFallbackCount = softFallbackCount,
                         errorDetailSnippet = detailSnippet?.take(200),
                         consoleLogs = capturedLogs,
                     )

@@ -201,31 +201,6 @@ data class EpisodeProgressEntity(
 }
 
 @Entity(
-    tableName = "media_stream_cache",
-    indices = [Index(value = ["expiresAt"])],
-)
-data class MediaStreamCacheEntity(
-    @PrimaryKey val cacheKey: String,
-    val tmdbId: Long,
-    val mediaType: String,
-    val seasonNumber: Int,
-    val episodeNumber: Int,
-    val providerId: String,
-    val streamUrl: String,
-    val mimeType: String,
-    val refererHeader: String?,
-    val originHeader: String?,
-    val userAgentHeader: String?,
-    val cookieHeader: String? = null,
-    val subtitlesJson: String,
-    val cachedAt: Long,
-    val expiresAt: Long,
-    val contentId: String = "",
-    val audioVariant: String = "auto",
-    val variantsJson: String = "[]",
-)
-
-@Entity(
     tableName = "media_ratings_cache",
     indices = [Index(value = ["expiresAt"])],
 )

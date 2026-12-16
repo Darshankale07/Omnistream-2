@@ -348,8 +348,6 @@ class OnDeviceStreamingArchitectureTest {
 
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(englishFast, hindiProvider, backupProvider) },
-            streamCacheDao = database.mediaStreamCacheDao(),
-            moshi = moshi,
             streamVerifier = verifier,
         )
 

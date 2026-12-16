@@ -90,8 +90,6 @@ class StreamResolutionFixAndDiagnosticsTest {
 
         val orchestrator = StreamOrchestrator(
             providersSupplier = { listOf(emptyProvider) },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
         )
 
         val result = orchestrator.resolveStream(

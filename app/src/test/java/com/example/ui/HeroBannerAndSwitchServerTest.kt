@@ -223,8 +223,6 @@ class HeroBannerAndSwitchServerTest {
 
             val orchestrator = StreamOrchestrator(
                 providersSupplier = { listOf(slowPrimary, fastMirror, unconfiguredPlaceholder) },
-                streamCacheDao = db.mediaStreamCacheDao(),
-                moshi = moshi,
                 circuitBreaker = breaker,
                 clock = { now },
             )
@@ -307,8 +305,6 @@ class HeroBannerAndSwitchServerTest {
         try {
             val emptyOrchestrator = StreamOrchestrator(
                 providersSupplier = { emptyList() },
-                streamCacheDao = db.mediaStreamCacheDao(),
-                moshi = moshi,
             )
             val resolver = PlaybackResolver(
                 archiveApi = dummyArchiveApi(),
@@ -507,8 +503,6 @@ class HeroBannerAndSwitchServerTest {
         try {
             val emptyOrchestrator = StreamOrchestrator(
                 providersSupplier = { emptyList() },
-                streamCacheDao = db.mediaStreamCacheDao(),
-                moshi = moshi,
             )
             val archiveApi = object : ArchiveApi {
                 override suspend fun searchMovies(

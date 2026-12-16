@@ -387,8 +387,6 @@ class OmniStreamUiFlowTest {
             aniListService = AniListService(fakeAniListApi),
             streamCoordinator = FallbackAnimeStreamCoordinator(
                 providers = emptyList(),
-                streamCacheDao = database.animeStreamCacheDao(),
-                moshi = moshi,
             ),
             metadataCacheDao = database.animeMetadataCacheDao(),
             collectionDao = database.animeCollectionDao(),

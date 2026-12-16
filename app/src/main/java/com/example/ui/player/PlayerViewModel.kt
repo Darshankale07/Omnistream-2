@@ -309,8 +309,6 @@ class PlayerViewModel(
     private var activeSubtitleConfigs: List<Media3Item.SubtitleConfiguration> = emptyList()
     private var lastKnownPositionMs: Long = 0L
     private var lastKnownDurationMs: Long = 0L
-    private var lastStreamWasFromCache: Boolean = false
-    private var retriedExpiredStream: Boolean = false
     private var attemptedFallbackRecovery: Boolean = false
     private var preferredAudioPref: AudioLanguagePreference = AudioLanguagePreference.AUTO
     private var preferredSubtitlePref: SubtitleLanguagePreference = SubtitleLanguagePreference.ENGLISH
@@ -703,7 +701,6 @@ class PlayerViewModel(
     ) {
         viewModelScope.launch {
             if (!forceRefresh) {
-                retriedExpiredStream = false
                 attemptedFallbackRecovery = false
                 failedStreamUrlsForSession.clear()
             }
@@ -899,7 +896,6 @@ class PlayerViewModel(
                     standaloneAudioLanguage = completedOffline.audioLanguage,
                     isOfflinePlayback = true,
                 )
-                lastStreamWasFromCache = true
                 if (!completedOffline.effectivePosterModel.isNullOrBlank()) {
                     _uiState.update { it.copy(posterUrl = completedOffline.effectivePosterModel) }
                 }
@@ -937,7 +933,6 @@ class PlayerViewModel(
             }
 
             is AnimeServiceResult.Success -> {
-                lastStreamWasFromCache = res.fromCache
                 val playback = mapAnimeStreamToResolvedPlayback(res.data)
                 applyResolvedPlayback(playback, startPositionMs = targetStartPos, playWhenReady = playWhenReady)
                 refreshServerStatuses()
@@ -997,7 +992,6 @@ class PlayerViewModel(
                     standaloneAudioLanguage = completedOffline.audioLanguage,
                     isOfflinePlayback = true,
                 )
-                lastStreamWasFromCache = true
                 if (!completedOffline.effectivePosterModel.isNullOrBlank()) {
                     _uiState.update { it.copy(posterUrl = completedOffline.effectivePosterModel) }
                 }
@@ -1054,7 +1048,6 @@ class PlayerViewModel(
             }
 
             is PlaybackResolutionResult.Success -> {
-                lastStreamWasFromCache = result.playback.fromCache
                 val normalizedPlayback = if (result.playback.exactId.equals(streamLookupId, ignoreCase = true)) {
                     result.playback.copy(exactId = exactId)
                 } else {
@@ -1193,7 +1186,7 @@ class PlayerViewModel(
             requestHeaders = headersMap,
             providerId = stream.providerId,
             episodeNumber = stream.episodeNumber,
-            fromCache = lastStreamWasFromCache,
+            fromCache = false,
             availableAudioVariants = audioVariants,
             availableServers = stream.availableServers,
             availableQualities = providerQualities,
@@ -1584,36 +1577,35 @@ class PlayerViewModel(
         val resumePos = _playerFlow.value?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
         lastKnownPositionMs = resumePos
 
-        val wasCached = lastStreamWasFromCache
-        val alreadyRetriedSame = retriedExpiredStream
-        if (wasCached && !alreadyRetriedSame) {
-            retriedExpiredStream = true
-        } else {
-            attemptedFallbackRecovery = true
+        attemptedFallbackRecovery = true
+        if (failedProvider.isNotBlank() && !failedProvider.equals("offline_cache", ignoreCase = true)) {
+            excludedProvidersForSession.add(failedProvider)
         }
 
-        AppLogger.w("PlayerViewModel", "HTTP $statusCode on stream ($failedProvider); recovering")
+        AppLogger.w("PlayerViewModel", "HTTP $statusCode on stream ($failedProvider); failing over to remaining providers")
         viewModelScope.launch {
             _uiState.update { it.copy(isRecoveringStream = true, isBuffering = true, error = null) }
             if (source.isAnime && animeRepository != null) {
-                val recovered = animeRepository.recoverStreamAfterHttpError(
+                animeRepository.recordPlaybackFailure(
+                    providerId = failedProvider,
+                    httpStatus = statusCode,
+                )
+                val recovered = animeRepository.getEpisodeStream(
                     anilistId = anilistId,
                     episodeNumber = (currentEpisodeNumber ?: 1).coerceAtLeast(1),
                     episodeId = currentAnimeEpisodeId,
                     audioTrack = _uiState.value.animeAudioTrack,
-                    failedProviderId = failedProvider,
-                    wasFromCache = wasCached,
-                    alreadyRetriedSameProvider = alreadyRetriedSame,
+                    forceRefresh = true,
+                    excludeProviderIds = excludedProvidersForSession.toSet(),
                 )
                 when (recovered) {
                     is AnimeServiceResult.Success -> {
-                        if (recovered.data.providerId != failedProvider) attemptedFallbackRecovery = true
-                        lastStreamWasFromCache = recovered.fromCache
                         applyResolvedPlayback(
                             playback = mapAnimeStreamToResolvedPlayback(recovered.data),
                             startPositionMs = resumePos,
                             playWhenReady = true,
                         )
+                        refreshServerStatuses()
                     }
                     is AnimeServiceResult.Failure -> {
                         _uiState.update {
@@ -1627,6 +1619,10 @@ class PlayerViewModel(
                     }
                 }
             } else if (playbackResolver != null) {
+                playbackResolver.recordPlaybackFailure(
+                    providerId = failedProvider,
+                    httpStatus = statusCode,
+                )
                 val streamLookupId = if (source.supportsStreamAdapter && !exactId.startsWith("tt", ignoreCase = true)) {
                     resolvedImdbId
                         ?: resolveImdbIdForSubtitles()?.also { resolvedImdbId = it }
@@ -1634,26 +1630,25 @@ class PlayerViewModel(
                 } else {
                     exactId
                 }
-                val recovered = playbackResolver.recoverAfterHttpError(
+                val recovered = playbackResolver.resolve(
                     source = source,
                     exactId = streamLookupId,
+                    expectedDurationSeconds = expectedDurationSec,
                     seasonNumber = currentSeasonNumber,
                     episodeNumber = currentEpisodeNumber,
-                    failedProviderId = failedProvider,
-                    httpStatusCode = statusCode,
-                    wasFromCache = wasCached,
-                    alreadyRetriedSameProvider = alreadyRetriedSame,
+                    forceRefresh = true,
                     preferredAudioLanguage = preferredAudioPref,
+                    excludeProviderIds = excludedProvidersForSession.toSet(),
                 )
                 when (recovered) {
                     is PlaybackResolutionResult.Success -> {
-                        lastStreamWasFromCache = recovered.playback.fromCache
                         val normalized = if (recovered.playback.exactId.equals(streamLookupId, ignoreCase = true)) {
                             recovered.playback.copy(exactId = exactId)
                         } else {
                             recovered.playback
                         }
                         applyResolvedPlayback(normalized, startPositionMs = resumePos, playWhenReady = true)
+                        refreshServerStatuses()
                     }
                     is PlaybackResolutionResult.Failure -> {
                         _uiState.update {
@@ -1799,7 +1794,6 @@ class PlayerViewModel(
                 isOfflineError = false,
             )
         }
-        retriedExpiredStream = false
         attemptedFallbackRecovery = false
         resolveAndPrepare(forceRefresh = true, explicitStartPosMs = resumePos)
     }
@@ -1813,7 +1807,6 @@ class PlayerViewModel(
         val exactPos = _playerFlow.value?.currentPosition?.coerceAtLeast(0L) ?: lastKnownPositionMs
         val shouldAutoPlay = _playerFlow.value?.playWhenReady ?: true
         lastKnownPositionMs = exactPos
-        retriedExpiredStream = false
         attemptedFallbackRecovery = false
         userSwitchedAnimeTrackInSession = true
 
@@ -3122,7 +3115,6 @@ class PlayerViewModel(
                     )
                     if (res is AnimeServiceResult.Success) {
                         val mapped = mapAnimeStreamToResolvedPlayback(res.data)
-                            .copy(fromCache = res.fromCache)
                         nextEpisodePreloadCache.put(key, mapped, isOffline = false)
                         _uiState.update { it.copy(nextEpisodePreResolved = true) }
                     }
@@ -3239,7 +3231,6 @@ class PlayerViewModel(
         currentEpisodeTitle = episode.title
         lastKnownPositionMs = 0L
         lastKnownDurationMs = 0L
-        retriedExpiredStream = false
         attemptedFallbackRecovery = false
         failedStreamUrlsForSession.clear()
         updateNextAnimeEpisodeIndicator()
@@ -3253,7 +3244,6 @@ class PlayerViewModel(
         )
         val preResolved = nextEpisodePreloadCache.consumeIfValid(preloadKey)
         if (preResolved != null) {
-            lastStreamWasFromCache = preResolved.playback.fromCache
             _uiState.update {
                 it.copy(
                     seasonNumber = currentSeasonNumber,
@@ -3280,7 +3270,6 @@ class PlayerViewModel(
         currentEpisodeTitle = target.title
         lastKnownPositionMs = 0L
         lastKnownDurationMs = 0L
-        retriedExpiredStream = false
         attemptedFallbackRecovery = false
         failedStreamUrlsForSession.clear()
         if (switchedSeason) {
@@ -3297,7 +3286,6 @@ class PlayerViewModel(
         )
         val preResolved = nextEpisodePreloadCache.consumeIfValid(preloadKey)
         if (preResolved != null) {
-            lastStreamWasFromCache = preResolved.playback.fromCache
             _uiState.update {
                 it.copy(
                     seasonNumber = currentSeasonNumber,

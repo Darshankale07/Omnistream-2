@@ -239,18 +239,18 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
     }
 
     // -------------------------------------------------------------------------
-    // 3. DesiFlix HTTP 403 Probe Headers, Range Retry, and Soft-Fallback Queue
+    // 3. Probe HEAD -> Range GET Fallback & Clean 403 Rejection (No Soft-Fallback)
     // -------------------------------------------------------------------------
     @Test
-    fun probeVerifier_retriesHead403WithRangeGet_andClassifiesNonHtml403AsSoftFallbackEligible() = runBlocking {
+    fun probeVerifier_retriesHead403WithRangeGet_passesWhenGetSucceeds_andRejectsWhenGetReturns403() = runBlocking {
         val methods = mutableListOf<String>()
         var rangeHeaderSeen: String? = null
         var uaSeen: String? = null
         var acceptSeen: String? = null
         var refererSeen: String? = null
 
-        // Progressive MP4 endpoint that returns 403 to HEAD and 403 plain-text to Range GET
-        val progressive403Client = OkHttpClient.Builder()
+        // Progressive MP4 endpoint that blocks HEAD (403) but serves Range GET (206)
+        val headBlockedGet206Client = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request()
                 methods += req.method
@@ -259,70 +259,50 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
                     uaSeen = req.header("User-Agent")
                     acceptSeen = req.header("Accept")
                     refererSeen = req.header("Referer")
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(206)
+                        .message("Partial Content")
+                        .body(ByteArray(512) { 0x42 }.toResponseBody("video/mp4".toMediaType()))
+                        .build()
+                } else {
+                    makeResponse(req, 403, "HEAD disabled", "text/plain")
                 }
-                makeResponse(req, 403, "Forbidden by edge token check", "text/plain")
             }
             .build()
 
-        val verifier = HttpStreamProbeVerifier(progressive403Client, probeTimeoutMs = 5_000L)
-        val mp4Res = verifier.verify(
-            streamUrl = "https://soft403-cdn.example.org/stream/movie_1080p.mp4",
+        val validRes = HttpStreamProbeVerifier(headBlockedGet206Client, probeTimeoutMs = 5_000L).verify(
+            streamUrl = "https://valid-cdn.example.org/stream/movie_1080p.mp4",
             headers = mapOf("Referer" to "https://edge-origin.example.org/"),
         )
-        assertTrue(mp4Res is StreamProbeResult.Rejected)
-        val mp4Rej = mp4Res as StreamProbeResult.Rejected
+        assertTrue("Valid CDN blocking HEAD must still pass on Range GET 206, got $validRes", validRes is StreamProbeResult.Verified)
         assertEquals(listOf("HEAD", "GET"), methods)
         assertEquals("bytes=0-1023", rangeHeaderSeen)
         assertTrue(uaSeen?.contains("Chrome") == true)
         assertEquals("*/*", acceptSeen)
         assertEquals("https://edge-origin.example.org/", refererSeen)
-        assertEquals(403, mp4Rej.httpStatus)
-        assertFalse(mp4Rej.isHtmlErrorPage)
-        assertTrue(mp4Rej.isSoftFallback403Eligible)
-        assertTrue(mp4Rej.errorBodySnippet?.contains("Forbidden by edge token check") == true)
 
-        // Manifest .m3u8 returning non-HTML 403 is also soft-fallback eligible
-        val manifest403Client = OkHttpClient.Builder()
+        // Progressive MP4 returning 403 to BOTH HEAD and Range GET must be cleanly rejected
+        val always403Client = OkHttpClient.Builder()
             .addInterceptor { chain ->
-                makeResponse(chain.request(), 403, "Direct edge hotlink protection", "text/plain")
+                makeResponse(chain.request(), 403, "Forbidden by edge token check", "text/plain")
             }
             .build()
-        val m3u8Res = HttpStreamProbeVerifier(manifest403Client, probeTimeoutMs = 5_000L).verify(
-            streamUrl = "https://soft403-cdn.example.org/hls/master.m3u8",
+        val rejRes = HttpStreamProbeVerifier(always403Client, probeTimeoutMs = 5_000L).verify(
+            streamUrl = "https://expired-cdn.example.org/stream/movie_1080p.mp4",
             headers = mapOf("Referer" to "https://edge-origin.example.org/"),
         )
-        val m3u8Rej = m3u8Res as StreamProbeResult.Rejected
-        assertEquals(403, m3u8Rej.httpStatus)
-        assertTrue(m3u8Rej.isSoftFallback403Eligible)
-
-        // HTML Cloudflare / login-wall 403 must NOT be soft-fallback eligible
-        val html403Client = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                makeResponse(chain.request(), 403, "<!doctype html><html><title>Just a moment...</title><body>Sign in required</body></html>", "text/html")
-            }
-            .build()
-        val htmlRej = HttpStreamProbeVerifier(html403Client, probeTimeoutMs = 5_000L)
-            .verify("https://blocked-wall.example.org/hls/master.m3u8") as StreamProbeResult.Rejected
-        assertEquals(403, htmlRej.httpStatus)
-        assertTrue(htmlRej.isHtmlErrorPage)
-        assertFalse(htmlRej.isSoftFallback403Eligible)
-
-        // HTTP 404 must NOT be soft-fallback eligible
-        val notFoundClient = OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                makeResponse(chain.request(), 404, "Not found", "text/plain")
-            }
-            .build()
-        val notFoundRej = HttpStreamProbeVerifier(notFoundClient, probeTimeoutMs = 5_000L)
-            .verify("https://dead.example.org/hls/master.m3u8") as StreamProbeResult.Rejected
-        assertEquals(404, notFoundRej.httpStatus)
-        assertFalse(notFoundRej.isSoftFallback403Eligible)
+        assertTrue(rejRes is StreamProbeResult.Rejected)
+        val rej = rejRes as StreamProbeResult.Rejected
+        assertEquals(403, rej.httpStatus)
+        assertTrue(rej.errorBodySnippet?.contains("Forbidden by edge token check") == true)
     }
 
     @Test
-    fun streamOrchestrator_fallsBackToSoft403WhenZeroVerifiedPass_butPrefersVerifiedWinner() = runBlocking {
-        val soft403Provider = object : MediaStreamProvider {
-            override val providerId: String = "soft403_addon"
+    fun streamOrchestrator_rejects403Providers_andFailsOverToVerifiedProvider() = runBlocking {
+        val rejected403Provider = object : MediaStreamProvider {
+            override val providerId: String = "rejected403_addon"
             override suspend fun isConfigured(): Boolean = true
             override suspend fun resolveMovieStream(tmdbId: Long) = resolveMovieByExactId(tmdbId.toString(), MediaSource.TMDB_MOVIE)
             override suspend fun resolveEpisodeStream(tmdbId: Long, seasonNumber: Int, episodeNumber: Int) =
@@ -333,7 +313,7 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
                         exactId = exactId,
                         source = source,
                         title = "Jawan",
-                        streamUrl = "https://soft403-edge.example.org/jawan/master.m3u8",
+                        streamUrl = "https://expired-edge.example.org/jawan/master.m3u8",
                         mimeType = "application/x-mpegURL",
                         durationSeconds = null,
                         isLive = false,
@@ -347,11 +327,11 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
                             "Origin" to "https://edge-origin.example.org",
                             "User-Agent" to "Mozilla/5.0 Chrome/131.0",
                         ),
-                        providerId = "soft403_addon",
+                        providerId = "rejected403_addon",
                         availableQualities = listOf(
                             StreamQualityOption(
                                 label = "1080p",
-                                streamUrl = "https://soft403-edge.example.org/jawan/master.m3u8",
+                                streamUrl = "https://expired-edge.example.org/jawan/master.m3u8",
                                 mimeType = "application/x-mpegURL",
                                 resolutionHeight = 1080,
                             ),
@@ -362,7 +342,7 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
                 PlaybackResolutionResult.Failure(PlaybackErrorReason.NO_PLAYABLE_STREAM)
         }
 
-        val softOnlyVerifier = object : StreamCandidateVerifier {
+        val reject403Verifier = object : StreamCandidateVerifier {
             override suspend fun verify(
                 streamUrl: String,
                 headers: Map<String, String>,
@@ -372,32 +352,23 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
                 reason = "HTTP 403",
                 httpStatus = 403,
                 errorBodySnippet = "Signed header required by CDN",
-                isHtmlErrorPage = false,
             )
         }
 
-        val orchestratorSoft = StreamOrchestrator(
-            providersSupplier = { listOf(soft403Provider) },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
-            streamVerifier = softOnlyVerifier,
+        val orchestratorRejectOnly = StreamOrchestrator(
+            providersSupplier = { listOf(rejected403Provider) },
+            streamVerifier = reject403Verifier,
             perProviderTimeoutMs = 5_000L,
             overallTimeoutMs = 8_000L,
         )
 
-        val softResult = orchestratorSoft.resolveStream(
+        val failResult = orchestratorRejectOnly.resolveStream(
             source = MediaSource.CINEMETA_MOVIE,
             exactId = "tt15354916",
-            forceRefresh = true,
         )
-        assertTrue("Expected soft-fallback Success when 0 verified pass, got $softResult", softResult is PlaybackResolutionResult.Success)
-        val softPlayback = (softResult as PlaybackResolutionResult.Success).playback
-        assertEquals("https://soft403-edge.example.org/jawan/master.m3u8", softPlayback.streamUrl)
-        assertEquals("https://edge-origin.example.org/", softPlayback.headers.referer)
-        // Soft-fallback must NOT pollute Room cache
-        assertNull(db.mediaStreamCacheDao().getByKey(StreamOrchestrator.buildCacheKey(MediaSource.CINEMETA_MOVIE, "tt15354916")))
+        assertTrue("403 streams must never be returned via soft-fallback queue, got $failResult", failResult is PlaybackResolutionResult.Failure)
 
-        // Now add a strictly verified provider: verified MUST beat soft-fallback
+        // Now add a strictly verified provider: verified wins cleanly
         val verifiedProvider = object : MediaStreamProvider {
             override val providerId: String = "cb_hdhub4u"
             override suspend fun isConfigured(): Boolean = true
@@ -431,14 +402,12 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
                 delay(40L)
                 StreamProbeResult.Verified(latencyMs = 40L, resolvedUrl = streamUrl, detectedMimeType = "application/x-mpegURL")
             } else {
-                StreamProbeResult.Rejected("HTTP 403", httpStatus = 403, isHtmlErrorPage = false)
+                StreamProbeResult.Rejected("HTTP 403", httpStatus = 403)
             }
         }
 
         val orchestratorMixed = StreamOrchestrator(
-            providersSupplier = { listOf(soft403Provider, verifiedProvider) },
-            streamCacheDao = db.mediaStreamCacheDao(),
-            moshi = moshi,
+            providersSupplier = { listOf(rejected403Provider, verifiedProvider) },
             streamVerifier = mixedVerifier,
             perProviderTimeoutMs = 5_000L,
             overallTimeoutMs = 8_000L,
@@ -446,7 +415,6 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
         val mixedResult = orchestratorMixed.resolveStream(
             source = MediaSource.CINEMETA_MOVIE,
             exactId = "tt15354916",
-            forceRefresh = true,
         ) as PlaybackResolutionResult.Success
         assertEquals("https://verified-cdn.example.org/jawan/index.m3u8", mixedResult.playback.streamUrl)
         assertEquals("cb_hdhub4u", mixedResult.playback.providerId)
@@ -488,29 +456,29 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
         assertTrue(config.filters.blockedAddonIds.contains("desiflix"))
         assertTrue(config.filters.blockedTitleKeywords.contains("expired"))
 
-        // Verify diagnostics logs soft-fallback count and 200-char error body snippet via StremioAddonProvider
-        val softAddonClient = OkHttpClient.Builder()
+        // Verify diagnostics logs 200-char error body snippet cleanly without soft-fallback
+        val failingAddonClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val url = chain.request().url.toString()
                 when {
                     url.contains("softaddon.example/manifest.json") -> makeResponse(
                         chain.request(),
                         200,
-                        """{"id":"org.soft","name":"SoftFallbackAddon","version":"1.0","types":["movie"],"idPrefixes":["tt"]}""",
+                        """{"id":"org.soft","name":"FailingAddon","version":"1.0","types":["movie"],"idPrefixes":["tt"]}""",
                         "application/json",
                     )
                     url.contains("softaddon.example/stream/movie/tt0133093.json") -> makeResponse(
                         chain.request(),
                         200,
-                        """{"streams":[{"name":"Soft 1080p","url":"https://cdn.softaddon.example/stream/master.m3u8","behaviorHints":{"proxyHeaders":{"request":{"Referer":"https://softaddon.example/"}}}}]}""",
+                        """{"streams":[{"name":"Broken 1080p","url":"https://cdn.softaddon.example/stream/master.m3u8","behaviorHints":{"proxyHeaders":{"request":{"Referer":"https://softaddon.example/"}}}}]}""",
                         "application/json",
                     )
                     else -> makeResponse(chain.request(), 404, "not found", "text/plain")
                 }
             }
             .build()
-        val softAddon = com.example.data.remote.provider.StremioAddonProvider(
-            httpClient = softAddonClient,
+        val failingAddon = com.example.data.remote.provider.StremioAddonProvider(
+            httpClient = failingAddonClient,
             moshi = moshi,
             manifestUrlProvider = { "https://softaddon.example/manifest.json" },
             providerId = "soft_diag",
@@ -526,7 +494,6 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
                 reason = "HTTP 403",
                 httpStatus = 403,
                 errorBodySnippet = snippetText,
-                isHtmlErrorPage = false,
             )
         }
         val diagnostics = ProviderHealthDiagnosticsService(
@@ -534,12 +501,11 @@ class ReleaseBridgeAndDiagnosticsFixesTest {
             baseHttpClient = offlineClient,
         )
         val report = diagnostics.runStreamResolutionDiagnostic(
-            stremioAddons = listOf(softAddon),
+            stremioAddons = listOf(failingAddon),
             streamVerifier = verifier,
         )
-        assertEquals(1, report.totalSoftFallbackQueued)
         val logText = report.toPlainTextLog()
-        assertTrue("Expected soft-fallback=1 in diagnostic log:\n$logText", logText.contains("soft-fallback=1"))
+        assertFalse("soft-fallback must not appear in diagnostic log:\n$logText", logText.contains("soft-fallback="))
         assertTrue("Expected 200-char error snippet in diagnostic log:\n$logText", logText.contains(snippetText))
     }
 }

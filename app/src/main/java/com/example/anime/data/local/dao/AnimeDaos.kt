@@ -8,7 +8,6 @@ import androidx.room.Transaction
 import com.example.anime.data.local.entity.AnimeCollectionEntity
 import com.example.anime.data.local.entity.AnimeDetailCacheEntity
 import com.example.anime.data.local.entity.AnimeFeedCacheEntity
-import com.example.anime.data.local.entity.AnimeStreamCacheEntity
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -50,24 +49,6 @@ interface AnimeMetadataCacheDao {
 
     @Query("DELETE FROM anime_detail_cache")
     suspend fun clearAllDetails()
-}
-
-@Dao
-interface AnimeStreamCacheDao {
-    @Query("SELECT * FROM anime_stream_cache WHERE cacheKey = :cacheKey AND expiresAt > :nowMs LIMIT 1")
-    suspend fun getValidStream(cacheKey: String, nowMs: Long): AnimeStreamCacheEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertStream(entity: AnimeStreamCacheEntity)
-
-    @Query("DELETE FROM anime_stream_cache WHERE cacheKey = :cacheKey")
-    suspend fun deleteByKey(cacheKey: String)
-
-    @Query("DELETE FROM anime_stream_cache WHERE expiresAt <= :nowMs")
-    suspend fun pruneExpired(nowMs: Long)
-
-    @Query("DELETE FROM anime_stream_cache")
-    suspend fun clearAll()
 }
 
 @Dao

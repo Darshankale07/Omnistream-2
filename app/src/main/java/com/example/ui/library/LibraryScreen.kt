@@ -1,6 +1,7 @@
 package com.example.ui.library
 
 import android.content.Intent
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -302,7 +303,11 @@ fun LibraryScreen(
                     availableStorageBytes = state.availableStorageBytes,
                     onPlay = onPlayDownload,
                     onPause = viewModel::pauseDownload,
-                    onResume = viewModel::resumeDownload,
+                    onResume = { downloadId ->
+                        viewModel.resumeDownload(downloadId) { errorMessage ->
+                            Toast.makeText(context, errorMessage, Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onCancel = viewModel::cancelDownload,
                     onDelete = viewModel::deleteDownload,
                     onOpenDirectLink = { showDirectLinkDialog = true },
