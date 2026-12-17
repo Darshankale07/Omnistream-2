@@ -53,6 +53,8 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           KEYSTORE_TMP="${RUNNER_TEMP}/upload-keystore.jks"
@@ -61,9 +63,18 @@ jobs:
           printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_TMP}"
           chmod 600 "${KEYSTORE_TMP}"
 
+          RELEASE_TAG="${CUSTOM_TAG:-v1.0.${RUN_NUMBER}}"
+          APK_VERSION_NAME="${RELEASE_TAG#v}"
+          APK_VERSION_NAME="${APK_VERSION_NAME#V}"
+          APK_VERSION_CODE="$((10000 + RUN_NUMBER))"
+          echo "Building release APK for tag=${RELEASE_TAG} (versionName=${APK_VERSION_NAME}, versionCode=${APK_VERSION_CODE})"
+
           export KEYSTORE_PATH="${KEYSTORE_TMP}"
           chmod +x ./gradlew
-          ./gradlew :app:assembleRelease --no-daemon
+          ./gradlew :app:assembleRelease \
+            -PversionName="${APK_VERSION_NAME}" \
+            -PversionCode="${APK_VERSION_CODE}" \
+            --no-daemon
 
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
           if [[ ! -f "${APK_PATH}" ]]; then

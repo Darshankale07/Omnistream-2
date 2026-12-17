@@ -510,14 +510,20 @@
 
     <!-- In-App GitHub Releases Updater -->
     <string name="update_banner_title">Update available • %1$s</string>
-    <string name="update_banner_action_now">Update Now</string>
-    <string name="update_banner_action_install">Install APK</string>
+    <string name="update_banner_action_now">Download &amp; Install</string>
+    <string name="update_banner_action_install">Install Update</string>
     <string name="update_banner_action_permission">Allow Install</string>
     <string name="update_banner_downloading">Downloading update… %1$d%%</string>
     <string name="update_banner_dismiss_cd">Dismiss update banner</string>
     <string name="settings_check_for_updates">Check for Updates</string>
     <string name="settings_checking_updates">Checking GitHub Releases…</string>
-    <string name="settings_up_to_date">You are on the latest version (v%1$s)</string>
+    <string name="settings_up_to_date">Up to date • v%1$s</string>
+    <string name="settings_update_whats_new">What\'s New</string>
+    <string name="settings_update_allow_title">Allow OmniStream to install updates</string>
+    <string name="settings_update_allow_desc">Enable \"Install unknown apps\" in Android Settings so OmniStream can install this update automatically.</string>
+    <string name="settings_update_allow_button">Open Install Settings</string>
+    <string name="settings_update_open_github">Open on GitHub</string>
+    <string name="settings_about_version_build">Version %1$s (Build %2$d)</string>
 
     <!-- Backup & Restore (SAF JSON) -->
     <string name="settings_backup_restore_title">Backup &amp; Restore</string>

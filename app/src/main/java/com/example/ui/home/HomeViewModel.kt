@@ -462,6 +462,20 @@ class HomeViewModel(
         }
     }
 
+    fun cancelAppUpdateDownload() {
+        appUpdateRepository?.cancelDownload()
+    }
+
+    fun openInstallPermissionSettings() {
+        appUpdateRepository?.openInstallPermissionSettings()
+    }
+
+    fun onResumeCheckAppUpdatePermission() {
+        val repo = appUpdateRepository ?: return
+        val ready = repo.onResumeCheckInstallPermission() ?: return
+        repo.installDownloadedApk(ready.apkFile)
+    }
+
     fun installDownloadedUpdate(apkFile: java.io.File): ApkInstallLaunchResult? {
         return appUpdateRepository?.installDownloadedApk(apkFile)
     }

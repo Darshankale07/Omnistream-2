@@ -167,6 +167,17 @@ fun HomeScreen(
         state.forYouItems.ifEmpty { (state.popular.items + state.imdbTopCharts.items).distinctBy { it.mediaKey } }
     }
 
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                viewModel.onResumeCheckAppUpdatePermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -190,6 +201,7 @@ fun HomeScreen(
                 val showUpdateBanner = when (val u = updateState) {
                     is AppUpdateUiState.Available -> !u.isDismissedOnHome
                     is AppUpdateUiState.Downloading -> true
+                    is AppUpdateUiState.PermissionRequired -> true
                     is AppUpdateUiState.ReadyToInstall -> true
                     is AppUpdateUiState.Error -> u.update != null
                     else -> false
@@ -199,7 +211,9 @@ fun HomeScreen(
                         HomeAppUpdateBanner(
                             updateState = updateState,
                             onUpdateNow = viewModel::startAppUpdateDownload,
+                            onCancelDownload = viewModel::cancelAppUpdateDownload,
                             onInstallApk = viewModel::installDownloadedUpdate,
+                            onOpenPermissionSettings = viewModel::openInstallPermissionSettings,
                             onDismiss = viewModel::dismissUpdateBanner,
                             modifier = Modifier
                                 .statusBarsPadding()

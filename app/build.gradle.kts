@@ -16,8 +16,14 @@ android {
     applicationId = "com.aistudio.omnistream.kxrmzv"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val resolvedVersionCode = providers.gradleProperty("versionCode").orNull?.trim()?.toIntOrNull()
+      ?: System.getenv("OMNISTREAM_VERSION_CODE")?.trim()?.toIntOrNull()
+      ?: 1
+    val resolvedVersionName = providers.gradleProperty("versionName").orNull?.trim()?.takeIf { it.isNotEmpty() }
+      ?: System.getenv("OMNISTREAM_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+      ?: "1.0"
+    versionCode = resolvedVersionCode.coerceAtLeast(1)
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

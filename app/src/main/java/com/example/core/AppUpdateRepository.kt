@@ -1,25 +1,24 @@
 package com.example.core
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
-import android.os.Build
-import android.provider.Settings
-import androidx.core.content.FileProvider
-import com.example.BuildConfig
 import com.squareup.moshi.Json
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class GitHubReleaseAssetDto(
     val name: String? = null,
@@ -54,7 +53,11 @@ data class AppUpdateInfo(
 sealed interface AppUpdateUiState {
     data object Idle : AppUpdateUiState
     data object Checking : AppUpdateUiState
-    data class UpToDate(val currentVersion: String) : AppUpdateUiState
+    data class UpToDate(
+        val currentVersion: String,
+        val buildCode: Long = 1L,
+    ) : AppUpdateUiState
+
     data class Available(
         val update: AppUpdateInfo,
         val isDismissedOnHome: Boolean = false,
@@ -65,6 +68,11 @@ sealed interface AppUpdateUiState {
         val progress: Float,
         val downloadedBytes: Long,
         val totalBytes: Long,
+    ) : AppUpdateUiState
+
+    data class PermissionRequired(
+        val update: AppUpdateInfo,
+        val apkFile: File,
     ) : AppUpdateUiState
 
     data class ReadyToInstall(
@@ -123,6 +131,16 @@ object SemverComparator {
         return compareVersions(remoteTag, currentVersion) > 0
     }
 
+    fun isNewerRelease(
+        remoteTag: String,
+        installed: InstalledAppVersion,
+        remoteBuildCode: Long? = null,
+    ): Boolean {
+        val cmp = compareVersions(remoteTag, installed.versionName)
+        if (cmp != 0) return cmp > 0
+        return remoteBuildCode != null && remoteBuildCode > installed.versionCode
+    }
+
     private fun parse(raw: String): ParsedVersion? {
         val cleaned = normalizeVersionTag(raw).substringBefore('+')
         if (cleaned.isEmpty()) return null
@@ -131,7 +149,7 @@ object SemverComparator {
         val preRelease = if (dashIdx >= 0) cleaned.substring(dashIdx + 1).takeIf { it.isNotBlank() } else null
 
         val parts = coreStr.split('.').mapNotNull { token ->
-            token.takeWhile { it.isDigit() }.toIntOrNull()
+            token.takeWhile { it.isDigit() }.takeIf { it.isNotEmpty() }?.toIntOrNull()
         }
         if (parts.isEmpty()) return null
         return ParsedVersion(coreParts = parts, preRelease = preRelease)
@@ -145,75 +163,30 @@ sealed interface ApkInstallLaunchResult {
 }
 
 /**
- * Handles Android 8+ "Install unknown apps" permission checks and FileProvider APK installation intents.
+ * Compatibility facade delegating to [AppUpdateInstaller].
  */
 object ApkInstallerHelper {
+    const val APK_MIME_TYPE = AppUpdateInstaller.APK_MIME_TYPE
 
-    fun canRequestPackageInstalls(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
-    }
+    fun canRequestPackageInstalls(context: Context): Boolean =
+        AppUpdateInstaller.canRequestPackageInstalls(context)
 
-    fun buildUnknownSourcesSettingsIntent(context: Context): Intent {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        } else {
-            Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        }
-    }
+    fun buildUnknownSourcesSettingsIntent(context: Context): Intent =
+        AppUpdateInstaller.buildUnknownSourcesSettingsIntent(context)
 
-    fun buildInstallApkIntent(context: Context, apkFile: File): Intent {
-        val authority = "${context.packageName}.fileprovider"
-        val contentUri = FileProvider.getUriForFile(context, authority, apkFile)
-        return Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(contentUri, APK_MIME_TYPE)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-    }
+    fun buildInstallApkIntent(context: Context, apkFile: File): Intent =
+        AppUpdateInstaller.buildInstallApkIntent(context, apkFile)
 
-    fun launchInstallOrRequestPermission(context: Context, apkFile: File): ApkInstallLaunchResult {
-        if (!apkFile.exists() || apkFile.length() <= 0L) {
-            return ApkInstallLaunchResult.Failed("Downloaded APK file is missing.")
-        }
-        if (!canRequestPackageInstalls(context)) {
-            return try {
-                context.startActivity(buildUnknownSourcesSettingsIntent(context))
-                ApkInstallLaunchResult.NeedsUnknownSourcesPermission
-            } catch (e: ActivityNotFoundException) {
-                ApkInstallLaunchResult.Failed("Could not open Install unknown apps settings.")
-            } catch (e: Exception) {
-                ApkInstallLaunchResult.Failed(e.message ?: "Unable to request install permission.")
-            }
-        }
-        return try {
-            val installIntent = buildInstallApkIntent(context, apkFile)
-            context.startActivity(installIntent)
-            ApkInstallLaunchResult.InstallerLaunched
-        } catch (e: Exception) {
-            AppLogger.w("ApkInstallerHelper", "Failed to launch system package installer", e)
-            ApkInstallLaunchResult.Failed(e.message ?: "Could not open package installer.")
-        }
-    }
-
-    const val APK_MIME_TYPE = "application/vnd.android.package-archive"
+    fun launchInstallOrRequestPermission(context: Context, apkFile: File): ApkInstallLaunchResult =
+        AppUpdateInstaller.launchInstallOrRequestPermission(context, apkFile)
 }
 
 /**
  * In-app GitHub Releases updater backed by OmniStream's DoH-enabled [OkHttpClient].
  * - Launch checks are throttled to once every 12 hours via [SecureSettingsStore].
  * - Manual checks via Settings bypass the 12-hour throttle.
- * - Downloads the release `.apk` into `cacheDir/updates/` with live byte progress.
+ * - Downloads the release `.apk` into `cacheDir/updates/omnistream-<tag>.apk` with live progress,
+ *   supports cancellation, verifies APK package & version metadata, and handles unknown-sources consent.
  */
 class AppUpdateRepository(
     private val context: Context,
@@ -221,7 +194,14 @@ class AppUpdateRepository(
     private val moshi: Moshi,
     private val settingsStore: SecureSettingsStore,
     private val latestReleaseApiUrl: String = DEFAULT_LATEST_RELEASE_API_URL,
-    private val currentVersionProvider: () -> String = { BuildConfig.VERSION_NAME },
+    private val currentVersionProvider: () -> String = { AppUpdateInstaller.resolveInstalledVersion(context).versionName },
+    private val currentVersionCodeProvider: () -> Long = { AppUpdateInstaller.resolveInstalledVersion(context).versionCode },
+    private val archiveInspector: (File) -> ApkArchiveMetadata? = { file ->
+        AppUpdateInstaller.inspectApkArchive(context, file)
+    },
+    private val canInstallPackagesProvider: () -> Boolean = {
+        AppUpdateInstaller.canRequestPackageInstalls(context)
+    },
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     private val releaseAdapter = moshi.adapter(GitHubReleaseDto::class.java)
@@ -229,12 +209,31 @@ class AppUpdateRepository(
     private val _state = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
     val state: StateFlow<AppUpdateUiState> = _state.asStateFlow()
 
+    private val activeDownloadCall = AtomicReference<Call?>(null)
+    private val activeDownloadTempFile = AtomicReference<File?>(null)
+    private val activeDownloadUpdate = AtomicReference<AppUpdateInfo?>(null)
+    private val downloadCancelledByUser = AtomicBoolean(false)
+
+    fun installedVersion(): InstalledAppVersion = InstalledAppVersion(
+        versionName = currentVersionProvider().trim().ifBlank { "1.0" },
+        versionCode = currentVersionCodeProvider().coerceAtLeast(1L),
+    )
+
+    suspend fun cleanupStaleCachedApks(): Int = withContext(Dispatchers.IO) {
+        AppUpdateInstaller.cleanupStaleCachedApks(
+            context = context,
+            installedVersion = installedVersion(),
+            archiveInspector = archiveInspector,
+        )
+    }
+
     suspend fun checkForUpdate(force: Boolean = false): AppUpdateUiState = withContext(Dispatchers.IO) {
         val currentState = _state.value
         if (currentState is AppUpdateUiState.Downloading) {
             return@withContext currentState
         }
 
+        val installed = installedVersion()
         val now = clock()
         if (!force) {
             val lastCheckMs = settingsStore.getLastUpdateCheckMs()
@@ -251,7 +250,7 @@ class AppUpdateRepository(
             val request = Request.Builder()
                 .url(latestReleaseApiUrl)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "OmniStream-Android/${currentVersionProvider()}")
+                .header("User-Agent", "OmniStream-Android/${installed.versionName}")
                 .get()
                 .build()
 
@@ -274,10 +273,13 @@ class AppUpdateRepository(
 
             val parsed = parseReleaseJson(
                 rawJson = bodyString,
-                currentVersion = currentVersionProvider(),
+                currentVersion = installed.versionName,
             )
             if (parsed == null) {
-                val upToDate = AppUpdateUiState.UpToDate(currentVersionProvider())
+                val upToDate = AppUpdateUiState.UpToDate(
+                    currentVersion = installed.versionName,
+                    buildCode = installed.versionCode,
+                )
                 if (force || _state.value !is AppUpdateUiState.Available) {
                     _state.value = upToDate
                 }
@@ -336,7 +338,7 @@ class AppUpdateRepository(
             title = dto.name?.trim()?.takeIf { it.isNotBlank() } ?: "OmniStream $rawTag",
             releaseNotes = releaseNotes,
             apkDownloadUrl = safeApkUrl,
-            apkFileName = sanitizeApkFileName(apkAsset.name ?: "omnistream-$normalizedVersion.apk"),
+            apkFileName = sanitizeApkFileName(apkAsset.name ?: "omnistream-$rawTag.apk"),
             apkSizeBytes = (apkAsset.size ?: 0L).coerceAtLeast(0L),
             htmlUrl = UrlSecurity.sanitizeHttpsUrlOrNull(dto.htmlUrl),
             publishedAt = dto.publishedAt?.trim()?.takeIf { it.isNotBlank() },
@@ -346,16 +348,20 @@ class AppUpdateRepository(
     suspend fun downloadUpdateApk(info: AppUpdateInfo): AppUpdateUiState = withContext(Dispatchers.IO) {
         if (_state.value is AppUpdateUiState.Downloading) return@withContext _state.value
 
+        downloadCancelledByUser.set(false)
+        activeDownloadUpdate.set(info)
+
         val updatesDir = File(context.cacheDir, UPDATES_CACHE_DIR).apply { mkdirs() }
-        // Clean stale APKs from older update attempts
+        val localCacheName = buildCachedApkFileName(info.tagName, info.normalizedVersion)
         updatesDir.listFiles()?.forEach { existing ->
-            if (existing.isFile && existing.name != info.apkFileName) {
+            if (existing.isFile && existing.name != localCacheName) {
                 existing.delete()
             }
         }
-        val targetFile = File(updatesDir, info.apkFileName)
-        val tempFile = File(updatesDir, "${info.apkFileName}.part")
+        val targetFile = File(updatesDir, localCacheName)
+        val tempFile = File(updatesDir, "$localCacheName.part")
         if (tempFile.exists()) tempFile.delete()
+        activeDownloadTempFile.set(tempFile)
 
         _state.value = AppUpdateUiState.Downloading(
             update = info,
@@ -364,15 +370,20 @@ class AppUpdateRepository(
             totalBytes = info.apkSizeBytes,
         )
 
+        val installed = installedVersion()
+
         try {
             val request = Request.Builder()
                 .url(info.apkDownloadUrl)
                 .header("Accept", "application/octet-stream")
-                .header("User-Agent", "OmniStream-Android/${currentVersionProvider()}")
+                .header("User-Agent", "OmniStream-Android/${installed.versionName}")
                 .get()
                 .build()
 
-            httpClient.newCall(request).execute().use { response ->
+            val call = httpClient.newCall(request)
+            activeDownloadCall.set(call)
+
+            call.execute().use { response ->
                 if (!response.isSuccessful) {
                     val err = AppUpdateUiState.Error(
                         message = "APK download failed (HTTP ${response.code}).",
@@ -393,6 +404,10 @@ class AppUpdateRepository(
                     FileOutputStream(tempFile).use { output ->
                         val buffer = ByteArray(16 * 1024)
                         while (true) {
+                            currentCoroutineContext().ensureActive()
+                            if (downloadCancelledByUser.get()) {
+                                throw CancellationException("Download cancelled by user")
+                            }
                             val read = input.read(buffer)
                             if (read <= 0) break
                             output.write(buffer, 0, read)
@@ -405,17 +420,26 @@ class AppUpdateRepository(
                                 } else {
                                     0f
                                 }
-                                _state.value = AppUpdateUiState.Downloading(
-                                    update = info,
-                                    progress = progress,
-                                    downloadedBytes = downloaded,
-                                    totalBytes = totalBytes,
-                                )
+                                if (!downloadCancelledByUser.get()) {
+                                    _state.value = AppUpdateUiState.Downloading(
+                                        update = info,
+                                        progress = progress,
+                                        downloadedBytes = downloaded,
+                                        totalBytes = totalBytes,
+                                    )
+                                }
                             }
                         }
                         output.flush()
                     }
                 }
+            }
+
+            if (downloadCancelledByUser.get()) {
+                tempFile.delete()
+                val restored = AppUpdateUiState.Available(update = info, isDismissedOnHome = false)
+                _state.value = restored
+                return@withContext restored
             }
 
             if (targetFile.exists()) targetFile.delete()
@@ -424,34 +448,151 @@ class AppUpdateRepository(
                 tempFile.delete()
             }
 
-            val ready = AppUpdateUiState.ReadyToInstall(
-                update = info,
-                apkFile = targetFile,
-                needsUnknownSourcesPermission = !ApkInstallerHelper.canRequestPackageInstalls(context),
-            )
-            _state.value = ready
-            ready
+            when (
+                val validation = AppUpdateInstaller.validateDownloadedApk(
+                    context = context,
+                    apkFile = targetFile,
+                    installedVersion = installed,
+                    archiveInspector = archiveInspector,
+                )
+            ) {
+                is ApkValidationResult.Invalid -> {
+                    targetFile.delete()
+                    val err = AppUpdateUiState.Error(
+                        message = validation.reason,
+                        update = info,
+                    )
+                    _state.value = err
+                    return@withContext err
+                }
+                is ApkValidationResult.Valid -> Unit
+            }
+
+            val resultState = if (canInstallPackagesProvider()) {
+                AppUpdateUiState.ReadyToInstall(
+                    update = info,
+                    apkFile = targetFile,
+                    needsUnknownSourcesPermission = false,
+                )
+            } else {
+                AppUpdateUiState.PermissionRequired(
+                    update = info,
+                    apkFile = targetFile,
+                )
+            }
+            _state.value = resultState
+            resultState
         } catch (ce: CancellationException) {
             tempFile.delete()
+            if (downloadCancelledByUser.getAndSet(false)) {
+                val restored = AppUpdateUiState.Available(update = info, isDismissedOnHome = false)
+                _state.value = restored
+                return@withContext restored
+            }
             throw ce
         } catch (e: Exception) {
             tempFile.delete()
+            if (downloadCancelledByUser.getAndSet(false)) {
+                val restored = AppUpdateUiState.Available(update = info, isDismissedOnHome = false)
+                _state.value = restored
+                return@withContext restored
+            }
             AppLogger.w("AppUpdateRepository", "APK download failed", e)
             val err = AppUpdateUiState.Error(
-                message = "Download interrupted. Tap Update Now to retry.",
+                message = "Download interrupted (${e.message ?: "network error"}). Tap Retry to try again.",
                 update = info,
             )
             _state.value = err
             err
+        } finally {
+            activeDownloadCall.set(null)
+            activeDownloadTempFile.set(null)
+            activeDownloadUpdate.set(null)
+        }
+    }
+
+    fun cancelDownload() {
+        downloadCancelledByUser.set(true)
+        activeDownloadCall.getAndSet(null)?.cancel()
+        activeDownloadTempFile.getAndSet(null)?.delete()
+        val info = (state.value as? AppUpdateUiState.Downloading)?.update ?: activeDownloadUpdate.get()
+        if (info != null) {
+            _state.value = AppUpdateUiState.Available(
+                update = info,
+                isDismissedOnHome = false,
+            )
+        }
+    }
+
+    fun openInstallPermissionSettings(): ApkInstallLaunchResult {
+        return AppUpdateInstaller.openUnknownSourcesSettings(context)
+    }
+
+    /**
+     * Called on `ON_RESUME` after the user may have granted "Install unknown apps" permission.
+     * Transitions [AppUpdateUiState.PermissionRequired] cleanly to [AppUpdateUiState.ReadyToInstall]
+     * and returns that state so the caller can launch the installer immediately without re-downloading.
+     */
+    fun onResumeCheckInstallPermission(): AppUpdateUiState.ReadyToInstall? {
+        if (!canInstallPackagesProvider()) return null
+        return when (val current = _state.value) {
+            is AppUpdateUiState.PermissionRequired -> {
+                if (!current.apkFile.exists()) {
+                    _state.value = AppUpdateUiState.Available(update = current.update)
+                    null
+                } else {
+                    val ready = AppUpdateUiState.ReadyToInstall(
+                        update = current.update,
+                        apkFile = current.apkFile,
+                        needsUnknownSourcesPermission = false,
+                    )
+                    _state.value = ready
+                    ready
+                }
+            }
+            is AppUpdateUiState.ReadyToInstall -> {
+                if (current.needsUnknownSourcesPermission && current.apkFile.exists()) {
+                    val ready = current.copy(needsUnknownSourcesPermission = false)
+                    _state.value = ready
+                    ready
+                } else {
+                    null
+                }
+            }
+            else -> null
         }
     }
 
     fun installDownloadedApk(apkFile: File): ApkInstallLaunchResult {
-        val result = ApkInstallerHelper.launchInstallOrRequestPermission(context, apkFile)
         val current = _state.value
-        if (current is AppUpdateUiState.ReadyToInstall) {
-            _state.value = current.copy(
-                needsUnknownSourcesPermission = result is ApkInstallLaunchResult.NeedsUnknownSourcesPermission,
+        val currentUpdate = when (current) {
+            is AppUpdateUiState.ReadyToInstall -> current.update
+            is AppUpdateUiState.PermissionRequired -> current.update
+            is AppUpdateUiState.Available -> current.update
+            is AppUpdateUiState.Error -> current.update
+            else -> null
+        }
+        val canInstall = canInstallPackagesProvider()
+        val result = AppUpdateInstaller.launchInstallOrRequestPermission(
+            context = context,
+            apkFile = apkFile,
+            canInstallPackages = canInstall,
+        )
+        if (result is ApkInstallLaunchResult.NeedsUnknownSourcesPermission && currentUpdate != null) {
+            _state.value = AppUpdateUiState.PermissionRequired(
+                update = currentUpdate,
+                apkFile = apkFile,
+            )
+        } else if (result is ApkInstallLaunchResult.InstallerLaunched && currentUpdate != null) {
+            _state.value = AppUpdateUiState.ReadyToInstall(
+                update = currentUpdate,
+                apkFile = apkFile,
+                needsUnknownSourcesPermission = false,
+            )
+        } else if (result is ApkInstallLaunchResult.Failed && currentUpdate != null) {
+            _state.value = AppUpdateUiState.Error(
+                message = result.reason,
+                update = currentUpdate,
             )
         }
         return result
@@ -463,6 +604,12 @@ class AppUpdateRepository(
             settingsStore.saveDismissedUpdateTag(current.update.tagName)
             _state.value = current.copy(isDismissedOnHome = true)
         }
+    }
+
+    private fun buildCachedApkFileName(tagName: String, normalizedVersion: String): String {
+        val tagPart = tagName.trim().ifBlank { normalizedVersion }.ifBlank { "update" }
+        val sanitized = tagPart.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64)
+        return "omnistream-$sanitized.apk"
     }
 
     private fun sanitizeApkFileName(rawName: String): String {
@@ -477,6 +624,8 @@ class AppUpdateRepository(
     companion object {
         const val DEFAULT_LATEST_RELEASE_API_URL =
             "https://api.github.com/repos/Darshankale07/Omnistream-2/releases/latest"
+        const val DEFAULT_RELEASES_PAGE_URL =
+            "https://github.com/Darshankale07/Omnistream-2/releases"
         const val THROTTLE_WINDOW_MS = 12L * 60L * 60L * 1000L
         const val UPDATES_CACHE_DIR = "updates"
     }

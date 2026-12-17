@@ -522,6 +522,9 @@ class AppContainer(context: Context) {
         settingsStore = settingsStore,
     ).also { updater ->
         appScope.launch {
+            runStartupTaskLogged("appUpdateCleanup") {
+                updater.cleanupStaleCachedApks()
+            }
             runStartupTaskLogged("appUpdateCheck") {
                 updater.checkForUpdate(force = false)
             }

@@ -110,7 +110,7 @@ class UpdaterBackupPipAndDataSaverTest {
     @Test
     fun appUpdateRepository_parsesGithubRelease_respects12hThrottle_andDownloadsApk() = runBlocking {
         val apiHits = AtomicInteger(0)
-        val fakeApkPayload = "PK_FAKE_OMNISTREAM_APK_PAYLOAD".toByteArray()
+        val fakeApkPayload = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + "FAKE_OMNISTREAM_APK_PAYLOAD".toByteArray()
         val releaseJson = """
             {
               "tag_name": "v2.4.0",
@@ -175,6 +175,15 @@ class UpdaterBackupPipAndDataSaverTest {
             moshi = moshi,
             settingsStore = settingsStore,
             currentVersionProvider = { "1.0" },
+            currentVersionCodeProvider = { 1L },
+            archiveInspector = {
+                com.example.core.ApkArchiveMetadata(
+                    packageName = context.packageName,
+                    versionName = "2.4.0",
+                    versionCode = 10240L,
+                )
+            },
+            canInstallPackagesProvider = { true },
             clock = { nowMs },
         )
 
@@ -199,6 +208,7 @@ class UpdaterBackupPipAndDataSaverTest {
         assertTrue(downloadResult is AppUpdateUiState.ReadyToInstall)
         val apkFile = (downloadResult as AppUpdateUiState.ReadyToInstall).apkFile
         assertTrue(apkFile.exists())
+        assertEquals("omnistream-v2.4.0.apk", apkFile.name)
         assertEquals(File(context.cacheDir, AppUpdateRepository.UPDATES_CACHE_DIR), apkFile.parentFile)
         assertEquals(fakeApkPayload.size.toLong(), apkFile.length())
 

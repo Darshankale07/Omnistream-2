@@ -290,9 +290,13 @@ fun SettingsScreen(
 
                 MoreSubView.ABOUT -> AboutOmniStreamSubScreen(
                     updateState = state.appUpdateState,
+                    installedVersion = state.installedAppVersion,
                     onCheckForUpdates = { viewModel.checkForAppUpdates(showToast) },
                     onUpdateNow = { info -> viewModel.downloadAppUpdate(info, showToast) },
+                    onCancelDownload = viewModel::cancelAppUpdateDownload,
                     onInstallApk = { apk -> viewModel.installAppUpdate(apk, showToast) },
+                    onOpenPermissionSettings = { viewModel.openInstallPermissionSettings(showToast) },
+                    onResumeCheckPermission = { viewModel.onResumeCheckAppUpdatePermission(showToast) },
                 )
             }
         }

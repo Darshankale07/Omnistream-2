@@ -10,6 +10,7 @@ import com.example.core.AppContainer
 import com.example.core.AppUpdateInfo
 import com.example.core.AppUpdateUiState
 import com.example.core.DebridServiceType
+import com.example.core.InstalledAppVersion
 import com.example.core.MobileDataSaverPolicy
 import com.example.core.SecureSettingsStore
 import com.example.core.TraktDeviceCodeSession
@@ -78,6 +79,7 @@ data class SettingsUiState(
     val mobileDataSaverEnabled: Boolean = false,
     val mobileDataSaverMaxQuality: Int = MobileDataSaverPolicy.DEFAULT_CAP_HEIGHT,
     val appUpdateState: AppUpdateUiState = AppUpdateUiState.Idle,
+    val installedAppVersion: InstalledAppVersion = InstalledAppVersion("1.0", 1L),
     val watchRegion: String = SecureSettingsStore.DEFAULT_WATCH_REGION,
     val defaultVideoQuality: String = "Auto",
     val amoledPureBlack: Boolean = false,
@@ -107,6 +109,7 @@ class SettingsViewModel(
     private val container: AppContainer,
 ) : ViewModel() {
 
+    private val installedAppVersion = container.appUpdateRepository.installedVersion()
     private val advancedProvidersFlow = MutableStateFlow(AdvancedProviderOverridesState())
     private val providerHealthFlow = MutableStateFlow(ProviderHealthUiState())
     private val traktDeviceSessionFlow = MutableStateFlow<TraktDeviceCodeSession?>(null)
@@ -256,6 +259,7 @@ class SettingsViewModel(
             mobileDataSaverEnabled = playbackSub.mobileDataSaverEnabled,
             mobileDataSaverMaxQuality = playbackSub.mobileDataSaverMaxQuality,
             appUpdateState = playbackSub.appUpdateState,
+            installedAppVersion = installedAppVersion,
             watchRegion = prefs.region,
             defaultVideoQuality = consumer.quality,
             amoledPureBlack = consumer.amoled,
@@ -283,7 +287,7 @@ class SettingsViewModel(
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = SettingsUiState(),
+        initialValue = SettingsUiState(installedAppVersion = installedAppVersion),
     )
 
     // --- Level 1 Everyday Consumer Preferences ---
@@ -331,17 +335,37 @@ class SettingsViewModel(
         viewModelScope.launch {
             when (val res = container.appUpdateRepository.downloadUpdateApk(info)) {
                 is AppUpdateUiState.ReadyToInstall -> installAppUpdate(res.apkFile, onMessage)
+                is AppUpdateUiState.PermissionRequired ->
+                    onMessage("Allow \"Install unknown apps\" for OmniStream to install ${info.tagName}.")
                 is AppUpdateUiState.Error -> onMessage(res.message)
                 else -> Unit
             }
         }
     }
 
+    fun cancelAppUpdateDownload() {
+        container.appUpdateRepository.cancelDownload()
+    }
+
+    fun openInstallPermissionSettings(onMessage: (String) -> Unit) {
+        when (val res = container.appUpdateRepository.openInstallPermissionSettings()) {
+            ApkInstallLaunchResult.NeedsUnknownSourcesPermission ->
+                onMessage("Enable \"Install unknown apps\" for OmniStream, then return here.")
+            is ApkInstallLaunchResult.Failed -> onMessage(res.reason)
+            ApkInstallLaunchResult.InstallerLaunched -> Unit
+        }
+    }
+
+    fun onResumeCheckAppUpdatePermission(onMessage: (String) -> Unit) {
+        val ready = container.appUpdateRepository.onResumeCheckInstallPermission() ?: return
+        installAppUpdate(ready.apkFile, onMessage)
+    }
+
     fun installAppUpdate(apkFile: java.io.File, onMessage: (String) -> Unit) {
         when (val res = container.appUpdateRepository.installDownloadedApk(apkFile)) {
             ApkInstallLaunchResult.InstallerLaunched -> onMessage("Opening Android installer…")
             ApkInstallLaunchResult.NeedsUnknownSourcesPermission ->
-                onMessage("Allow \"Install unknown apps\" for OmniStream, then tap Install APK.")
+                onMessage("Allow \"Install unknown apps\" for OmniStream, then tap Install Update.")
             is ApkInstallLaunchResult.Failed -> onMessage(res.reason)
         }
     }

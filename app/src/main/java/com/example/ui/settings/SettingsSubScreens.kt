@@ -835,10 +835,28 @@ internal fun ContentPrivacySubScreen(
 @Composable
 internal fun AboutOmniStreamSubScreen(
     updateState: AppUpdateUiState = AppUpdateUiState.Idle,
+    installedVersion: com.example.core.InstalledAppVersion = com.example.core.InstalledAppVersion(
+        versionName = BuildConfig.VERSION_NAME,
+        versionCode = BuildConfig.VERSION_CODE.toLong(),
+    ),
     onCheckForUpdates: () -> Unit = {},
     onUpdateNow: (AppUpdateInfo) -> Unit = {},
+    onCancelDownload: () -> Unit = {},
     onInstallApk: (java.io.File) -> Unit = {},
+    onOpenPermissionSettings: () -> Unit = {},
+    onResumeCheckPermission: () -> Unit = {},
 ) {
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner, onResumeCheckPermission) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                onResumeCheckPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -860,15 +878,20 @@ internal fun AboutOmniStreamSubScreen(
                 ) {
                     OmniStreamLogoMark(size = 56.dp)
                     Text(
-                        text = "Omnistream",
+                        text = stringResource(R.string.app_name),
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
                         color = TextPrimary,
                     )
                     Text(
-                        text = "Version ${BuildConfig.VERSION_NAME}",
+                        text = stringResource(
+                            R.string.settings_about_version_build,
+                            installedVersion.versionName,
+                            installedVersion.versionCode,
+                        ),
                         style = MaterialTheme.typography.labelLarge,
                         color = BrandElectricBlue,
+                        modifier = Modifier.testTag("about_version_build_text"),
                     )
                     Text(
                         text = "A local-first, privacy-respecting streaming hub with unified playback, offline downloads, and IST airing schedules.",
@@ -882,9 +905,12 @@ internal fun AboutOmniStreamSubScreen(
         item(key = "about_check_updates") {
             SettingsAppUpdateCard(
                 updateState = updateState,
+                installedVersion = installedVersion,
                 onCheckForUpdates = onCheckForUpdates,
                 onUpdateNow = onUpdateNow,
+                onCancelDownload = onCancelDownload,
                 onInstallApk = onInstallApk,
+                onOpenPermissionSettings = onOpenPermissionSettings,
             )
         }
 

@@ -317,7 +317,10 @@ class UnifiedStreamOrchestrationTest {
                         streamUrl = "https://cdn.example.org/op_hindi.m3u8",
                     ),
                 )
-                delay(50L)
+                for (attempt in 0 until 40) {
+                    if (settingsStore.getAnimeAudioMode() == AnimeAudioTrack.HINDI) break
+                    delay(25L)
+                }
 
                 // Anime track updated, Movie/Series preference untouched!
                 assertEquals(AnimeAudioTrack.HINDI, settingsStore.getAnimeAudioMode())
@@ -361,7 +364,10 @@ class UnifiedStreamOrchestrationTest {
                         streamUrl = "https://cdn.example.org/inc_ta.m3u8",
                     ),
                 )
-                delay(50L)
+                for (attempt in 0 until 40) {
+                    if (settingsStore.getMoviesSeriesAudioLanguage() == AudioLanguagePreference.TAMIL) break
+                    delay(25L)
+                }
 
                 assertEquals(AudioLanguagePreference.TAMIL, settingsStore.getMoviesSeriesAudioLanguage())
                 assertEquals(AnimeAudioTrack.HINDI, settingsStore.getAnimeAudioMode())
