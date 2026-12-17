@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -62,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -453,10 +456,21 @@ fun PlayerScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
+                        .then(
+                            if (state.error != null) {
+                                Modifier
+                                    .defaultMinSize(minHeight = 220.dp)
+                                    .wrapContentHeight()
+                            } else {
+                                Modifier.aspectRatio(16f / 9f)
+                            },
+                        )
+                        .clipToBounds()
                         .background(Color.Black),
                 ) {
-                    sharedVideoSurface(Modifier.fillMaxSize())
+                    sharedVideoSurface(
+                        if (state.error != null) Modifier.matchParentSize() else Modifier.fillMaxSize(),
+                    )
 
                     if (state.error == null && !state.isPlayingTrailer) {
                         OttPlayerGestureLayer(
@@ -492,7 +506,9 @@ fun PlayerScreen(
                             onRetry = { viewModel.resolveAndPrepare(forceRefresh = true) },
                             onBack = onCloseSession,
                             isOffline = state.isOfflineError,
-                            modifier = Modifier.align(Alignment.Center),
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(vertical = 10.dp),
                         )
                     }
 

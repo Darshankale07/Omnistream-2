@@ -1612,22 +1612,26 @@ fun OttStreamUnavailableCard(
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp)
+            .widthIn(max = 460.dp)
+            .padding(horizontal = 20.dp)
             .testTag("player_stream_unavailable_card"),
         colors = CardDefaults.cardColors(containerColor = Color(0xEE121722)),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         shape = RoundedCornerShape(18.dp),
     ) {
         Column(
-            modifier = Modifier.padding(20.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = stringResource(
                     if (isOffline) R.string.player_offline_title else R.string.player_stream_unavailable_title,
                 ),
-                style = MaterialTheme.typography.titleLarge,
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
             )
@@ -1635,7 +1639,7 @@ fun OttStreamUnavailableCard(
                 text = stringResource(
                     if (isOffline) R.string.player_offline_body else R.string.player_stream_unavailable_body,
                 ),
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall,
                 color = Color(0xFFD0D8E8),
             )
             Button(
@@ -1659,7 +1663,7 @@ fun OttStreamUnavailableCard(
                     .height(48.dp)
                     .testTag("player_error_back_button"),
             ) {
-                Text("Go Back", color = Color(0xFFAAB8D0))
+                Text("Go Back", color = Color(0xFFE2E8F0))
             }
         }
     }

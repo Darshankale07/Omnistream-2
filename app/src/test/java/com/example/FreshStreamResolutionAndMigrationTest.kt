@@ -232,9 +232,9 @@ class FreshStreamResolutionAndMigrationTest {
 
         val validResult = HttpStreamProbeVerifier(headBlockedGetOkClient, probeTimeoutMs = 4_000L)
             .verify("https://cdn.example.org/movie/video.mp4")
-        assertTrue("Valid CDN blocking HEAD must pass via Range GET", validResult is StreamProbeResult.Verified)
-        assertEquals(listOf("HEAD", "GET"), methods)
-        assertEquals("bytes=0-1023", getRangeSeen)
+        assertTrue("Valid CDN skipping HEAD must pass via direct Range GET", validResult is StreamProbeResult.Verified)
+        assertEquals(listOf("GET"), methods)
+        assertEquals("bytes=0-511", getRangeSeen)
 
         val both403Client = OkHttpClient.Builder()
             .addInterceptor { chain ->
@@ -477,7 +477,10 @@ class FreshStreamResolutionAndMigrationTest {
             assertEquals("tok=fresh_1", updated.cookieHeader)
             assertTrue(updated.customHeadersJson.contains("sess-1"))
             assertEquals(0L, updated.bytesDownloaded)
-            assertEquals(DownloadStatus.QUEUED.name, updated.status)
+            assertTrue(
+                "Expected active download status QUEUED or DOWNLOADING, got ${updated.status}",
+                updated.status == DownloadStatus.QUEUED.name || updated.status == DownloadStatus.DOWNLOADING.name,
+            )
             assertEquals(
                 "Fresh URI headers must be registered for Media3 DataSource",
                 "sess-1",

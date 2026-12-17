@@ -33,6 +33,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 data class JsPluginScriptOutcome(
@@ -145,10 +146,12 @@ class QuickJsPluginExecutor(
             consoleLogBuffer.toList()
         }
 
+        val watchdogTriggered = AtomicBoolean(false)
         try {
             val rawOutput = coroutineScope {
                 val watchdog = launch(Dispatchers.IO) {
                     delay(timeoutMs)
+                    watchdogTriggered.set(true)
                     callTracker.cancelAll()
                 }
                 try {
@@ -167,8 +170,14 @@ class QuickJsPluginExecutor(
 
                             asyncFunction("__omniDelay") { args ->
                                 val ms = ((args.getOrNull(0) as? Number)?.toLong() ?: 0L)
-                                    .coerceIn(0L, timeoutMs.coerceAtMost(15_000L))
-                                delay(ms)
+                                    .coerceIn(0L, timeoutMs.coerceAtMost(18_000L))
+                                val timerId = args.getOrNull(1)?.toString().orEmpty()
+                                callTracker.awaitDelay(ms, timerId)
+                            }
+
+                            function("__omniCancelDelay") { args ->
+                                val timerId = args.getOrNull(0)?.toString().orEmpty()
+                                callTracker.cancelDelay(timerId)
                                 true
                             }
 
@@ -214,6 +223,21 @@ class QuickJsPluginExecutor(
                                 val alg = args.getOrNull(0)?.toString().orEmpty()
                                 val input = args.getOrNull(1)?.toString().orEmpty()
                                 runCatching { JsPluginCryptoBridge.hashHex(alg, input) }.getOrDefault("")
+                            }
+                            function("__omniHashBytesHex") { args ->
+                                val alg = args.getOrNull(0)?.toString().orEmpty()
+                                val dataHex = args.getOrNull(1)?.toString().orEmpty()
+                                runCatching { JsPluginCryptoBridge.hashBytesHex(alg, dataHex) }.getOrDefault("")
+                            }
+                            function("__omniHmacHex") { args ->
+                                val alg = args.getOrNull(0)?.toString().orEmpty()
+                                val dataHex = args.getOrNull(1)?.toString().orEmpty()
+                                val keyHex = args.getOrNull(2)?.toString().orEmpty()
+                                runCatching { JsPluginCryptoBridge.hmacBytesHex(alg, dataHex, keyHex) }.getOrDefault("")
+                            }
+                            function("__omniRandomHex") { args ->
+                                val count = ((args.getOrNull(0) as? Number)?.toInt() ?: 16).coerceIn(0, 4096)
+                                JsPluginCryptoBridge.randomHex(count)
                             }
                             function("__omniAesDecrypt") { args ->
                                 val ct = args.getOrNull(0)?.toString().orEmpty()
@@ -298,6 +322,48 @@ class QuickJsPluginExecutor(
                                 val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
                                 val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
                                 domRegistry.prev(docId, nodeId)
+                            }
+                            function("__omniCheerioAttribs") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                domRegistry.attribsJson(docId, nodeId)
+                            }
+                            function("__omniCheerioTagName") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                domRegistry.tagName(docId, nodeId)
+                            }
+                            function("__omniCheerioIs") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val sel = args.getOrNull(2)?.toString().orEmpty()
+                                domRegistry.matchesSelector(docId, nodeId, sel)
+                            }
+                            function("__omniCheerioSiblings") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val sel = args.getOrNull(2)?.toString()
+                                domRegistry.siblings(docId, nodeId, sel)
+                            }
+                            function("__omniCheerioNextAll") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val sel = args.getOrNull(2)?.toString()
+                                domRegistry.nextAll(docId, nodeId, sel)
+                            }
+                            function("__omniCheerioPrevAll") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val sel = args.getOrNull(2)?.toString()
+                                domRegistry.prevAll(docId, nodeId, sel)
+                            }
+                            function("__omniCheerioSetAttr") { args ->
+                                val docId = (args.getOrNull(0) as? Number)?.toInt() ?: -1
+                                val nodeId = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+                                val name = args.getOrNull(2)?.toString().orEmpty()
+                                val value = args.getOrNull(3)?.toString()
+                                domRegistry.setAttr(docId, nodeId, name, value)
+                                true
                             }
 
                             val resultDeferred = CompletableDeferred<Result<String>>()
@@ -391,7 +457,7 @@ class QuickJsPluginExecutor(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
-            if (callTracker.isCancelled) {
+            if (watchdogTriggered.get()) {
                 return@withContext JsPluginScriptOutcome(
                     rawOutput = null,
                     consoleLogs = snapshotConsoleLogs(),
@@ -438,7 +504,8 @@ data class JsPluginDiagnosticResult(
             val err = errorMessage?.lowercase().orEmpty()
             return when {
                 err.contains("timed out") || err.contains("timeout") -> "Timeout"
-                err.contains("403") || err.contains("429") || err.contains("blocked") || err.contains("cloudflare") -> "403"
+                err.contains("429") || err.contains("rate limit") || err.contains("too many requests") -> "429"
+                err.contains("403") || err.contains("blocked") || err.contains("cloudflare") -> "403"
                 err.contains("js ") || err.contains("syntax") || err.contains("referenceerror") ||
                     err.contains("typeerror") || err.contains("does not export") || err.contains("exception") -> "JS Error"
                 rawCandidateCount == 0 && (err.isBlank() || err.contains("0 ") || err.contains("no stream")) -> "0 results"
@@ -492,7 +559,7 @@ class JsPluginEngine(
 
     suspend fun resolveStreamsDetailed(query: StreamQuery): JsPluginBatchResolution = withContext(Dispatchers.IO) {
         val activePlugins = repository.getActivePlugins(forceRefresh = false)
-            .filter { it.supportsMediaSource(query.source) }
+            .filter { it.enabledInManifest && it.supportsMediaSource(query.source) }
             .sortedWith(
                 compareBy<NuvioPluginDescriptor> { plugin ->
                     plugin.priorityRankFor(query.source)
@@ -527,7 +594,7 @@ class JsPluginEngine(
             null to null
         }
 
-        val concurrency = Semaphore(batchSize.coerceIn(2, 5))
+        val concurrency = Semaphore(batchSize.coerceIn(2, 6))
         val candidateTotal = AtomicInteger(0)
         val outcomes = raceWithGraceWindow(
             items = activePlugins,
@@ -608,6 +675,13 @@ class JsPluginEngine(
         forceRefreshScript: Boolean = false,
     ): JsPluginExecutionResult = withContext(Dispatchers.IO) {
         val started = clock()
+        if (!plugin.enabledInManifest) {
+            return@withContext JsPluginExecutionResult(
+                plugin = plugin,
+                latencyMs = (clock() - started).coerceAtLeast(1L),
+                errorMessage = "Disabled in manifest.json",
+            )
+        }
         try {
             val script = when (val scriptRes = repository.loadScriptSourceDetailed(plugin, forceRefresh = forceRefreshScript)) {
                 is ScriptLoadResult.Success -> scriptRes.script
@@ -686,7 +760,7 @@ class JsPluginEngine(
         maxPluginsToTest: Int = 8,
     ): List<JsPluginDiagnosticResult> = withContext(Dispatchers.IO) {
         val activePlugins = repository.getActivePlugins(forceRefresh = false)
-            .filter { it.supportsMediaSource(query.source) }
+            .filter { it.enabledInManifest && it.supportsMediaSource(query.source) }
             .sortedWith(
                 compareBy<NuvioPluginDescriptor> { plugin ->
                     plugin.priorityRankFor(query.source)
@@ -709,7 +783,7 @@ class JsPluginEngine(
         }
 
         coroutineScope {
-            val concurrency = Semaphore(batchSize.coerceIn(2, 5))
+            val concurrency = Semaphore(batchSize.coerceIn(2, 6))
             activePlugins.map { plugin ->
                 async(Dispatchers.IO) {
                     val exec = concurrency.withPermit {
@@ -729,7 +803,8 @@ class JsPluginEngine(
                         ?.trim()
                         ?.take(200)
                     if (verifier != null && exec.candidates.isNotEmpty()) {
-                        for (cand in exec.candidates.take(3)) {
+                        for (cand in exec.candidates) {
+                            if (verifiedCount >= 2) break
                             when (val probe = verifier.verify(cand.url, cand.headers)) {
                                 is StreamProbeResult.Verified -> verifiedCount++
                                 is StreamProbeResult.Rejected -> {
@@ -932,10 +1007,10 @@ class JsPluginEngine(
 
     companion object {
         const val PROVIDER_ID = "js_plugin_engine"
-        const val MAX_PLUGINS_PER_QUERY: Int = 5
-        const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 12_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
-        const val DEFAULT_BATCH_SIZE: Int = 5
+        const val MAX_PLUGINS_PER_QUERY: Int = 6
+        const val DEFAULT_PLUGIN_TIMEOUT_MS: Long = 18_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 18_000L
+        const val DEFAULT_BATCH_SIZE: Int = 6
         private const val PROGRESSIVE_GRACE_MS: Long = 350L
 
         internal fun parseSeasonAndEpisodeFromId(episodeId: String, fallbackEpisode: Int): Pair<Int, Int> =

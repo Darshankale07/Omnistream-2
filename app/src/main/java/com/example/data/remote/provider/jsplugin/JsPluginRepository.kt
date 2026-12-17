@@ -172,9 +172,11 @@ class JsPluginRepository(
                     ) {
                         return@forEach
                     }
-                    seenScriptUrls.add(desc.scriptUrl)
-                    if (idKey.isNotEmpty()) seenPluginIds.add(idKey)
-                    if (nameKey.isNotEmpty()) seenPluginNames.add(nameKey)
+                    if (desc.enabledInManifest) {
+                        seenScriptUrls.add(desc.scriptUrl)
+                        if (idKey.isNotEmpty()) seenPluginIds.add(idKey)
+                        if (nameKey.isNotEmpty()) seenPluginNames.add(nameKey)
+                    }
                     val enabledByUser = !isPluginDisabled(desc, disabledIds)
                     if (desc.enabledInManifest && enabledByUser) enabledCount++
                     allPlugins += LoadedJsPluginInfo(

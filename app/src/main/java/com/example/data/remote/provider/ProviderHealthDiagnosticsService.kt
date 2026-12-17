@@ -151,6 +151,9 @@ data class ProviderStreamResolutionRow(
             return when {
                 msg.contains("timed out", ignoreCase = true) ||
                     msg.contains("timeout", ignoreCase = true) -> "Timeout"
+                msg.contains("429", ignoreCase = true) ||
+                    msg.contains("rate limit", ignoreCase = true) ||
+                    msg.contains("too many requests", ignoreCase = true) -> "429"
                 msg.contains("403", ignoreCase = true) ||
                     msg.contains("forbidden", ignoreCase = true) ||
                     msg.contains("cloudflare", ignoreCase = true) -> "403"
@@ -954,7 +957,7 @@ class ProviderHealthDiagnosticsService(
         testQueries: List<StreamQuery> = DEFAULT_STREAM_TEST_QUERIES,
     ): StreamResolutionDiagnosticReport = withContext(Dispatchers.IO) {
         val config = runCatching { remoteProviderConfigRepository.getResolvedConfig() }.getOrNull()
-        val perProviderTimeoutMs = 12_000L
+        val perProviderTimeoutMs = 18_000L
         val movieQuery = testQueries.firstOrNull { !it.source.isSeries && it.source != MediaSource.ANIME }
             ?: testQueries.first()
         val seriesQuery = testQueries.firstOrNull { it.source.isSeries && it.source != MediaSource.ANIME }
@@ -979,6 +982,7 @@ class ProviderHealthDiagnosticsService(
                             check.status == ProviderHealthItemStatus.HEALTHY ||
                                 check.status == ProviderHealthItemStatus.DEGRADED -> "OK"
                             check.isTimeout -> "Timeout"
+                            check.httpStatus == 429 -> "429"
                             check.httpStatus == 403 -> "403"
                             check.status == ProviderHealthItemStatus.DISABLED -> "Disabled"
                             check.status == ProviderHealthItemStatus.BLOCKED -> "Blocked"

@@ -4,10 +4,12 @@ import com.example.core.AppLogger
 import com.example.core.UrlSecurity
 import com.example.data.remote.provider.awaitCancellable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -28,6 +30,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -66,15 +69,92 @@ internal class JsoupDomRegistry {
         return nodeTables[docId]?.get(nodeId) ?: docs[docId]
     }
 
+    private fun normalizeSelector(raw: String): String {
+        var sel = raw.trim()
+        if (sel.isEmpty()) return ""
+        if (sel.startsWith(":scope", ignoreCase = true)) {
+            sel = sel.substring(6).trimStart().removePrefix(">").trimStart()
+        }
+        sel = sel.replace(JQUERY_FIRST_REGEX, ":eq(0)")
+        sel = sel.replace(CONTAINS_QUOTED_REGEX) { match ->
+            ":${match.groupValues[1]}(${match.groupValues[3]})"
+        }
+        return sel
+    }
+
+    private fun selectElementsSafe(base: Element, selector: String): List<Element> {
+        val clean = normalizeSelector(selector)
+        if (clean.isEmpty()) return emptyList()
+        val direct = runCatching { base.select(clean) }.getOrNull()
+        if (direct != null) return direct
+        val branches = splitTopLevelSelectorCommas(clean)
+        if (branches.size <= 1) return emptyList()
+        val seen = java.util.IdentityHashMap<Element, Boolean>()
+        val out = ArrayList<Element>()
+        branches.forEach { branch ->
+            runCatching { base.select(branch) }.getOrNull()?.forEach { el ->
+                if (seen.put(el, true) == null) {
+                    out.add(el)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun splitTopLevelSelectorCommas(selector: String): List<String> {
+        val parts = ArrayList<String>()
+        val sb = StringBuilder()
+        var parenDepth = 0
+        var bracketDepth = 0
+        var quoteChar = '\u0000'
+        for (i in selector.indices) {
+            val c = selector[i]
+            if (quoteChar != '\u0000') {
+                sb.append(c)
+                if (c == quoteChar && selector.getOrNull(i - 1) != '\\') {
+                    quoteChar = '\u0000'
+                }
+                continue
+            }
+            when (c) {
+                '\'', '"' -> {
+                    quoteChar = c
+                    sb.append(c)
+                }
+                '(' -> {
+                    parenDepth++
+                    sb.append(c)
+                }
+                ')' -> {
+                    if (parenDepth > 0) parenDepth--
+                    sb.append(c)
+                }
+                '[' -> {
+                    bracketDepth++
+                    sb.append(c)
+                }
+                ']' -> {
+                    if (bracketDepth > 0) bracketDepth--
+                    sb.append(c)
+                }
+                ',' if parenDepth == 0 && bracketDepth == 0 -> {
+                    val item = sb.toString().trim()
+                    if (item.isNotEmpty()) parts.add(item)
+                    sb.setLength(0)
+                }
+                else -> sb.append(c)
+            }
+        }
+        val tail = sb.toString().trim()
+        if (tail.isNotEmpty()) parts.add(tail)
+        return parts
+    }
+
     fun select(docId: Int, contextNodeId: Int, selector: String): String {
         val base = getElement(docId, contextNodeId) ?: return "[]"
-        val clean = selector.trim()
-        if (clean.isEmpty()) return "[]"
         val arr = JSONArray()
-        runCatching {
-            base.select(clean).forEach { el ->
-                arr.put(registerNode(docId, el))
-            }
+        selectElementsSafe(base, selector).forEach { el ->
+            arr.put(registerNode(docId, el))
         }
         return arr.toString()
     }
@@ -82,6 +162,24 @@ internal class JsoupDomRegistry {
     fun attr(docId: Int, nodeId: Int, name: String): String {
         val el = getElement(docId, nodeId) ?: return NULL_SENTINEL
         return if (el.hasAttr(name)) el.attr(name) else NULL_SENTINEL
+    }
+
+    fun setAttr(docId: Int, nodeId: Int, name: String, value: String?) {
+        val el = getElement(docId, nodeId) ?: return
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return
+        if (value == null) {
+            el.removeAttr(cleanName)
+        } else {
+            el.attr(cleanName, value)
+        }
+    }
+
+    fun attribsJson(docId: Int, nodeId: Int): String {
+        val el = getElement(docId, nodeId) ?: return "{}"
+        val obj = JSONObject()
+        el.attributes().forEach { a -> obj.put(a.key, a.value) }
+        return obj.toString()
     }
 
     fun text(docId: Int, nodeId: Int): String =
@@ -97,9 +195,9 @@ internal class JsoupDomRegistry {
         val el = getElement(docId, nodeId) ?: return "[]"
         val kids = el.children()
         val arr = JSONArray()
-        val sel = selector?.trim().orEmpty()
+        val sel = normalizeSelector(selector.orEmpty())
         kids.forEach { child ->
-            if (sel.isEmpty() || runCatching { child.`is`(sel) }.getOrDefault(false)) {
+            if (sel.isEmpty() || matchesElementSafe(child, sel)) {
                 arr.put(registerNode(docId, child))
             }
         }
@@ -113,23 +211,39 @@ internal class JsoupDomRegistry {
 
     fun closest(docId: Int, nodeId: Int, selector: String): Int {
         val el = getElement(docId, nodeId) ?: return -1
-        val found = runCatching { el.closest(selector.trim()) }.getOrNull() ?: return -1
+        val norm = normalizeSelector(selector)
+        if (norm.isEmpty()) return -1
+        val found = runCatching { el.closest(norm) }.getOrNull() ?: return -1
         return registerNode(docId, found)
     }
 
     fun filter(docId: Int, nodeIdsJson: String, selector: String): String {
-        val sel = selector.trim()
+        val sel = normalizeSelector(selector)
         if (sel.isEmpty()) return nodeIdsJson
         val input = runCatching { JSONArray(nodeIdsJson) }.getOrNull() ?: return "[]"
         val out = JSONArray()
         for (i in 0 until input.length()) {
             val id = input.optInt(i, -1)
             val el = getElement(docId, id) ?: continue
-            if (runCatching { el.`is`(sel) }.getOrDefault(false)) {
+            if (matchesElementSafe(el, sel)) {
                 out.put(id)
             }
         }
         return out.toString()
+    }
+
+    fun matchesSelector(docId: Int, nodeId: Int, selector: String): Boolean {
+        val el = getElement(docId, nodeId) ?: return false
+        val sel = normalizeSelector(selector)
+        if (sel.isEmpty()) return false
+        return matchesElementSafe(el, sel)
+    }
+
+    private fun matchesElementSafe(el: Element, selector: String): Boolean {
+        val direct = runCatching { el.`is`(selector) }.getOrNull()
+        if (direct != null) return direct
+        val branches = splitTopLevelSelectorCommas(selector)
+        return branches.any { branch -> runCatching { el.`is`(branch) }.getOrDefault(false) }
     }
 
     fun hasClass(docId: Int, nodeId: Int, className: String): Boolean =
@@ -143,6 +257,46 @@ internal class JsoupDomRegistry {
     fun prev(docId: Int, nodeId: Int): Int {
         val sibling = getElement(docId, nodeId)?.previousElementSibling() ?: return -1
         return registerNode(docId, sibling)
+    }
+
+    fun siblings(docId: Int, nodeId: Int, selector: String?): String {
+        val el = getElement(docId, nodeId) ?: return "[]"
+        val sel = normalizeSelector(selector.orEmpty())
+        val arr = JSONArray()
+        el.siblingElements().forEach { sib ->
+            if (sel.isEmpty() || matchesElementSafe(sib, sel)) {
+                arr.put(registerNode(docId, sib))
+            }
+        }
+        return arr.toString()
+    }
+
+    fun nextAll(docId: Int, nodeId: Int, selector: String?): String {
+        val el = getElement(docId, nodeId) ?: return "[]"
+        val sel = normalizeSelector(selector.orEmpty())
+        val arr = JSONArray()
+        var cur = el.nextElementSibling()
+        while (cur != null) {
+            if (sel.isEmpty() || matchesElementSafe(cur, sel)) {
+                arr.put(registerNode(docId, cur))
+            }
+            cur = cur.nextElementSibling()
+        }
+        return arr.toString()
+    }
+
+    fun prevAll(docId: Int, nodeId: Int, selector: String?): String {
+        val el = getElement(docId, nodeId) ?: return "[]"
+        val sel = normalizeSelector(selector.orEmpty())
+        val arr = JSONArray()
+        var cur = el.previousElementSibling()
+        while (cur != null) {
+            if (sel.isEmpty() || matchesElementSafe(cur, sel)) {
+                arr.put(registerNode(docId, cur))
+            }
+            cur = cur.previousElementSibling()
+        }
+        return arr.toString()
     }
 
     fun tagName(docId: Int, nodeId: Int): String =
@@ -223,21 +377,52 @@ internal class JsoupDomRegistry {
 
     companion object {
         const val NULL_SENTINEL = "__OMNI_NULL__"
+        private val JQUERY_FIRST_REGEX = Regex(""":first(?![\w-])""")
+        private val CONTAINS_QUOTED_REGEX = Regex(""":(contains|containsOwn)\(\s*(['"])(.*?)\2\s*\)""", RegexOption.IGNORE_CASE)
     }
 }
 
 /**
- * Per-plugin OkHttp [Call] tracker ensuring that when a plugin hits its hard timeout or a JS
- * [AbortController] aborts a request, every in-flight socket is cancelled immediately so no
- * plugin can hang past its timeout limit.
+ * Per-plugin OkHttp [Call] & delay tracker ensuring that when a plugin hits its hard timeout,
+ * calls `clearTimeout(id)`, or a JS [AbortController] aborts a request, every in-flight socket
+ * and coroutine timer is cancelled immediately so `Promise.all` and `QuickJs` never stall.
  */
 internal class JsPluginCallTracker {
     private val cancelled = AtomicBoolean(false)
     private val activeCalls = CopyOnWriteArraySet<Call>()
     private val callsByRequestId = ConcurrentHashMap<String, Call>()
+    private val delaySignals = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val cancelledDelayIds = ConcurrentHashMap.newKeySet<String>()
 
     val isCancelled: Boolean
         get() = cancelled.get()
+
+    suspend fun awaitDelay(delayMs: Long, timerId: String): Boolean {
+        val cleanId = timerId.trim().ifEmpty { "anon_${System.nanoTime()}" }
+        if (cancelled.get() || cancelledDelayIds.remove(cleanId)) return false
+        if (delayMs <= 0L) return true
+        val signal = CompletableDeferred<Boolean>()
+        delaySignals[cleanId] = signal
+        if (cancelled.get() || cancelledDelayIds.remove(cleanId)) {
+            delaySignals.remove(cleanId, signal)
+            return false
+        }
+        return try {
+            val earlyCancelled = withTimeoutOrNull(delayMs) {
+                signal.await()
+            }
+            earlyCancelled ?: !cancelled.get()
+        } finally {
+            delaySignals.remove(cleanId, signal)
+        }
+    }
+
+    fun cancelDelay(timerId: String) {
+        val cleanId = timerId.trim()
+        if (cleanId.isEmpty()) return
+        cancelledDelayIds.add(cleanId)
+        delaySignals.remove(cleanId)?.complete(false)
+    }
 
     fun register(call: Call, requestId: String? = null): Boolean {
         if (cancelled.get()) {
@@ -278,6 +463,9 @@ internal class JsPluginCallTracker {
         snapshot.addAll(callsByRequestId.values)
         activeCalls.clear()
         callsByRequestId.clear()
+        val delaySnapshot = ArrayList<CompletableDeferred<Boolean>>(delaySignals.values)
+        delaySignals.clear()
+        delaySnapshot.forEach { it.complete(false) }
         snapshot.forEach { call ->
             runCatching { call.cancel() }
         }
@@ -290,13 +478,13 @@ internal class JsPluginCallTracker {
  */
 internal class JsPluginHttpBridge(
     baseHttpClient: OkHttpClient,
-    private val perRequestTimeoutMs: Long = 10_000L,
+    private val perRequestTimeoutMs: Long = 15_000L,
 ) {
     private val followClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(perRequestTimeoutMs.coerceAtMost(6_000L), TimeUnit.MILLISECONDS)
+        .connectTimeout(perRequestTimeoutMs.coerceAtMost(8_000L), TimeUnit.MILLISECONDS)
         .readTimeout(perRequestTimeoutMs, TimeUnit.MILLISECONDS)
         .writeTimeout(6_000L, TimeUnit.MILLISECONDS)
-        .callTimeout(perRequestTimeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
+        .callTimeout(perRequestTimeoutMs.coerceAtMost(15_000L), TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(false)
@@ -515,6 +703,26 @@ internal object JsPluginCryptoBridge {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    fun hashBytesHex(algorithm: String, dataHex: String): String {
+        val bytes = hexToBytes(dataHex)
+        val digest = MessageDigest.getInstance(algorithm).digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun hmacBytesHex(algorithm: String, dataHex: String, keyHex: String): String {
+        val bytes = hexToBytes(dataHex)
+        val keyBytes = hexToBytes(keyHex)
+        val mac = Mac.getInstance(algorithm)
+        mac.init(SecretKeySpec(if (keyBytes.isNotEmpty()) keyBytes else ByteArray(1), algorithm))
+        return mac.doFinal(bytes).joinToString("") { "%02x".format(it) }
+    }
+
+    fun randomHex(byteCount: Int): String {
+        val bytes = ByteArray(byteCount.coerceIn(0, 4096))
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     /**
      * Decrypts AES ciphertext supporting both:
      * 1. OpenSSL salted Base64 passphrase format (`"Salted__" + 8-byte salt + ciphertext`, EVP_BytesToKey MD5),
@@ -674,10 +882,10 @@ internal object JsPluginBootstrapScript {
             _activeTimers[id] = true;
             if (typeof fn === 'function') {
               var waitPromise = (delayMs > 0 && typeof __omniDelay === 'function')
-                ? __omniDelay(delayMs)
+                ? __omniDelay(delayMs, String(id))
                 : Promise.resolve(true);
-              waitPromise.then(function() {
-                if (_activeTimers[id]) {
+              waitPromise.then(function(completed) {
+                if (completed !== false && _activeTimers[id]) {
                   delete _activeTimers[id];
                   try { fn.apply(g, extraArgs); } catch (_) {}
                 }
@@ -685,7 +893,13 @@ internal object JsPluginBootstrapScript {
             }
             return id;
           };
-          g.clearTimeout = function(id) { delete _activeTimers[id]; };
+          g.clearTimeout = function(id) {
+            delete _activeTimers[id];
+            if (typeof __omniCancelDelay === 'function') {
+              try { __omniCancelDelay(String(id)); } catch (_) {}
+            }
+          };
+          g.clearInterval = g.clearTimeout;
           g.queueMicrotask = function(fn) {
             if (typeof fn === 'function') {
               Promise.resolve().then(fn);
@@ -965,43 +1179,329 @@ internal object JsPluginBootstrapScript {
           };
           g.URL = URLShim;
 
-          // Lightweight Buffer shim supporting utf8, base64, hex
-          function BufferShim(str) { this._str = String(str || ''); }
-          BufferShim.from = function(input, encoding) {
-            var enc = (encoding || 'utf8').toLowerCase();
-            var text = String(input || '');
-            if (enc === 'base64') return new BufferShim(__omniB64Dec(text));
-            if (enc === 'hex') {
+          // UTF-8 / byte conversion utilities shared across TextEncoder, TextDecoder, Buffer, CryptoJS & crypto.subtle
+          function utf8EncodeBytes(str) {
+            var s = String(str === undefined || str === null ? '' : str);
+            var out = [];
+            for (var i = 0; i < s.length; i++) {
+              var code = s.charCodeAt(i);
+              if (code < 0x80) {
+                out.push(code);
+              } else if (code < 0x800) {
+                out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+              } else if (code < 0xd800 || code >= 0xe000) {
+                out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+              } else {
+                i++;
+                var cp = 0x10000 + (((code & 0x3ff) << 10) | (s.charCodeAt(i) & 0x3ff));
+                out.push(
+                  0xf0 | (cp >> 18),
+                  0x80 | ((cp >> 12) & 0x3f),
+                  0x80 | ((cp >> 6) & 0x3f),
+                  0x80 | (cp & 0x3f)
+                );
+              }
+            }
+            return new Uint8Array(out);
+          }
+
+          function utf8DecodeBytes(u8) {
+            var out = '';
+            var i = 0;
+            while (i < u8.length) {
+              var c = u8[i++];
+              if (c < 0x80) {
+                out += String.fromCharCode(c);
+              } else if ((c & 0xe0) === 0xc0 && i < u8.length) {
+                var c2 = u8[i++];
+                out += String.fromCharCode(((c & 0x1f) << 6) | (c2 & 0x3f));
+              } else if ((c & 0xf0) === 0xe0 && i + 1 < u8.length) {
+                var d2 = u8[i++];
+                var d3 = u8[i++];
+                out += String.fromCharCode(((c & 0x0f) << 12) | ((d2 & 0x3f) << 6) | (d3 & 0x3f));
+              } else if ((c & 0xf8) === 0xf0 && i + 2 < u8.length) {
+                var e2 = u8[i++];
+                var e3 = u8[i++];
+                var e4 = u8[i++];
+                var cp = (((c & 0x07) << 18) | ((e2 & 0x3f) << 12) | ((e3 & 0x3f) << 6) | (e4 & 0x3f)) - 0x10000;
+                out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+              } else {
+                out += '\ufffd';
+              }
+            }
+            return out;
+          }
+
+          function bytesToHex(u8) {
+            var hex = '';
+            for (var i = 0; i < u8.length; i++) {
+              var h = (u8[i] & 0xff).toString(16);
+              hex += (h.length === 1 ? '0' : '') + h;
+            }
+            return hex;
+          }
+
+          function hexToBytes(hexStr) {
+            var clean = String(hexStr || '').replace(/[^0-9a-fA-F]/g, '');
+            var len = Math.floor(clean.length / 2);
+            var out = new Uint8Array(len);
+            for (var i = 0; i < len; i++) {
+              out[i] = parseInt(clean.substr(i * 2, 2), 16) & 0xff;
+            }
+            return out;
+          }
+
+          function bytesToBase64(u8) {
+            var bin = '';
+            for (var i = 0; i < u8.length; i++) {
+              bin += String.fromCharCode(u8[i] & 0xff);
+            }
+            return __omniBtoa(bin);
+          }
+
+          function base64ToBytes(b64Str) {
+            var clean = String(b64Str || '').replace(/-/g, '+').replace(/_/g, '/');
+            var bin = __omniAtob(clean);
+            var out = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) {
+              out[i] = bin.charCodeAt(i) & 0xff;
+            }
+            return out;
+          }
+
+          function encodeTextWith(str, encoding) {
+            var enc = String(encoding || 'utf8').toLowerCase().replace('-', '');
+            var text = String(str === undefined || str === null ? '' : str);
+            if (enc === 'base64' || enc === 'base64url') return base64ToBytes(text);
+            if (enc === 'hex') return hexToBytes(text);
+            if (enc === 'latin1' || enc === 'binary' || enc === 'ascii') {
+              var arr = new Uint8Array(text.length);
+              for (var i = 0; i < text.length; i++) {
+                arr[i] = enc === 'ascii' ? (text.charCodeAt(i) & 0x7f) : (text.charCodeAt(i) & 0xff);
+              }
+              return arr;
+            }
+            return utf8EncodeBytes(text);
+          }
+
+          function decodeBytesWith(u8, encoding) {
+            var enc = String(encoding || 'utf8').toLowerCase().replace('-', '');
+            if (enc === 'base64') return bytesToBase64(u8);
+            if (enc === 'base64url') return bytesToBase64(u8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            if (enc === 'hex') return bytesToHex(u8);
+            if (enc === 'latin1' || enc === 'binary' || enc === 'ascii') {
               var out = '';
-              for (var i = 0; i < text.length; i += 2) {
-                out += String.fromCharCode(parseInt(text.substr(i, 2), 16));
+              for (var i = 0; i < u8.length; i++) {
+                out += String.fromCharCode(enc === 'ascii' ? (u8[i] & 0x7f) : (u8[i] & 0xff));
               }
-              return new BufferShim(out);
+              return out;
             }
-            return new BufferShim(text);
+            return utf8DecodeBytes(u8);
+          }
+
+          function toUint8Array(input) {
+            if (input instanceof BufferShim) return input._u8;
+            if (input instanceof Uint8Array) return input;
+            if (input && input.buffer instanceof ArrayBuffer) {
+              return new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength || input.buffer.byteLength);
+            }
+            if (input instanceof ArrayBuffer) return new Uint8Array(input);
+            if (Array.isArray(input)) {
+              var arr = new Uint8Array(input.length);
+              for (var i = 0; i < input.length; i++) arr[i] = Number(input[i]) & 0xff;
+              return arr;
+            }
+            return utf8EncodeBytes(String(input === undefined || input === null ? '' : input));
+          }
+
+          g.TextEncoder = function() {};
+          g.TextEncoder.prototype.encode = function(str) {
+            return utf8EncodeBytes(str === undefined ? '' : str);
           };
-          BufferShim.prototype.toString = function(encoding) {
-            var enc = (encoding || 'utf8').toLowerCase();
-            if (enc === 'base64') return __omniB64Enc(this._str);
-            if (enc === 'hex') {
-              var hex = '';
-              for (var i = 0; i < this._str.length; i++) {
-                var h = this._str.charCodeAt(i).toString(16);
-                hex += (h.length === 1 ? '0' : '') + h;
-              }
-              return hex;
+          g.TextDecoder = function(label) {
+            this.encoding = String(label || 'utf-8').toLowerCase();
+          };
+          g.TextDecoder.prototype.decode = function(input) {
+            return utf8DecodeBytes(toUint8Array(input || new Uint8Array(0)));
+          };
+
+          // Complete byte-backed Node.js Buffer polyfill
+          function BufferShim(bytesOrLen, encoding) {
+            if (bytesOrLen instanceof Uint8Array) {
+              this._u8 = new Uint8Array(bytesOrLen);
+            } else if (typeof bytesOrLen === 'number') {
+              this._u8 = new Uint8Array(Math.max(0, bytesOrLen | 0));
+            } else if (Array.isArray(bytesOrLen)) {
+              this._u8 = toUint8Array(bytesOrLen);
+            } else {
+              this._u8 = encodeTextWith(bytesOrLen || '', encoding);
             }
-            return this._str;
+            this.length = this._u8.length;
+            this.byteLength = this._u8.byteLength;
+            this.buffer = this._u8.buffer;
+            for (var i = 0; i < this._u8.length; i++) {
+              this[i] = this._u8[i];
+            }
+          }
+          BufferShim.isBuffer = function(obj) {
+            return obj instanceof BufferShim;
+          };
+          BufferShim.byteLength = function(input, encoding) {
+            if (input instanceof BufferShim || input instanceof Uint8Array) return input.length;
+            return encodeTextWith(input || '', encoding).length;
+          };
+          BufferShim.from = function(input, encodingOrOffset, length) {
+            if (input === null || input === undefined) {
+              throw new TypeError('The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array');
+            }
+            if (typeof input === 'string') {
+              return new BufferShim(encodeTextWith(input, encodingOrOffset));
+            }
+            if (input instanceof BufferShim) {
+              return new BufferShim(input._u8);
+            }
+            if (input instanceof ArrayBuffer) {
+              var start = typeof encodingOrOffset === 'number' ? encodingOrOffset : 0;
+              var len = typeof length === 'number' ? length : (input.byteLength - start);
+              return new BufferShim(new Uint8Array(input, start, len));
+            }
+            if (input instanceof Uint8Array || Array.isArray(input) || (input && typeof input.length === 'number')) {
+              var bytes = new Uint8Array(input.length);
+              for (var i = 0; i < input.length; i++) bytes[i] = Number(input[i]) & 0xff;
+              return new BufferShim(bytes);
+            }
+            return new BufferShim(encodeTextWith(String(input), encodingOrOffset));
+          };
+          BufferShim.alloc = function(size, fill, encoding) {
+            var n = Math.max(0, Number(size) || 0) | 0;
+            var u8 = new Uint8Array(n);
+            if (fill !== undefined && n > 0) {
+              if (typeof fill === 'number') {
+                u8.fill(fill & 0xff);
+              } else {
+                var fillBytes = fill instanceof BufferShim ? fill._u8 : encodeTextWith(String(fill), encoding);
+                if (fillBytes.length > 0) {
+                  for (var i = 0; i < n; i++) {
+                    u8[i] = fillBytes[i % fillBytes.length];
+                  }
+                }
+              }
+            }
+            return new BufferShim(u8);
+          };
+          BufferShim.allocUnsafe = function(size) {
+            return BufferShim.alloc(size);
+          };
+          BufferShim.concat = function(list, totalLength) {
+            if (!Array.isArray(list) || list.length === 0) return new BufferShim(0);
+            var chunks = list.map(function(item) { return toUint8Array(item); });
+            var sum = 0;
+            for (var i = 0; i < chunks.length; i++) sum += chunks[i].length;
+            var finalLen = typeof totalLength === 'number' ? Math.max(0, totalLength | 0) : sum;
+            var out = new Uint8Array(finalLen);
+            var offset = 0;
+            for (var j = 0; j < chunks.length && offset < finalLen; j++) {
+              var c = chunks[j];
+              var copyLen = Math.min(c.length, finalLen - offset);
+              out.set(copyLen === c.length ? c : c.subarray(0, copyLen), offset);
+              offset += copyLen;
+            }
+            return new BufferShim(out);
+          };
+          BufferShim.prototype.toString = function(encoding, start, end) {
+            var s = typeof start === 'number' ? Math.max(0, start | 0) : 0;
+            var e = typeof end === 'number' ? Math.min(this._u8.length, end | 0) : this._u8.length;
+            var view = (s === 0 && e === this._u8.length) ? this._u8 : this._u8.subarray(s, Math.max(s, e));
+            return decodeBytesWith(view, encoding);
+          };
+          BufferShim.prototype.slice = function(start, end) {
+            var s = start === undefined ? 0 : (start < 0 ? Math.max(0, this._u8.length + start) : Math.min(this._u8.length, start));
+            var e = end === undefined ? this._u8.length : (end < 0 ? Math.max(0, this._u8.length + end) : Math.min(this._u8.length, end));
+            return new BufferShim(this._u8.slice(s, Math.max(s, e)));
+          };
+          BufferShim.prototype.subarray = BufferShim.prototype.slice;
+          BufferShim.prototype.readUInt8 = function(offset) { return this._u8[offset | 0] & 0xff; };
+          BufferShim.prototype.writeUInt8 = function(val, offset) {
+            var idx = offset | 0;
+            this._u8[idx] = val & 0xff;
+            this[idx] = this._u8[idx];
+            return idx + 1;
+          };
+          BufferShim.prototype.toJSON = function() {
+            var data = [];
+            for (var i = 0; i < this._u8.length; i++) data.push(this._u8[i]);
+            return { type: 'Buffer', data: data };
           };
           g.Buffer = BufferShim;
 
-          // Cheerio shim backed by native Jsoup DOM registry
+          // WebCrypto getRandomValues + subtle digest/HMAC polyfill
+          g.crypto = {
+            getRandomValues: function(typedArray) {
+              if (!typedArray || !typedArray.length) return typedArray;
+              var byteLen = typedArray.byteLength || typedArray.length;
+              var rand = hexToBytes(__omniRandomHex(byteLen));
+              var view = new Uint8Array(typedArray.buffer || typedArray, typedArray.byteOffset || 0, byteLen);
+              for (var i = 0; i < Math.min(view.length, rand.length); i++) view[i] = rand[i];
+              return typedArray;
+            },
+            subtle: {
+              digest: async function(algorithm, data) {
+                var name = typeof algorithm === 'string' ? algorithm : (algorithm && algorithm.name ? algorithm.name : 'SHA-256');
+                var u8 = toUint8Array(data);
+                var hex = __omniHashBytesHex(name.toUpperCase(), bytesToHex(u8));
+                return hexToBytes(hex).buffer;
+              },
+              importKey: async function(format, keyData, algorithm) {
+                return { _keyBytes: toUint8Array(keyData), algorithm: algorithm };
+              },
+              sign: async function(algorithm, key, data) {
+                var hashName = (algorithm && algorithm.hash && (algorithm.hash.name || algorithm.hash)) ||
+                  (key && key.algorithm && key.algorithm.hash && (key.algorithm.hash.name || key.algorithm.hash)) ||
+                  'SHA-256';
+                var javaMac = 'Hmac' + String(hashName).toUpperCase().replace(/[^A-Z0-9]/g, '');
+                var hex = __omniHmacHex(javaMac, bytesToHex(toUint8Array(data)), bytesToHex(key._keyBytes || new Uint8Array(0)));
+                return hexToBytes(hex).buffer;
+              }
+            }
+          };
+
+          // Cheerio shim backed by native Jsoup DOM registry with full DOM node properties (.attribs, .name, .tagName)
+          function makeNodeRef(docId, nodeId) {
+            var ref = { _docId: docId, _nodeId: nodeId, type: 'tag' };
+            var cachedAttribs = null;
+            var cachedTag = null;
+            Object.defineProperty(ref, 'attribs', {
+              enumerable: true,
+              get: function() {
+                if (cachedAttribs === null) {
+                  try { cachedAttribs = JSON.parse(__omniCheerioAttribs(docId, nodeId)); } catch (_) { cachedAttribs = {}; }
+                }
+                return cachedAttribs;
+              }
+            });
+            Object.defineProperty(ref, 'name', {
+              enumerable: true,
+              get: function() {
+                if (cachedTag === null) cachedTag = __omniCheerioTagName(docId, nodeId);
+                return cachedTag;
+              }
+            });
+            Object.defineProperty(ref, 'tagName', {
+              enumerable: true,
+              get: function() {
+                if (cachedTag === null) cachedTag = __omniCheerioTagName(docId, nodeId);
+                return cachedTag;
+              }
+            });
+            return ref;
+          }
+
           function CheerioSelection(docId, nodeIds) {
             this._docId = docId;
             this._nodes = nodeIds || [];
             this.length = this._nodes.length;
             for (var i = 0; i < this._nodes.length; i++) {
-              this[i] = { _docId: docId, _nodeId: this._nodes[i] };
+              this[i] = makeNodeRef(docId, this._nodes[i]);
             }
           }
           CheerioSelection.prototype.find = function(selector) {
@@ -1015,12 +1515,44 @@ internal object JsPluginBootstrapScript {
             }
             return new CheerioSelection(this._docId, found);
           };
-          CheerioSelection.prototype.attr = function(name) {
+          CheerioSelection.prototype.attr = function(name, value) {
+            if (name === undefined) {
+              if (this._nodes.length === 0) return undefined;
+              try { return JSON.parse(__omniCheerioAttribs(this._docId, this._nodes[0])); } catch (_) { return {}; }
+            }
+            if (arguments.length >= 2) {
+              for (var i = 0; i < this._nodes.length; i++) {
+                __omniCheerioSetAttr(this._docId, this._nodes[i], String(name), value === null ? null : String(value));
+              }
+              return this;
+            }
             if (this._nodes.length === 0) return undefined;
             var val = __omniCheerioAttr(this._docId, this._nodes[0], String(name || ''));
             return val === NULL_SENTINEL ? undefined : val;
           };
+          CheerioSelection.prototype.prop = function(name) {
+            var k = String(name || '').toLowerCase();
+            if (k === 'tagname' || k === 'nodename') {
+              return this._nodes.length > 0 ? __omniCheerioTagName(this._docId, this._nodes[0]).toUpperCase() : undefined;
+            }
+            return this.attr(name);
+          };
+          CheerioSelection.prototype.val = function() {
+            return this.attr('value') || '';
+          };
           CheerioSelection.prototype.data = function(name) {
+            if (name === undefined) {
+              var all = this.attr() || {};
+              var out = {};
+              var keys = Object.keys(all);
+              for (var i = 0; i < keys.length; i++) {
+                if (keys[i].indexOf('data-') === 0) {
+                  var camel = keys[i].slice(5).replace(/-([a-z])/g, function(_, ch) { return ch.toUpperCase(); });
+                  out[camel] = all[keys[i]];
+                }
+              }
+              return out;
+            }
             return this.attr('data-' + String(name || ''));
           };
           CheerioSelection.prototype.text = function() {
@@ -1036,7 +1568,7 @@ internal object JsPluginBootstrapScript {
           };
           CheerioSelection.prototype.each = function(cb) {
             for (var i = 0; i < this._nodes.length; i++) {
-              var elRef = { _docId: this._docId, _nodeId: this._nodes[i] };
+              var elRef = makeNodeRef(this._docId, this._nodes[i]);
               if (cb.call(elRef, i, elRef) === false) break;
             }
             return this;
@@ -1044,23 +1576,44 @@ internal object JsPluginBootstrapScript {
           CheerioSelection.prototype.map = function(cb) {
             var res = [];
             for (var i = 0; i < this._nodes.length; i++) {
-              var elRef = { _docId: this._docId, _nodeId: this._nodes[i] };
+              var elRef = makeNodeRef(this._docId, this._nodes[i]);
               var v = cb.call(elRef, i, elRef);
-              if (v !== null && v !== undefined) res.push(v);
+              if (Array.isArray(v)) {
+                for (var k = 0; k < v.length; k++) {
+                  if (v[k] !== null && v[k] !== undefined) res.push(v[k]);
+                }
+              } else if (v !== null && v !== undefined) {
+                res.push(v);
+              }
             }
-            return {
-              get: function() { return res; },
-              toArray: function() { return res; },
-              length: res.length
+            var out = {
+              length: res.length,
+              get: function(idx) {
+                if (idx === undefined) return res.slice();
+                var n = idx < 0 ? res.length + idx : idx;
+                return n >= 0 && n < res.length ? res[n] : undefined;
+              },
+              toArray: function() { return res.slice(); },
+              each: function(fn) {
+                for (var j = 0; j < res.length; j++) {
+                  if (fn.call(res[j], j, res[j]) === false) break;
+                }
+                return out;
+              },
+              filter: function(fn) {
+                return res.filter(function(item, j) { return fn.call(item, j, item); });
+              }
             };
+            for (var idx = 0; idx < res.length; idx++) out[idx] = res[idx];
+            return out;
           };
           CheerioSelection.prototype.get = function(idx) {
             if (idx === undefined) {
               var self = this;
-              return this._nodes.map(function(id) { return { _docId: self._docId, _nodeId: id }; });
+              return this._nodes.map(function(id) { return makeNodeRef(self._docId, id); });
             }
             var i = idx < 0 ? this._nodes.length + idx : idx;
-            return i >= 0 && i < this._nodes.length ? { _docId: this._docId, _nodeId: this._nodes[i] } : undefined;
+            return i >= 0 && i < this._nodes.length ? makeNodeRef(this._docId, this._nodes[i]) : undefined;
           };
           CheerioSelection.prototype.toArray = function() { return this.get(); };
           CheerioSelection.prototype.first = function() {
@@ -1073,27 +1626,46 @@ internal object JsPluginBootstrapScript {
             var i = idx < 0 ? this._nodes.length + idx : idx;
             return new CheerioSelection(this._docId, i >= 0 && i < this._nodes.length ? [this._nodes[i]] : []);
           };
+          CheerioSelection.prototype.slice = function(start, end) {
+            return new CheerioSelection(this._docId, this._nodes.slice(start, end));
+          };
+          CheerioSelection.prototype.clone = function() {
+            return new CheerioSelection(this._docId, this._nodes.slice());
+          };
           CheerioSelection.prototype.children = function(selector) {
             var out = [];
+            var seen = {};
             for (var i = 0; i < this._nodes.length; i++) {
               var kids = JSON.parse(__omniCheerioChildren(this._docId, this._nodes[i], selector ? String(selector) : ''));
-              for (var j = 0; j < kids.length; j++) out.push(kids[j]);
+              for (var j = 0; j < kids.length; j++) {
+                if (!seen[kids[j]]) { seen[kids[j]] = true; out.push(kids[j]); }
+              }
             }
             return new CheerioSelection(this._docId, out);
           };
-          CheerioSelection.prototype.parent = function() {
+          CheerioSelection.prototype.contents = function() {
+            return this.children();
+          };
+          CheerioSelection.prototype.parent = function(selector) {
             var out = [];
+            var seen = {};
             for (var i = 0; i < this._nodes.length; i++) {
               var p = __omniCheerioParent(this._docId, this._nodes[i]);
-              if (p > 0) out.push(p);
+              if (p > 0 && !seen[p]) {
+                if (!selector || __omniCheerioIs(this._docId, p, String(selector))) {
+                  seen[p] = true;
+                  out.push(p);
+                }
+              }
             }
             return new CheerioSelection(this._docId, out);
           };
           CheerioSelection.prototype.closest = function(selector) {
             var out = [];
+            var seen = {};
             for (var i = 0; i < this._nodes.length; i++) {
               var c = __omniCheerioClosest(this._docId, this._nodes[i], String(selector || ''));
-              if (c > 0) out.push(c);
+              if (c > 0 && !seen[c]) { seen[c] = true; out.push(c); }
             }
             return new CheerioSelection(this._docId, out);
           };
@@ -1101,7 +1673,7 @@ internal object JsPluginBootstrapScript {
             if (typeof selectorOrFn === 'function') {
               var kept = [];
               for (var i = 0; i < this._nodes.length; i++) {
-                var elRef = { _docId: this._docId, _nodeId: this._nodes[i] };
+                var elRef = makeNodeRef(this._docId, this._nodes[i]);
                 if (selectorOrFn.call(elRef, i, elRef)) kept.push(this._nodes[i]);
               }
               return new CheerioSelection(this._docId, kept);
@@ -1109,19 +1681,96 @@ internal object JsPluginBootstrapScript {
             var ids = JSON.parse(__omniCheerioFilter(this._docId, JSON.stringify(this._nodes), String(selectorOrFn || '')));
             return new CheerioSelection(this._docId, ids);
           };
+          CheerioSelection.prototype.not = function(selectorOrFn) {
+            if (typeof selectorOrFn === 'function') {
+              var kept = [];
+              for (var i = 0; i < this._nodes.length; i++) {
+                var elRef = makeNodeRef(this._docId, this._nodes[i]);
+                if (!selectorOrFn.call(elRef, i, elRef)) kept.push(this._nodes[i]);
+              }
+              return new CheerioSelection(this._docId, kept);
+            }
+            var matched = JSON.parse(__omniCheerioFilter(this._docId, JSON.stringify(this._nodes), String(selectorOrFn || '')));
+            var matchedSet = {};
+            for (var j = 0; j < matched.length; j++) matchedSet[matched[j]] = true;
+            return new CheerioSelection(this._docId, this._nodes.filter(function(id) { return !matchedSet[id]; }));
+          };
+          CheerioSelection.prototype.is = function(selectorOrFn) {
+            if (typeof selectorOrFn === 'function') {
+              for (var i = 0; i < this._nodes.length; i++) {
+                var elRef = makeNodeRef(this._docId, this._nodes[i]);
+                if (selectorOrFn.call(elRef, i, elRef)) return true;
+              }
+              return false;
+            }
+            var sel = String(selectorOrFn || '');
+            for (var k = 0; k < this._nodes.length; k++) {
+              if (__omniCheerioIs(this._docId, this._nodes[k], sel)) return true;
+            }
+            return false;
+          };
           CheerioSelection.prototype.hasClass = function(cls) {
-            if (this._nodes.length === 0) return false;
-            return !!__omniCheerioHasClass(this._docId, this._nodes[0], String(cls || ''));
+            for (var i = 0; i < this._nodes.length; i++) {
+              if (__omniCheerioHasClass(this._docId, this._nodes[i], String(cls || ''))) return true;
+            }
+            return false;
           };
-          CheerioSelection.prototype.next = function() {
-            if (this._nodes.length === 0) return new CheerioSelection(this._docId, []);
-            var n = __omniCheerioNext(this._docId, this._nodes[0]);
-            return new CheerioSelection(this._docId, n > 0 ? [n] : []);
+          CheerioSelection.prototype.next = function(selector) {
+            var out = [];
+            var seen = {};
+            for (var i = 0; i < this._nodes.length; i++) {
+              var n = __omniCheerioNext(this._docId, this._nodes[i]);
+              if (n > 0 && !seen[n] && (!selector || __omniCheerioIs(this._docId, n, String(selector)))) {
+                seen[n] = true;
+                out.push(n);
+              }
+            }
+            return new CheerioSelection(this._docId, out);
           };
-          CheerioSelection.prototype.prev = function() {
-            if (this._nodes.length === 0) return new CheerioSelection(this._docId, []);
-            var p = __omniCheerioPrev(this._docId, this._nodes[0]);
-            return new CheerioSelection(this._docId, p > 0 ? [p] : []);
+          CheerioSelection.prototype.prev = function(selector) {
+            var out = [];
+            var seen = {};
+            for (var i = 0; i < this._nodes.length; i++) {
+              var p = __omniCheerioPrev(this._docId, this._nodes[i]);
+              if (p > 0 && !seen[p] && (!selector || __omniCheerioIs(this._docId, p, String(selector)))) {
+                seen[p] = true;
+                out.push(p);
+              }
+            }
+            return new CheerioSelection(this._docId, out);
+          };
+          CheerioSelection.prototype.siblings = function(selector) {
+            var out = [];
+            var seen = {};
+            for (var i = 0; i < this._nodes.length; i++) {
+              var ids = JSON.parse(__omniCheerioSiblings(this._docId, this._nodes[i], selector ? String(selector) : ''));
+              for (var j = 0; j < ids.length; j++) {
+                if (!seen[ids[j]]) { seen[ids[j]] = true; out.push(ids[j]); }
+              }
+            }
+            return new CheerioSelection(this._docId, out);
+          };
+          CheerioSelection.prototype.nextAll = function(selector) {
+            var out = [];
+            var seen = {};
+            for (var i = 0; i < this._nodes.length; i++) {
+              var ids = JSON.parse(__omniCheerioNextAll(this._docId, this._nodes[i], selector ? String(selector) : ''));
+              for (var j = 0; j < ids.length; j++) {
+                if (!seen[ids[j]]) { seen[ids[j]] = true; out.push(ids[j]); }
+              }
+            }
+            return new CheerioSelection(this._docId, out);
+          };
+          CheerioSelection.prototype.prevAll = function(selector) {
+            var out = [];
+            var seen = {};
+            for (var i = 0; i < this._nodes.length; i++) {
+              var ids = JSON.parse(__omniCheerioPrevAll(this._docId, this._nodes[i], selector ? String(selector) : ''));
+              for (var j = 0; j < ids.length; j++) {
+                if (!seen[ids[j]]) { seen[ids[j]] = true; out.push(ids[j]); }
+              }
+            }
+            return new CheerioSelection(this._docId, out);
           };
 
           var cheerioModule = {
@@ -1134,6 +1783,14 @@ internal object JsPluginBootstrapScript {
                   return new CheerioSelection(selector._docId || docId, [selector._nodeId]);
                 }
                 if (typeof selector === 'string') {
+                  if (selector.trim().charAt(0) === '<') {
+                    var fragDocId = __omniCheerioLoad(selector);
+                    var fragIds = JSON.parse(__omniCheerioSelect(fragDocId, -1, 'body > *'));
+                    return new CheerioSelection(fragDocId, fragIds);
+                  }
+                  if (typeof context === 'string') {
+                    return dollar(context).find(selector);
+                  }
                   var ctxId = -1;
                   if (context && context._nodeId) ctxId = context._nodeId;
                   else if (context instanceof CheerioSelection && context._nodes.length > 0) ctxId = context._nodes[0];
@@ -1149,6 +1806,14 @@ internal object JsPluginBootstrapScript {
               dollar.text = function(el) {
                 if (el && el._nodeId) return __omniCheerioText(docId, el._nodeId);
                 return __omniCheerioText(docId, -1);
+              };
+              dollar.root = function() {
+                return new CheerioSelection(docId, [-1]);
+              };
+              dollar.parseHTML = function(str) {
+                var fragDocId = __omniCheerioLoad(String(str || ''));
+                var ids = JSON.parse(__omniCheerioSelect(fragDocId, -1, 'body > *'));
+                return ids.map(function(id) { return makeNodeRef(fragDocId, id); });
               };
               return dollar;
             }
@@ -1261,69 +1926,226 @@ internal object JsPluginBootstrapScript {
           axiosRequest.default = axiosRequest;
           g.axios = axiosRequest;
 
-          // CryptoJS shim backed by native javax.crypto / java.security
-          function WordArrayShim(rawStr, encoding) {
-            this._raw = String(rawStr || '');
-            this._enc = encoding || 'utf8';
+          // Complete CryptoJS shim backed by native javax.crypto / java.security
+          function bytesToWords(u8) {
+            var words = [];
+            for (var i = 0; i < u8.length; i += 4) {
+              words.push(
+                ((u8[i] || 0) << 24) |
+                ((u8[i + 1] || 0) << 16) |
+                ((u8[i + 2] || 0) << 8) |
+                (u8[i + 3] || 0)
+              );
+            }
+            return words;
           }
-          WordArrayShim.prototype.toString = function(encoder) {
-            if (!encoder) return this._raw;
-            if (encoder === CryptoJSModule.enc.Base64) {
-              return this._enc === 'base64' ? this._raw : __omniB64Enc(this._raw);
+          function wordsToBytes(words, sigBytes) {
+            var n = typeof sigBytes === 'number' ? Math.max(0, sigBytes | 0) : ((words || []).length * 4);
+            var out = new Uint8Array(n);
+            for (var i = 0; i < n; i++) {
+              var w = words[i >>> 2] || 0;
+              out[i] = (w >>> (24 - (i % 4) * 8)) & 0xff;
             }
-            if (encoder === CryptoJSModule.enc.Hex) {
-              if (this._enc === 'hex') return this._raw;
-              return BufferShim.from(this._raw, 'utf8').toString('hex');
+            return out;
+          }
+          function WordArrayShim(bytesOrWords, sigBytes) {
+            if (bytesOrWords instanceof WordArrayShim) {
+              this._u8 = new Uint8Array(bytesOrWords._u8);
+            } else if (bytesOrWords instanceof Uint8Array) {
+              this._u8 = new Uint8Array(bytesOrWords);
+            } else if (Array.isArray(bytesOrWords)) {
+              this._u8 = wordsToBytes(bytesOrWords, sigBytes);
+            } else {
+              this._u8 = utf8EncodeBytes(bytesOrWords || '');
             }
-            if (encoder === CryptoJSModule.enc.Utf8 || encoder === CryptoJSModule.enc.Latin1) {
-              return this._enc === 'base64' ? __omniB64Dec(this._raw) : this._raw;
-            }
-            return this._raw;
+            this.sigBytes = this._u8.length;
+            this.words = bytesToWords(this._u8);
+          }
+          WordArrayShim.create = function(words, sigBytes) {
+            return new WordArrayShim(words || [], sigBytes);
           };
+          WordArrayShim.random = function(nBytes) {
+            return new WordArrayShim(hexToBytes(__omniRandomHex(Math.max(0, Number(nBytes) || 0))));
+          };
+          WordArrayShim.prototype.clone = function() {
+            return new WordArrayShim(this._u8);
+          };
+          WordArrayShim.prototype.clamp = function() {
+            if (this.sigBytes < this._u8.length) {
+              this._u8 = this._u8.subarray(0, this.sigBytes);
+              this.words = bytesToWords(this._u8);
+            }
+            return this;
+          };
+          WordArrayShim.prototype.concat = function(other) {
+            var otherU8 = other instanceof WordArrayShim ? other._u8 : toUint8Array(other);
+            var merged = new Uint8Array(this._u8.length + otherU8.length);
+            merged.set(this._u8, 0);
+            merged.set(otherU8, this._u8.length);
+            this._u8 = merged;
+            this.sigBytes = merged.length;
+            this.words = bytesToWords(merged);
+            return this;
+          };
+          WordArrayShim.prototype.toString = function(encoder) {
+            if (!encoder || encoder === CryptoJSModule.enc.Hex) {
+              return bytesToHex(this._u8);
+            }
+            if (encoder === CryptoJSModule.enc.Base64) {
+              return bytesToBase64(this._u8);
+            }
+            if (encoder === CryptoJSModule.enc.Base64url) {
+              return decodeBytesWith(this._u8, 'base64url');
+            }
+            if (encoder === CryptoJSModule.enc.Utf8) {
+              return utf8DecodeBytes(this._u8);
+            }
+            if (encoder === CryptoJSModule.enc.Latin1) {
+              return decodeBytesWith(this._u8, 'latin1');
+            }
+            if (typeof encoder === 'object' && typeof encoder.stringify === 'function') {
+              return String(encoder.stringify(this));
+            }
+            return bytesToHex(this._u8);
+          };
+
+          function CipherParamsShim(opts) {
+            var cfg = opts || {};
+            this.ciphertext = cfg.ciphertext instanceof WordArrayShim ? cfg.ciphertext : new WordArrayShim(new Uint8Array(0));
+            this.key = cfg.key instanceof WordArrayShim ? cfg.key : undefined;
+            this.iv = cfg.iv instanceof WordArrayShim ? cfg.iv : undefined;
+            this.salt = cfg.salt instanceof WordArrayShim ? cfg.salt : undefined;
+            this._formattedB64 = cfg.formattedB64 || bytesToBase64(this.ciphertext._u8);
+          }
+          CipherParamsShim.prototype.toString = function(formatter) {
+            if (formatter && typeof formatter.stringify === 'function') {
+              return String(formatter.stringify(this));
+            }
+            return this._formattedB64;
+          };
+
+          function inputToWordArray(val) {
+            if (val instanceof WordArrayShim) return val;
+            if (val instanceof Uint8Array || val instanceof BufferShim) return new WordArrayShim(toUint8Array(val));
+            return new WordArrayShim(utf8EncodeBytes(String(val === undefined || val === null ? '' : val)));
+          }
+
           var CryptoJSModule = {
+            lib: {
+              WordArray: WordArrayShim,
+              CipherParams: {
+                create: function(cfg) { return new CipherParamsShim(cfg); }
+              }
+            },
             enc: {
               Utf8: {
-                parse: function(s) { return new WordArrayShim(String(s || ''), 'utf8'); },
+                parse: function(s) { return new WordArrayShim(utf8EncodeBytes(s)); },
                 stringify: function(wa) { return wa instanceof WordArrayShim ? wa.toString(CryptoJSModule.enc.Utf8) : String(wa || ''); }
               },
               Latin1: {
-                parse: function(s) { return new WordArrayShim(String(s || ''), 'utf8'); },
-                stringify: function(wa) { return wa instanceof WordArrayShim ? wa.toString(CryptoJSModule.enc.Utf8) : String(wa || ''); }
+                parse: function(s) { return new WordArrayShim(encodeTextWith(s, 'latin1')); },
+                stringify: function(wa) { return wa instanceof WordArrayShim ? wa.toString(CryptoJSModule.enc.Latin1) : String(wa || ''); }
               },
               Base64: {
-                parse: function(s) { return new WordArrayShim(String(s || ''), 'base64'); },
+                parse: function(s) { return new WordArrayShim(base64ToBytes(s)); },
                 stringify: function(wa) { return wa instanceof WordArrayShim ? wa.toString(CryptoJSModule.enc.Base64) : __omniB64Enc(String(wa || '')); }
               },
+              Base64url: {
+                parse: function(s) { return new WordArrayShim(base64ToBytes(s)); },
+                stringify: function(wa) { return wa instanceof WordArrayShim ? wa.toString(CryptoJSModule.enc.Base64url) : ''; }
+              },
               Hex: {
-                parse: function(s) { return new WordArrayShim(String(s || ''), 'hex'); },
-                stringify: function(wa) { return wa instanceof WordArrayShim ? wa.toString(CryptoJSModule.enc.Hex) : BufferShim.from(String(wa || ''), 'utf8').toString('hex'); }
+                parse: function(s) { return new WordArrayShim(hexToBytes(s)); },
+                stringify: function(wa) { return wa instanceof WordArrayShim ? wa.toString(CryptoJSModule.enc.Hex) : bytesToHex(utf8EncodeBytes(String(wa || ''))); }
               }
             },
             mode: { CBC: 'CBC', ECB: 'ECB' },
-            pad: { Pkcs7: 'PKCS5Padding', NoPadding: 'NoPadding' },
-            MD5: function(s) { return new WordArrayShim(__omniHashHex('MD5', String(s || '')), 'hex'); },
-            SHA1: function(s) { return new WordArrayShim(__omniHashHex('SHA-1', String(s || '')), 'hex'); },
-            SHA256: function(s) { return new WordArrayShim(__omniHashHex('SHA-256', String(s || '')), 'hex'); },
+            pad: { Pkcs7: 'PKCS5Padding', PKCS7: 'PKCS5Padding', NoPadding: 'NoPadding', ZeroPadding: 'NoPadding' },
+            format: {
+              OpenSSL: {
+                stringify: function(cp) { return cp ? cp.toString() : ''; },
+                parse: function(str) { return new CipherParamsShim({ ciphertext: new WordArrayShim(base64ToBytes(str)), formattedB64: String(str || '') }); }
+              }
+            },
+            MD5: function(s) {
+              var wa = inputToWordArray(s);
+              return new WordArrayShim(hexToBytes(__omniHashBytesHex('MD5', bytesToHex(wa._u8))));
+            },
+            SHA1: function(s) {
+              var wa = inputToWordArray(s);
+              return new WordArrayShim(hexToBytes(__omniHashBytesHex('SHA-1', bytesToHex(wa._u8))));
+            },
+            SHA256: function(s) {
+              var wa = inputToWordArray(s);
+              return new WordArrayShim(hexToBytes(__omniHashBytesHex('SHA-256', bytesToHex(wa._u8))));
+            },
+            SHA512: function(s) {
+              var wa = inputToWordArray(s);
+              return new WordArrayShim(hexToBytes(__omniHashBytesHex('SHA-512', bytesToHex(wa._u8))));
+            },
+            HmacMD5: function(msg, key) {
+              var m = inputToWordArray(msg);
+              var k = inputToWordArray(key);
+              return new WordArrayShim(hexToBytes(__omniHmacHex('HmacMD5', bytesToHex(m._u8), bytesToHex(k._u8))));
+            },
+            HmacSHA1: function(msg, key) {
+              var m = inputToWordArray(msg);
+              var k = inputToWordArray(key);
+              return new WordArrayShim(hexToBytes(__omniHmacHex('HmacSHA1', bytesToHex(m._u8), bytesToHex(k._u8))));
+            },
+            HmacSHA256: function(msg, key) {
+              var m = inputToWordArray(msg);
+              var k = inputToWordArray(key);
+              return new WordArrayShim(hexToBytes(__omniHmacHex('HmacSHA256', bytesToHex(m._u8), bytesToHex(k._u8))));
+            },
+            HmacSHA512: function(msg, key) {
+              var m = inputToWordArray(msg);
+              var k = inputToWordArray(key);
+              return new WordArrayShim(hexToBytes(__omniHmacHex('HmacSHA512', bytesToHex(m._u8), bytesToHex(k._u8))));
+            },
             AES: {
               decrypt: function(cipher, key, cfg) {
-                var ct = (cipher && typeof cipher === 'object' && cipher.ciphertext) ? cipher.ciphertext.toString(CryptoJSModule.enc.Base64) : String(cipher || '');
+                var ct;
+                if (cipher && typeof cipher === 'object' && cipher.ciphertext) {
+                  ct = (cipher.salt && cipher._formattedB64)
+                    ? cipher._formattedB64
+                    : cipher.ciphertext.toString(CryptoJSModule.enc.Base64);
+                } else {
+                  ct = String(cipher || '');
+                }
                 var isRaw = key instanceof WordArrayShim;
                 var keyStr = isRaw ? key.toString(CryptoJSModule.enc.Hex) : String(key || '');
-                var ivHex = cfg && cfg.iv ? (cfg.iv instanceof WordArrayShim ? cfg.iv.toString(CryptoJSModule.enc.Hex) : BufferShim.from(String(cfg.iv), 'utf8').toString('hex')) : '';
+                var ivHex = cfg && cfg.iv ? (cfg.iv instanceof WordArrayShim ? cfg.iv.toString(CryptoJSModule.enc.Hex) : bytesToHex(utf8EncodeBytes(String(cfg.iv)))) : '';
                 var mode = (cfg && cfg.mode) ? String(cfg.mode) : 'CBC';
                 var pad = (cfg && cfg.padding) ? String(cfg.padding) : 'PKCS5Padding';
                 var plain = __omniAesDecrypt(ct, keyStr, isRaw, ivHex, mode, pad);
-                return new WordArrayShim(plain, 'utf8');
+                return new WordArrayShim(utf8EncodeBytes(plain));
               },
               encrypt: function(plain, key, cfg) {
                 var pt = plain instanceof WordArrayShim ? plain.toString(CryptoJSModule.enc.Utf8) : String(plain || '');
                 var isRaw = key instanceof WordArrayShim;
                 var keyStr = isRaw ? key.toString(CryptoJSModule.enc.Hex) : String(key || '');
-                var ivHex = cfg && cfg.iv ? (cfg.iv instanceof WordArrayShim ? cfg.iv.toString(CryptoJSModule.enc.Hex) : BufferShim.from(String(cfg.iv), 'utf8').toString('hex')) : '';
+                var ivHex = cfg && cfg.iv ? (cfg.iv instanceof WordArrayShim ? cfg.iv.toString(CryptoJSModule.enc.Hex) : bytesToHex(utf8EncodeBytes(String(cfg.iv)))) : '';
                 var mode = (cfg && cfg.mode) ? String(cfg.mode) : 'CBC';
                 var pad = (cfg && cfg.padding) ? String(cfg.padding) : 'PKCS5Padding';
                 var b64 = __omniAesEncrypt(pt, keyStr, isRaw, ivHex, mode, pad);
-                return new WordArrayShim(b64, 'base64');
+                var rawBytes = b64 ? base64ToBytes(b64) : new Uint8Array(0);
+                var saltWa = undefined;
+                var cipherBytes = rawBytes;
+                if (!isRaw && !ivHex && rawBytes.length > 16) {
+                  var prefix = decodeBytesWith(rawBytes.subarray(0, 8), 'latin1');
+                  if (prefix === 'Salted__') {
+                    saltWa = new WordArrayShim(rawBytes.subarray(8, 16));
+                    cipherBytes = rawBytes.subarray(16);
+                  }
+                }
+                return new CipherParamsShim({
+                  ciphertext: new WordArrayShim(cipherBytes),
+                  key: isRaw ? key : undefined,
+                  iv: cfg && cfg.iv instanceof WordArrayShim ? cfg.iv : undefined,
+                  salt: saltWa,
+                  formattedB64: b64
+                });
               }
             }
           };
@@ -1335,9 +2157,11 @@ internal object JsPluginBootstrapScript {
             var name = String(modName || '').trim().toLowerCase();
             if (name === 'cheerio' || name === 'cheerio-without-node-native') return cheerioModule;
             if (name === 'axios') return axiosRequest;
-            if (name === 'crypto-js') return CryptoJSModule;
+            if (name === 'crypto-js' || name.indexOf('crypto-js/') === 0) return CryptoJSModule;
+            if (name === 'crypto') return g.crypto;
             if (name === 'url') return { URL: URLShim, URLSearchParams: URLSearchParamsShim };
             if (name === 'buffer') return { Buffer: BufferShim };
+            if (name === 'util') return { TextEncoder: g.TextEncoder, TextDecoder: g.TextDecoder };
             if (name === 'querystring') {
               return {
                 stringify: function(o) { return new URLSearchParamsShim(o).toString(); },

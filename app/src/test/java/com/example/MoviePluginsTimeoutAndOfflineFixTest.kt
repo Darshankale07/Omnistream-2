@@ -533,7 +533,7 @@ class MoviePluginsTimeoutAndOfflineFixTest {
             ): PlaybackResolutionResult = resolveMovieStream(tmdbId)
         }
 
-        // First 6 links: 3 pass verification, 3 fail -> should stop after batch 1 (6 probes) and NEVER probe links 7..24!
+        // Candidate #1 fails, #2 fails, #3 passes -> sequential fast-path must stop at probe #3 and NEVER probe links 4..24!
         val verifier = object : StreamCandidateVerifier {
             override suspend fun verify(
                 streamUrl: String,
@@ -543,7 +543,7 @@ class MoviePluginsTimeoutAndOfflineFixTest {
             ): StreamProbeResult {
                 probeCount.incrementAndGet()
                 val idx = Regex("""stream_(\d+)\.m3u8""").find(streamUrl)?.groupValues?.get(1)?.toIntOrNull() ?: 99
-                return if (idx in setOf(1, 2, 3)) {
+                return if (idx >= 3) {
                     StreamProbeResult.Verified(latencyMs = 40L + idx, resolvedUrl = streamUrl, detectedMimeType = "application/x-mpegURL")
                 } else {
                     StreamProbeResult.Rejected("HTTP 404", httpStatus = 404)
@@ -564,8 +564,8 @@ class MoviePluginsTimeoutAndOfflineFixTest {
 
         assertTrue("Expected Success", result is PlaybackResolutionResult.Success)
         assertEquals(
-            "Probing must stop after batch 1 (6 candidates) once 3 verified streams pass, instead of probing all 24",
-            6,
+            "Sequential fast-path must stop immediately once 1 verified stream passes (index 3), instead of probing all 24",
+            3,
             probeCount.get(),
         )
     }

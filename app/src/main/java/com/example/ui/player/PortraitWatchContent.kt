@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -236,6 +237,8 @@ fun PortraitWatchMetadataContent(
                             text = stringResource(R.string.player_episodes_title),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier.testTag("portrait_episodes_header"),
                         )
                         if (state.availableSeasons.size > 1) {
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -243,7 +246,18 @@ fun PortraitWatchMetadataContent(
                                     FilterChip(
                                         selected = season == state.seasonNumber,
                                         onClick = { onSelectSeason(season) },
-                                        label = { Text("Season $season") },
+                                        label = {
+                                            Text(
+                                                text = "Season $season",
+                                                fontWeight = if (season == state.seasonNumber) FontWeight.SemiBold else FontWeight.Medium,
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                            labelColor = MaterialTheme.colorScheme.onSurface,
+                                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        ),
                                     )
                                 }
                             }
@@ -273,6 +287,8 @@ fun PortraitWatchMetadataContent(
                             text = stringResource(R.string.player_episodes_title),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            modifier = Modifier.testTag("portrait_episodes_header"),
                         )
                     }
                 }
@@ -301,6 +317,7 @@ fun PortraitWatchMetadataContent(
                             text = stringResource(R.string.watch_up_next_title),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
                         )
                     }
                 }
@@ -379,7 +396,7 @@ private fun PortraitEpisodeRow(
 ) {
     Surface(
         color = if (isCurrent) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f)
         } else {
             MaterialTheme.colorScheme.surfaceContainerLow
         },
@@ -439,14 +456,14 @@ private fun PortraitEpisodeRow(
                         text = numberLabel,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
                     )
                     if (isCurrent) {
                         Text(
                             text = "• Playing",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                     }
                 }
@@ -454,6 +471,7 @@ private fun PortraitEpisodeRow(
                     text = title.ifBlank { numberLabel },
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -510,6 +528,7 @@ private fun UpNextMediaRow(
                     text = item.title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

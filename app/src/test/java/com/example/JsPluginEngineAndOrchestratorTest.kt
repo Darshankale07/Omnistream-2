@@ -467,20 +467,14 @@ class JsPluginEngineAndOrchestratorTest {
                 val url = req.url.toString()
                 when {
                     url.contains("cdn.mkv-host.example/movie.mkv") -> {
-                        if (req.method == "HEAD") {
-                            buildResponse(req, 405, "text/plain", "Method Not Allowed")
-                        } else {
-                            assertEquals("bytes=0-1023", req.header("Range"))
-                            buildBinaryResponse(req, 206, "application/octet-stream", ebmlHeaderBytes)
-                        }
+                        assertEquals("GET", req.method)
+                        assertEquals("bytes=0-511", req.header("Range"))
+                        buildBinaryResponse(req, 206, "application/octet-stream", ebmlHeaderBytes)
                     }
                     url.contains("video-downloads.googleusercontent.com/token123") -> {
-                        if (req.method == "HEAD") {
-                            buildResponse(req, 403, "text/plain", "HEAD Forbidden")
-                        } else {
-                            assertEquals("bytes=0-1023", req.header("Range"))
-                            buildBinaryResponse(req, 206, "application/octet-stream", googleCdnBinaryBytes)
-                        }
+                        assertEquals("GET", req.method)
+                        assertEquals("bytes=0-511", req.header("Range"))
+                        buildBinaryResponse(req, 206, "application/octet-stream", googleCdnBinaryBytes)
                     }
                     url.contains("broken.example/error.mp4") -> {
                         buildResponse(req, 200, "text/html", "<!DOCTYPE html><html><body>404 Error</body></html>")
@@ -688,6 +682,7 @@ class JsPluginEngineAndOrchestratorTest {
                 3 -> "netmirror"
                 4 -> "4khdhub"
                 5 -> "moviebox"
+                6 -> "flixtrz"
                 else -> "extra_plugin_$idx"
             }
             """{"id":"$id","name":"Plugin $idx","filename":"providers/$id.js","supportedTypes":["movie"],"contentLanguage":["hi","en"],"enabled":true}"""
@@ -746,9 +741,9 @@ class JsPluginEngineAndOrchestratorTest {
                 preferredAudioLanguage = AudioLanguagePreference.HINDI,
             ),
         )
-        assertEquals(5, executedIds.size)
-        assertTrue(streams.isNotEmpty() && streams.size <= 5)
-        assertTrue(executedIds.containsAll(listOf("hdhub4u", "vegamovies", "netmirror", "4khdhub", "moviebox")))
+        assertEquals(6, executedIds.size)
+        assertTrue(streams.isNotEmpty() && streams.size <= 6)
+        assertTrue(executedIds.containsAll(listOf("hdhub4u", "vegamovies", "netmirror", "4khdhub", "moviebox", "flixtrz")))
         assertTrue(executedIds.none { it.startsWith("extra_plugin_") })
     }
 }

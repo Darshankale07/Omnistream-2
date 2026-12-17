@@ -72,13 +72,23 @@ data class NuvioPluginDescriptor(
     fun priorityRankFor(source: MediaSource): Int {
         val lowerId = id.lowercase()
         val lowerName = name.lowercase()
-        val keywords = if (source == MediaSource.ANIME) {
-            ANIME_PRIORITY_KEYWORDS
-        } else {
-            MOVIE_SERIES_PRIORITY_KEYWORDS
+        val normId = normalizedIdKey()
+        val normName = normalizedNameKey()
+        val keywords = when {
+            source == MediaSource.ANIME -> ANIME_PRIORITY_KEYWORDS
+            source.isSeries -> TV_PRIORITY_KEYWORDS
+            else -> MOVIE_PRIORITY_KEYWORDS
         }
         val exactIndex = keywords.indexOfFirst { token ->
-            lowerId.contains(token) || lowerName.contains(token)
+            val tokenNorm = token.replace("-", "")
+            if (token == "dahmermovies" && (lowerId.contains("dahmermovies-tv") || normId.contains("dahmermoviestv") || lowerName.contains("dahmermovies tv"))) {
+                false
+            } else {
+                lowerId.contains(token) ||
+                    lowerName.contains(token) ||
+                    normId.contains(tokenNorm) ||
+                    normName.contains(tokenNorm)
+            }
         }
         if (exactIndex >= 0) return exactIndex
         if (source == MediaSource.ANIME && isAnimeFocusedPlugin()) return 15
@@ -87,45 +97,57 @@ data class NuvioPluginDescriptor(
     }
 
     companion object {
-        val MOVIE_SERIES_PRIORITY_KEYWORDS = listOf(
-            "hdhub4u",
-            "vegamovies",
+        val MOVIE_PRIORITY_KEYWORDS = listOf(
             "netmirror",
+            "flixtrz",
+            "vidrock",
+            "dahmermovies",
+            "vegamovies",
+            "hdhub4u",
+            "moviesmod",
             "4khdhub",
+            "castle",
             "moviebox",
-            "moviesdrive",
-            "uhdmovies",
-            "multimovies",
-            "bolly",
-            "hindi",
-            "vixsrc",
-            "vidsrc",
-            "showbox",
-            "febbox",
-            "animesalt",
-            "animeworld",
-            "toonstream",
         )
+
+        val TV_PRIORITY_KEYWORDS = listOf(
+            "netmirror",
+            "flixtrz",
+            "vidrock",
+            "dahmermovies-tv",
+            "vegamovies",
+            "hdhub4u",
+            "moviesmod",
+            "4khdhub",
+            "castle",
+            "moviebox",
+        )
+
+        val MOVIE_SERIES_PRIORITY_KEYWORDS = (MOVIE_PRIORITY_KEYWORDS + TV_PRIORITY_KEYWORDS).distinct()
 
         val ANIME_PRIORITY_KEYWORDS = listOf(
             "animesalt",
+            "anizen",
+            "anikage",
+            "anizone",
             "animeworld",
             "toonstream",
-            "animesky",
             "reanime",
+            "animesky",
             "watchanimeworld",
             "hianime",
             "aniwatch",
             "animepahe",
             "anime",
-            "netmirror",
-            "hdhub4u",
         )
 
         val PRIORITY_PLUGIN_KEYWORDS = (MOVIE_SERIES_PRIORITY_KEYWORDS + ANIME_PRIORITY_KEYWORDS).distinct()
 
         private val ANIME_PLUGIN_KEYWORDS = listOf(
             "animesalt",
+            "anizen",
+            "anikage",
+            "anizone",
             "animeworld",
             "watchanimeworld",
             "toonstream",
@@ -245,7 +267,19 @@ object NuvioManifestParser {
                     continue
                 }
 
-                val enabled = if (item.has("enabled")) item.optBoolean("enabled", true) else true
+                val enabled = when {
+                    item.has("enabled") -> {
+                        when (val rawEnabled = item.opt("enabled")) {
+                            is Boolean -> rawEnabled
+                            is String -> !rawEnabled.trim().equals("false", ignoreCase = true) && rawEnabled.trim() != "0"
+                            is Number -> rawEnabled.toInt() != 0
+                            null -> true
+                            else -> item.optBoolean("enabled", true)
+                        }
+                    }
+                    item.has("disabled") -> !item.optBoolean("disabled", false)
+                    else -> true
+                }
                 val supportedTypes = parseStringArray(
                     item.optJSONArray("supportedTypes")
                         ?: item.optJSONArray("types"),

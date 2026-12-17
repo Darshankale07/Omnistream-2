@@ -231,7 +231,7 @@ class StreamResolutionFixAndDiagnosticsTest {
                     url == "https://cdn.example.net/protected.mp4" && req.method == "HEAD" ->
                         makeResponse(req, 403, "Forbidden", "text/plain")
                     url == "https://cdn.example.net/protected.mp4" && req.method == "GET" -> {
-                        if (req.header("Range") == "bytes=0-1023") sawRangeGetAfter403 = true
+                        if (req.header("Range") == "bytes=0-511") sawRangeGetAfter403 = true
                         val mp4Bytes = byteArrayOf(0x00, 0x00, 0x00, 0x18, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
                         Response.Builder()
                             .request(req)
@@ -273,8 +273,8 @@ class StreamResolutionFixAndDiagnosticsTest {
         val verifier = HttpStreamProbeVerifier(baseHttpClient = client)
 
         val mp4Result = verifier.verify("https://cdn.example.net/protected.mp4")
-        assertTrue("HEAD 403 must retry with Range GET and verify MP4 magic bytes", mp4Result is StreamProbeResult.Verified)
-        assertTrue("Must send Range: bytes=0-1023 on fallback GET", sawRangeGetAfter403)
+        assertTrue("Direct Range GET must verify MP4 magic bytes cleanly", mp4Result is StreamProbeResult.Verified)
+        assertTrue("Must send Range: bytes=0-511 on direct GET", sawRangeGetAfter403)
 
         val hlsResult = verifier.verify("https://redirect.example.net/go/stream")
         assertTrue("Redirected text/plain #EXTM3U with short EXT-X-TARGETDURATION must pass", hlsResult is StreamProbeResult.Verified)

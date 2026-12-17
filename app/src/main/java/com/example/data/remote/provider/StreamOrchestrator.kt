@@ -850,33 +850,27 @@ class StreamOrchestrator(
                 .thenBy { it.originalOrder },
         )
 
+        // Probe candidates sequentially per provider (avoiding simultaneous same-host CDN bursts),
+        // stopping immediately once PLAYBACK_FAST_PATH_VERIFIED_COUNT (1) passes.
         val probeResults = mutableListOf<Pair<UrlCandidate, StreamProbeResult>>()
         val verifiedAccumulator = mutableListOf<Pair<UrlCandidate, StreamProbeResult.Verified>>()
 
-        for (batch in candidatesToProbe.chunked(CANDIDATE_PROBE_BATCH_SIZE)) {
-            if (verifiedAccumulator.size >= EARLY_STOP_VERIFIED_COUNT) break
-            val batchResults = coroutineScope {
-                batch.map { candidate ->
-                    async(Dispatchers.IO) {
-                        candidate to verifier.verify(
-                            streamUrl = candidate.url,
-                            headers = candidate.headersMap,
-                            expectedDurationSeconds = expectedDurationSeconds,
-                            isLive = playback.isLive,
-                        )
-                    }
-                }.awaitAll()
-            }
-            probeResults += batchResults
-            batchResults.forEach { (cand, res) ->
-                when (res) {
-                    is StreamProbeResult.Verified -> verifiedAccumulator += (cand to res)
-                    is StreamProbeResult.Rejected -> {
-                        AppLogger.d("StreamOrchestrator", "Rejected candidate ${cand.url} from ${provider.providerId}: ${res.reason}")
-                    }
+        for (candidate in candidatesToProbe) {
+            if (verifiedAccumulator.size >= PLAYBACK_FAST_PATH_VERIFIED_COUNT) break
+            val res = verifier.verify(
+                streamUrl = candidate.url,
+                headers = candidate.headersMap,
+                expectedDurationSeconds = expectedDurationSeconds,
+                isLive = playback.isLive,
+            )
+            probeResults += (candidate to res)
+            when (res) {
+                is StreamProbeResult.Verified -> verifiedAccumulator += (candidate to res)
+                is StreamProbeResult.Rejected -> {
+                    AppLogger.d("StreamOrchestrator", "Rejected candidate ${candidate.url} from ${provider.providerId}: ${res.reason}")
                 }
             }
-            if (verifiedAccumulator.size >= EARLY_STOP_VERIFIED_COUNT) {
+            if (verifiedAccumulator.size >= PLAYBACK_FAST_PATH_VERIFIED_COUNT) {
                 break
             }
         }
@@ -1057,11 +1051,12 @@ class StreamOrchestrator(
 
     companion object {
         private const val EWMA_TIER_GAP = 0.12
-        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 12_000L
-        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 12_000L
+        const val DEFAULT_PER_PROVIDER_TIMEOUT_MS: Long = 18_000L
+        const val DEFAULT_OVERALL_TIMEOUT_MS: Long = 18_000L
         const val MAX_VERIFIED_BACKUPS: Int = 5
-        const val CANDIDATE_PROBE_BATCH_SIZE: Int = 6
-        const val EARLY_STOP_VERIFIED_COUNT: Int = 3
+        const val CANDIDATE_PROBE_BATCH_SIZE: Int = 1
+        const val EARLY_STOP_VERIFIED_COUNT: Int = 2
+        const val PLAYBACK_FAST_PATH_VERIFIED_COUNT: Int = 1
         private const val PROGRESSIVE_WIN_GRACE_MS: Long = 350L
 
         /**

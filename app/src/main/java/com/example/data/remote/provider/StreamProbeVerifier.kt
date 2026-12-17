@@ -4,15 +4,20 @@ import com.example.core.AppLogger
 import com.example.core.UrlSecurity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.net.ProtocolException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -400,6 +405,7 @@ class HttpStreamProbeVerifier(
     baseHttpClient: OkHttpClient,
     private val probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val hostSpacingMs: Long = DEFAULT_HOST_SPACING_MS,
 ) : StreamCandidateVerifier {
 
     private val probeClient: OkHttpClient = baseHttpClient.newBuilder()
@@ -411,6 +417,9 @@ class HttpStreamProbeVerifier(
         .followSslRedirects(true)
         .retryOnConnectionFailure(false)
         .build()
+
+    private val hostMutexes = ConcurrentHashMap<String, Mutex>()
+    private val hostLastCompletedAtMs = ConcurrentHashMap<String, Long>()
 
     override suspend fun verify(
         streamUrl: String,
@@ -428,24 +437,26 @@ class HttpStreamProbeVerifier(
         val lower = safeUrl.lowercase()
         val looksLikeManifest = lower.contains(".m3u8") || lower.contains(".mpd") || lower.contains("m3u8")
 
-        val startedAt = clock()
         try {
-            if (looksLikeManifest) {
-                probeManifestStream(
-                    url = safeUrl,
-                    headers = headers,
-                    expectedDurationSeconds = expectedDurationSeconds,
-                    isLive = isLive,
-                    startedAt = startedAt,
-                )
-            } else {
-                probeProgressiveOrUnknownStream(
-                    url = safeUrl,
-                    headers = headers,
-                    expectedDurationSeconds = expectedDurationSeconds,
-                    isLive = isLive,
-                    startedAt = startedAt,
-                )
+            withHostThrottle(safeUrl) {
+                val startedAt = clock()
+                if (looksLikeManifest) {
+                    probeManifestStream(
+                        url = safeUrl,
+                        headers = headers,
+                        expectedDurationSeconds = expectedDurationSeconds,
+                        isLive = isLive,
+                        startedAt = startedAt,
+                    )
+                } else {
+                    probeProgressiveOrUnknownStream(
+                        url = safeUrl,
+                        headers = headers,
+                        expectedDurationSeconds = expectedDurationSeconds,
+                        isLive = isLive,
+                        startedAt = startedAt,
+                    )
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -455,6 +466,30 @@ class HttpStreamProbeVerifier(
         } catch (e: Exception) {
             AppLogger.d("StreamProbeVerifier", "Probe failed for $safeUrl: ${e.message}")
             StreamProbeResult.Rejected(e.message ?: "Network probe error")
+        }
+    }
+
+    private fun extractHostKey(url: String): String =
+        url.toHttpUrlOrNull()?.host?.lowercase()?.takeIf { it.isNotBlank() }
+            ?: runCatching { java.net.URI(url).host?.lowercase() }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: url.lowercase()
+
+    private suspend fun <T> withHostThrottle(url: String, block: suspend () -> T): T {
+        val host = extractHostKey(url)
+        val mutex = hostMutexes.computeIfAbsent(host) { Mutex() }
+        return mutex.withLock {
+            if (hostSpacingMs > 0L) {
+                val last = hostLastCompletedAtMs[host] ?: 0L
+                val elapsed = clock() - last
+                if (last > 0L && elapsed in 0L until hostSpacingMs) {
+                    delay(hostSpacingMs - elapsed)
+                }
+            }
+            try {
+                block()
+            } finally {
+                hostLastCompletedAtMs[host] = clock()
+            }
         }
     }
 
@@ -556,62 +591,10 @@ class HttpStreamProbeVerifier(
         isLive: Boolean,
         startedAt: Long,
     ): StreamProbeResult {
-        // 1. Lightweight HEAD probe first
-        val headBuilder = Request.Builder().url(url).head()
-        applySanitizedHeaders(headBuilder, headers)
-
-        var shouldFallbackToRangeGet = false
-        executeFollowingRedirects(headBuilder.build()).use { response ->
-            val finalUrl = response.request.url.toString()
-            if (!UrlSecurity.isSafeHttpsUrl(finalUrl) || StreamContentFilter.isBlockedAddonHost(finalUrl)) {
-                return StreamProbeResult.Rejected("Redirected to unsafe or blocked host", response.code)
-            }
-            when (response.code) {
-                200, 206 -> {
-                    val contentType = response.header("Content-Type")
-                    if (StreamContentFilter.isRejectedContentType(contentType)) {
-                        return StreamProbeResult.Rejected("Non-media content-type: $contentType", response.code)
-                    }
-                    val normalizedType = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-                    if (normalizedType.contains("mpegurl") || normalizedType.contains("dash+xml")) {
-                        // Verify actual manifest contents and VOD duration!
-                        shouldFallbackToRangeGet = true
-                    } else if (StreamContentFilter.isPlayableContentType(contentType)) {
-                        val contentLength = response.header("Content-Length")?.trim()?.toLongOrNull()
-                        if (!isLive && contentLength != null && contentLength in 1L until StreamContentFilter.MIN_PROGRESSIVE_VIDEO_BYTES) {
-                            return StreamProbeResult.Rejected("Video file too small ($contentLength bytes)", response.code)
-                        }
-                        val latency = (clock() - startedAt).coerceAtLeast(1L)
-                        return StreamProbeResult.Verified(
-                            latencyMs = latency,
-                            resolvedUrl = finalUrl,
-                            detectedMimeType = normalizedType.ifBlank { null },
-                        )
-                    } else {
-                        // Ambiguous content-type (e.g. application/octet-stream or missing): confirm via byte-range GET
-                        shouldFallbackToRangeGet = true
-                    }
-                }
-
-                400, 403, 405, 501 -> {
-                    // Many streaming CDNs/proxies reject HEAD with 403 or 405 while allowing byte-range GET
-                    shouldFallbackToRangeGet = true
-                }
-
-                else -> {
-                    return buildHttpStatusRejection(response)
-                }
-            }
-        }
-
-        if (!shouldFallbackToRangeGet) {
-            return StreamProbeResult.Rejected("Unverified progressive stream")
-        }
-
-        // 2. Lightweight byte-range GET (`Range: bytes=0-1023`) to confirm HLS/DASH manifest or video magic bytes
+        // Skip HEAD and send a single Range: bytes=0-511 GET directly to halve CDN probe requests and avoid 429 rate limits.
         val getBuilder = Request.Builder()
             .url(url)
-            .header("Range", "bytes=0-1023")
+            .header("Range", DEFAULT_RANGE_HEADER)
             .get()
         applySanitizedHeaders(getBuilder, headers)
 
@@ -893,6 +876,8 @@ class HttpStreamProbeVerifier(
 
     companion object {
         const val DEFAULT_PROBE_TIMEOUT_MS: Long = 5_000L
+        const val DEFAULT_HOST_SPACING_MS: Long = 150L
+        const val DEFAULT_RANGE_HEADER: String = "bytes=0-511"
         private const val MAX_MANIFEST_PROBE_BYTES: Int = 64 * 1024
         private const val MAX_RANGE_PROBE_BYTES: Int = 64 * 1024
         private const val MAX_ERROR_BODY_PROBE_BYTES: Int = 4 * 1024
