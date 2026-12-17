@@ -74,6 +74,9 @@ android {
       isCrunchPngs = false
       isMinifyEnabled = true
       isShrinkResources = true
+      ndk {
+        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -104,6 +107,13 @@ android {
             ?: "https://maven-central.storage-download.googleapis.com/maven2",
         )
       }
+    }
+  }
+  packaging {
+    jniLibs {
+      // Ensure android:extractNativeLibs="true" so prebuilt 4KB-aligned native libraries (e.g., libquickjs.so)
+      // extract cleanly across Android 11-15+ including 16 KB page-size devices.
+      useLegacyPackaging = true
     }
   }
   dependenciesInfo {

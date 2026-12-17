@@ -162,6 +162,9 @@
 -keep class com.example.core.AppUpdateUiState$** { *; }
 -keep class com.example.core.AppUpdateRepository { *; }
 -keep class com.example.core.AppUpdateInstaller { *; }
+-keep class com.example.core.ApkInstallStatusReceiver { *; }
+-keep class com.example.core.ApkInstallSessionEvent { *; }
+-keep class com.example.core.ApkInstallSessionEvent$** { *; }
 -keep class com.example.core.InstalledAppVersion { *; }
 -keep class com.example.core.ApkArchiveMetadata { *; }
 -keep class com.example.core.ApkValidationResult { *; }

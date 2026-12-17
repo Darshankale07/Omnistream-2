@@ -1,6 +1,8 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -12,6 +14,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.ApkArchiveMetadata
+import com.example.core.ApkInstallLaunchResult
+import com.example.core.ApkInstallStatusReceiver
 import com.example.core.ApkValidationResult
 import com.example.core.AppUpdateInfo
 import com.example.core.AppUpdateInstaller
@@ -26,7 +30,9 @@ import com.example.ui.settings.AboutOmniStreamSubScreen
 import com.example.ui.theme.OmniStreamTheme
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -367,5 +373,174 @@ class AppUpdateLoopFixAndUiTest {
         composeTestRule.onNodeWithTag("settings_retry_update_button").performScrollTo().performClick()
         assertEquals(1, retryClicks)
         composeTestRule.onNodeWithTag("settings_open_github_release_button").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun apkValidator_checksSigningCertificates_rejectsMismatchAndUnsigned() {
+        val updatesDir = File(context.cacheDir, AppUpdateRepository.UPDATES_CACHE_DIR).apply { mkdirs() }
+        val apkFile = File(updatesDir, "omnistream-v1.0.25.apk").apply {
+            writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64))
+        }
+        val installed = InstalledAppVersion("1.0.24", 10024L)
+        val installedCerts = setOf("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+
+        // Unsigned archive when installed certs exist -> INSTALL_PARSE_FAILED_NO_CERTIFICATES
+        val unsignedRes = AppUpdateInstaller.validateDownloadedApk(
+            context = context,
+            apkFile = apkFile,
+            installedVersion = installed,
+            archiveInspector = {
+                ApkArchiveMetadata(
+                    packageName = context.packageName,
+                    versionName = "1.0.25",
+                    versionCode = 10025L,
+                    signingCertSha256Digests = emptySet(),
+                )
+            },
+            installedCertDigestsProvider = { installedCerts },
+        )
+        assertTrue(unsignedRes is ApkValidationResult.Invalid)
+        assertTrue(
+            (unsignedRes as ApkValidationResult.Invalid).reason
+                .contains("INSTALL_PARSE_FAILED_NO_CERTIFICATES"),
+        )
+
+        // Mismatched cert -> INSTALL_FAILED_UPDATE_INCOMPATIBLE
+        val mismatchRes = AppUpdateInstaller.validateDownloadedApk(
+            context = context,
+            apkFile = apkFile,
+            installedVersion = installed,
+            archiveInspector = {
+                ApkArchiveMetadata(
+                    packageName = context.packageName,
+                    versionName = "1.0.25",
+                    versionCode = 10025L,
+                    signingCertSha256Digests = setOf("9999999999999999999999999999999999999999999999999999999999999999"),
+                )
+            },
+            installedCertDigestsProvider = { installedCerts },
+        )
+        assertTrue(mismatchRes is ApkValidationResult.Invalid)
+        val mismatchMsg = (mismatchRes as ApkValidationResult.Invalid).reason
+        assertTrue(mismatchMsg.contains("Signature mismatch with installed build"))
+        assertTrue(mismatchMsg.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"))
+
+        // Matching cert -> Valid
+        val matchRes = AppUpdateInstaller.validateDownloadedApk(
+            context = context,
+            apkFile = apkFile,
+            installedVersion = installed,
+            archiveInspector = {
+                ApkArchiveMetadata(
+                    packageName = context.packageName,
+                    versionName = "1.0.25",
+                    versionCode = 10025L,
+                    signingCertSha256Digests = installedCerts,
+                )
+            },
+            installedCertDigestsProvider = { installedCerts },
+        )
+        assertTrue(matchRes is ApkValidationResult.Valid)
+    }
+
+    @Test
+    fun packageInstallerFailures_surfaceExactErrorCodesInRepositoryAndCardUi(): Unit = runBlocking {
+        // 1. Verify error formatter maps Android PackageInstaller codes cleanly
+        val conflictMsg = AppUpdateInstaller.formatPackageInstallerFailure(
+            status = PackageInstaller.STATUS_FAILURE_CONFLICT,
+            rawStatusMessage = "INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package signatures do not match previously installed version",
+        )
+        assertTrue(conflictMsg.contains("Signature mismatch"))
+        assertTrue(conflictMsg.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"))
+
+        val downgradeMsg = AppUpdateInstaller.formatPackageInstallerFailure(
+            status = PackageInstaller.STATUS_FAILURE_INVALID,
+            rawStatusMessage = "INSTALL_FAILED_VERSION_DOWNGRADE",
+        )
+        assertTrue(downgradeMsg.contains("INSTALL_FAILED_VERSION_DOWNGRADE"))
+
+        val storageMsg = AppUpdateInstaller.formatPackageInstallerFailure(
+            status = PackageInstaller.STATUS_FAILURE_STORAGE,
+            rawStatusMessage = null,
+        )
+        assertTrue(storageMsg.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE"))
+
+        // 2. Verify ApkInstallStatusReceiver broadcasts emit into AppUpdateRepository state
+        val repo = AppUpdateRepository(
+            context = context,
+            httpClient = OkHttpClient(),
+            moshi = moshi,
+            settingsStore = settingsStore,
+            currentVersionProvider = { "1.0.24" },
+            currentVersionCodeProvider = { 10024L },
+            installedCertDigestsProvider = { emptySet() },
+        )
+        val bindJob = Job()
+        val eventScope = CoroutineScope(Dispatchers.Unconfined + bindJob)
+        try {
+            repo.bindInstallSessionEvents(eventScope)
+
+            val receiver = ApkInstallStatusReceiver()
+            val failIntent = Intent(context, ApkInstallStatusReceiver::class.java).apply {
+                putExtra(PackageInstaller.EXTRA_SESSION_ID, 42)
+                putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE_CONFLICT)
+                putExtra(
+                    PackageInstaller.EXTRA_STATUS_MESSAGE,
+                    "INSTALL_FAILED_UPDATE_INCOMPATIBLE: Signatures do not match",
+                )
+            }
+            receiver.onReceive(context, failIntent)
+            delay(50L)
+        } finally {
+            bindJob.cancel()
+        }
+
+        val currentError = repo.state.value
+        assertTrue(currentError is AppUpdateUiState.Error)
+        val surfacedMessage = (currentError as AppUpdateUiState.Error).message
+        assertTrue(surfacedMessage.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"))
+
+        // 3. Verify installDownloadedApk rejects mismatched cert directly before launching installer
+        val updatesDir = File(context.cacheDir, AppUpdateRepository.UPDATES_CACHE_DIR).apply { mkdirs() }
+        val mismatchedApk = File(updatesDir, "omnistream-v1.0.25.apk").apply {
+            writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64))
+        }
+        val mismatchRepo = AppUpdateRepository(
+            context = context,
+            httpClient = OkHttpClient(),
+            moshi = moshi,
+            settingsStore = settingsStore,
+            currentVersionProvider = { "1.0.24" },
+            currentVersionCodeProvider = { 10024L },
+            archiveInspector = {
+                ApkArchiveMetadata(
+                    packageName = context.packageName,
+                    versionName = "1.0.25",
+                    versionCode = 10025L,
+                    signingCertSha256Digests = setOf("1111"),
+                )
+            },
+            installedCertDigestsProvider = { setOf("2222") },
+        )
+        val installRes = mismatchRepo.installDownloadedApk(mismatchedApk)
+        assertTrue(installRes is ApkInstallLaunchResult.Failed)
+        assertTrue((installRes as ApkInstallLaunchResult.Failed).reason.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"))
+        assertTrue(mismatchRepo.state.value is AppUpdateUiState.Error)
+
+        // 4. Verify surfaced error message renders cleanly inside SettingsAppUpdateCard
+        composeTestRule.setContent {
+            OmniStreamTheme {
+                SettingsAppUpdateCard(
+                    updateState = currentError,
+                    installedVersion = InstalledAppVersion("1.0.24", 10024L),
+                    onCheckForUpdates = {},
+                    onUpdateNow = {},
+                    onInstallApk = {},
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("settings_update_error_text").assertIsDisplayed()
+        composeTestRule.onNodeWithText(surfacedMessage).assertIsDisplayed()
     }
 }

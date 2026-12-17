@@ -63,9 +63,14 @@ jobs:
           printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_TMP}"
           chmod 600 "${KEYSTORE_TMP}"
 
-          RELEASE_TAG="${CUSTOM_TAG:-v1.0.${RUN_NUMBER}}"
+          RAW_TAG="${CUSTOM_TAG:-v1.0.${RUN_NUMBER}}"
+          RELEASE_TAG="$(printf '%s' "${RAW_TAG}" | tr -d '[:space:]')"
           APK_VERSION_NAME="${RELEASE_TAG#v}"
           APK_VERSION_NAME="${APK_VERSION_NAME#V}"
+          APK_VERSION_NAME="$(printf '%s' "${APK_VERSION_NAME}" | sed 's/[^0-9A-Za-z._-]/./g')"
+          if [[ -z "${APK_VERSION_NAME}" ]]; then
+            APK_VERSION_NAME="1.0.${RUN_NUMBER}"
+          fi
           APK_VERSION_CODE="$((10000 + RUN_NUMBER))"
           echo "Building release APK for tag=${RELEASE_TAG} (versionName=${APK_VERSION_NAME}, versionCode=${APK_VERSION_CODE})"
 
@@ -78,19 +83,47 @@ jobs:
 
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
           if [[ ! -f "${APK_PATH}" ]]; then
-            echo "::error::Expected release APK not found at ${APK_PATH}"
+            echo "::error::Expected signed release APK not found at ${APK_PATH}"
+            exit 1
+          fi
+          if [[ "${APK_PATH}" == *unsigned* ]]; then
+            echo "::error::Refusing to publish unsigned APK: ${APK_PATH}"
             exit 1
           fi
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
-          if [[ -z "${APKSIGNER}" ]]; then
-            echo "::error::apksigner not found in Android SDK build-tools"
+          BUILD_TOOLS_DIR="$(find "${SDK_ROOT}/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          if [[ ! -x "${ZIPALIGN}" || ! -x "${APKSIGNER}" ]]; then
+            echo "::error::zipalign or apksigner not found in Android SDK build-tools (${BUILD_TOOLS_DIR})"
             exit 1
           fi
 
-          echo "Verifying APK signature with ${APKSIGNER}..."
-          "${APKSIGNER}" verify --print-certs "${APK_PATH}"
+          ALIGNED_APK="${RUNNER_TEMP}/app-release-aligned.apk"
+          "${ZIPALIGN}" -f -p -P 16 4 "${APK_PATH}" "${ALIGNED_APK}"
+          mv "${ALIGNED_APK}" "${APK_PATH}"
+
+          "${APKSIGNER}" sign \
+            --ks "${KEYSTORE_TMP}" \
+            --ks-key-alias upload \
+            --ks-pass env:STORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            "${APK_PATH}"
+
+          "${ZIPALIGN}" -c -P 16 4 "${APK_PATH}"
+          echo "Verifying APK signature (v1 + v2 + v3) with ${APKSIGNER}..."
+          VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}")"
+          echo "${VERIFY_OUT}"
+          for scheme in "v1 scheme (JAR signing): true" "v2 scheme (APK Signature Scheme v2): true" "v3 scheme (APK Signature Scheme v3): true"; do
+            if ! grep -qF "${scheme}" <<< "${VERIFY_OUT}"; then
+              echo "::error::APK signature verification failed missing scheme: ${scheme}"
+              exit 1
+            fi
+          done
 
       - name: Ensure temporary keystore is removed
         if: always()
@@ -111,8 +144,13 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          TAG="${CUSTOM_TAG:-v1.0.${RUN_NUMBER}}"
+          RAW_TAG="${CUSTOM_TAG:-v1.0.${RUN_NUMBER}}"
+          TAG="$(printf '%s' "${RAW_TAG}" | tr -d '[:space:]')"
           APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "${APK_PATH}" || "${APK_PATH}" == *unsigned* ]]; then
+            echo "::error::Signed release APK missing or invalid at ${APK_PATH}"
+            exit 1
+          fi
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${APK_PATH}" --clobber
@@ -120,5 +158,5 @@ jobs:
             gh release create "${TAG}" "${APK_PATH}" \
               --target "${COMMIT_SHA}" \
               --title "OmniStream ${TAG}" \
-              --notes "Signed, R8-minified release APK verified with apksigner."
+              --notes "Signed (v1+v2+v3), zipaligned, R8-minified release APK verified with apksigner."
           fi

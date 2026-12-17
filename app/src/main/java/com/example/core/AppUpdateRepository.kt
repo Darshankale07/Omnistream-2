@@ -5,12 +5,14 @@ import android.content.Intent
 import com.squareup.moshi.Json
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -203,6 +205,9 @@ class AppUpdateRepository(
         AppUpdateInstaller.canRequestPackageInstalls(context)
     },
     private val clock: () -> Long = { System.currentTimeMillis() },
+    private val installedCertDigestsProvider: () -> Set<String> = {
+        AppUpdateInstaller.resolveInstalledSigningCertDigests(context)
+    },
 ) {
     private val releaseAdapter = moshi.adapter(GitHubReleaseDto::class.java)
 
@@ -213,6 +218,65 @@ class AppUpdateRepository(
     private val activeDownloadTempFile = AtomicReference<File?>(null)
     private val activeDownloadUpdate = AtomicReference<AppUpdateInfo?>(null)
     private val downloadCancelledByUser = AtomicBoolean(false)
+    private val installEventsBound = AtomicBoolean(false)
+
+    fun bindInstallSessionEvents(scope: CoroutineScope) {
+        if (installEventsBound.compareAndSet(false, true)) {
+            scope.launch {
+                AppUpdateInstaller.sessionStatusEvents.collect { event ->
+                    onInstallSessionEvent(event)
+                }
+            }
+        }
+    }
+
+    fun onInstallSessionEvent(event: ApkInstallSessionEvent) {
+        val current = _state.value
+        val currentUpdate = extractUpdateInfo(current)
+        val cachedApk = extractApkFile(current)
+        when (event) {
+            is ApkInstallSessionEvent.Success -> {
+                val installed = installedVersion()
+                _state.value = AppUpdateUiState.UpToDate(
+                    currentVersion = installed.versionName,
+                    buildCode = installed.versionCode,
+                )
+            }
+            is ApkInstallSessionEvent.AbortedByUser -> {
+                if (currentUpdate != null && cachedApk != null && cachedApk.exists()) {
+                    _state.value = AppUpdateUiState.ReadyToInstall(
+                        update = currentUpdate,
+                        apkFile = cachedApk,
+                        needsUnknownSourcesPermission = false,
+                    )
+                }
+            }
+            is ApkInstallSessionEvent.Failed -> {
+                _state.value = AppUpdateUiState.Error(
+                    message = event.message,
+                    update = currentUpdate,
+                )
+            }
+        }
+    }
+
+    private fun extractUpdateInfo(state: AppUpdateUiState): AppUpdateInfo? = when (state) {
+        is AppUpdateUiState.Available -> state.update
+        is AppUpdateUiState.Downloading -> state.update
+        is AppUpdateUiState.PermissionRequired -> state.update
+        is AppUpdateUiState.ReadyToInstall -> state.update
+        is AppUpdateUiState.Error -> state.update
+        AppUpdateUiState.Idle,
+        AppUpdateUiState.Checking,
+        is AppUpdateUiState.UpToDate,
+        -> null
+    }
+
+    private fun extractApkFile(state: AppUpdateUiState): File? = when (state) {
+        is AppUpdateUiState.PermissionRequired -> state.apkFile
+        is AppUpdateUiState.ReadyToInstall -> state.apkFile
+        else -> null
+    }
 
     fun installedVersion(): InstalledAppVersion = InstalledAppVersion(
         versionName = currentVersionProvider().trim().ifBlank { "1.0" },
@@ -454,6 +518,7 @@ class AppUpdateRepository(
                     apkFile = targetFile,
                     installedVersion = installed,
                     archiveInspector = archiveInspector,
+                    installedCertDigestsProvider = installedCertDigestsProvider,
                 )
             ) {
                 is ApkValidationResult.Invalid -> {
@@ -565,12 +630,20 @@ class AppUpdateRepository(
 
     fun installDownloadedApk(apkFile: File): ApkInstallLaunchResult {
         val current = _state.value
-        val currentUpdate = when (current) {
-            is AppUpdateUiState.ReadyToInstall -> current.update
-            is AppUpdateUiState.PermissionRequired -> current.update
-            is AppUpdateUiState.Available -> current.update
-            is AppUpdateUiState.Error -> current.update
-            else -> null
+        val currentUpdate = extractUpdateInfo(current)
+        val validation = AppUpdateInstaller.validateDownloadedApk(
+            context = context,
+            apkFile = apkFile,
+            installedVersion = installedVersion(),
+            archiveInspector = archiveInspector,
+            installedCertDigestsProvider = installedCertDigestsProvider,
+        )
+        if (validation is ApkValidationResult.Invalid) {
+            _state.value = AppUpdateUiState.Error(
+                message = validation.reason,
+                update = currentUpdate,
+            )
+            return ApkInstallLaunchResult.Failed(validation.reason)
         }
         val canInstall = canInstallPackagesProvider()
         val result = AppUpdateInstaller.launchInstallOrRequestPermission(

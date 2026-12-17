@@ -521,6 +521,7 @@ class AppContainer(context: Context) {
         moshi = networkModule.moshi,
         settingsStore = settingsStore,
     ).also { updater ->
+        updater.bindInstallSessionEvents(appScope)
         appScope.launch {
             runStartupTaskLogged("appUpdateCleanup") {
                 updater.cleanupStaleCachedApks()
