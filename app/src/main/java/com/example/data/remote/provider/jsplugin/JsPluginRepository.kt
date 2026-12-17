@@ -28,6 +28,11 @@ data class JsPluginRepoEndpoint(
     val fallbackUrl: String? = null,
 )
 
+sealed interface ScriptLoadResult {
+    data class Success(val script: String, val fromCache: Boolean) : ScriptLoadResult
+    data class Failed(val errorMessage: String) : ScriptLoadResult
+}
+
 /**
  * Fetches Nuvio-compatible JS plugin repository manifests (`SA7ANI/cb-providers`,
  * plus custom user-added GitHub repos) with automatic jsDelivr mirror fallback and caches
@@ -92,9 +97,16 @@ class JsPluginRepository(
 
     suspend fun loadCatalog(forceRefresh: Boolean = false): JsPluginCatalogSnapshot = withContext(Dispatchers.IO) {
         val now = clock()
-        val disabledIds = runCatching { disabledPluginIdsProvider() }.getOrDefault(emptySet())
-            .map { it.trim().lowercase() }
-            .toSet()
+        val disabledIds = try {
+            disabledPluginIdsProvider()
+                .map { it.trim().lowercase() }
+                .toSet()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppLogger.w("JsPluginRepository", "Failed reading disabled plugin IDs", e)
+            emptySet()
+        }
 
         if (!forceRefresh) {
             val existing = cachedSnapshot
@@ -113,8 +125,26 @@ class JsPluginRepository(
             }
 
             ensureCacheDir()
-            val endpoints = runCatching { repoEndpointsProvider() }.getOrDefault(emptyList())
-                .sortedBy { it.priority }
+            val endpoints = try {
+                repoEndpointsProvider().sortedBy { it.priority }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val detail = formatErrorReason(e, fallback = "Failed to load plugin repository list")
+                AppLogger.w("JsPluginRepository", "Failed loading JS plugin repository endpoints: $detail", e)
+                return@withLock JsPluginCatalogSnapshot(
+                    repositories = listOf(
+                        JsPluginRepoStatus(
+                            repoId = "repo_endpoints_error",
+                            displayName = "Plugin Repositories",
+                            manifestUrl = "",
+                            isLoaded = false,
+                            errorMessage = detail,
+                        ),
+                    ),
+                    plugins = emptyList(),
+                )
+            }
 
             val results = coroutineScope {
                 endpoints.map { endpoint ->
@@ -182,44 +212,75 @@ class JsPluginRepository(
     suspend fun loadScriptSource(
         plugin: NuvioPluginDescriptor,
         forceRefresh: Boolean = false,
-    ): String? = withContext(Dispatchers.IO) {
-        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(plugin.scriptUrl) ?: return@withContext null
+    ): String? = (loadScriptSourceDetailed(plugin, forceRefresh) as? ScriptLoadResult.Success)?.script
+
+    suspend fun loadScriptSourceDetailed(
+        plugin: NuvioPluginDescriptor,
+        forceRefresh: Boolean = false,
+    ): ScriptLoadResult = withContext(Dispatchers.IO) {
+        val safeUrl = UrlSecurity.sanitizeHttpsUrlOrNull(plugin.scriptUrl)
+            ?: return@withContext ScriptLoadResult.Failed("Invalid or non-HTTPS script URL")
         val now = clock()
 
         if (!forceRefresh) {
             scriptMemoryCache[safeUrl]?.let { mem ->
                 if ((now - mem.fetchedAtMs) < cacheTtlMs && mem.content.isNotBlank()) {
-                    return@withContext mem.content
+                    return@withContext ScriptLoadResult.Success(mem.content, fromCache = true)
                 }
             }
             val diskFile = scriptFileFor(safeUrl)
             if (diskFile.isFile && (now - diskFile.lastModified()) < cacheTtlMs) {
-                val cached = runCatching { diskFile.readText() }.getOrNull()
+                val cached = try {
+                    diskFile.readText()
+                } catch (e: Exception) {
+                    AppLogger.w("JsPluginRepository", "Failed reading cached script for ${plugin.id}", e)
+                    null
+                }
                 if (!cached.isNullOrBlank()) {
                     scriptMemoryCache[safeUrl] = CachedTextEntry(cached, diskFile.lastModified())
-                    return@withContext cached
+                    return@withContext ScriptLoadResult.Success(cached, fromCache = true)
                 }
             }
         }
 
-        val fetched = downloadText(safeUrl)
-        if (!fetched.isNullOrBlank()) {
+        val networkError: String? = try {
+            val fetched = downloadTextOrThrow(safeUrl)
             ensureCacheDir()
             val diskFile = scriptFileFor(safeUrl)
-            runCatching {
+            try {
                 diskFile.writeText(fetched)
                 diskFile.setLastModified(now)
+            } catch (e: Exception) {
+                AppLogger.w("JsPluginRepository", "Failed writing script cache file for ${plugin.id}", e)
             }
             scriptMemoryCache[safeUrl] = CachedTextEntry(fetched, now)
-            return@withContext fetched
+            return@withContext ScriptLoadResult.Success(fetched, fromCache = false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val reason = formatErrorReason(e, fallback = "Failed to fetch script")
+            AppLogger.w("JsPluginRepository", "Script fetch failed for $safeUrl: $reason", e)
+            reason
         }
 
         // Offline fallback: return stale cached script if present
         val staleFile = scriptFileFor(safeUrl)
         if (staleFile.isFile) {
-            return@withContext runCatching { staleFile.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
+            val staleText = try {
+                staleFile.readText().takeIf { it.isNotBlank() }
+            } catch (e: Exception) {
+                AppLogger.w("JsPluginRepository", "Failed reading stale script cache for ${plugin.id}", e)
+                null
+            }
+            if (staleText != null) {
+                return@withContext ScriptLoadResult.Success(staleText, fromCache = true)
+            }
         }
-        scriptMemoryCache[safeUrl]?.content?.takeIf { it.isNotBlank() }
+        val staleMem = scriptMemoryCache[safeUrl]?.content?.takeIf { it.isNotBlank() }
+        if (staleMem != null) {
+            return@withContext ScriptLoadResult.Success(staleMem, fromCache = true)
+        }
+        ScriptLoadResult.Failed(networkError ?: "Script download failed")
     }
 
     suspend fun clearCache() = withContext(Dispatchers.IO) {
@@ -257,7 +318,12 @@ class JsPluginRepository(
         var fetchError: String? = null
 
         if (!forceRefresh && manifestFile.isFile && (nowMs - manifestFile.lastModified()) < cacheTtlMs) {
-            rawJson = runCatching { manifestFile.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
+            rawJson = try {
+                manifestFile.readText().takeIf { it.isNotBlank() }
+            } catch (e: Exception) {
+                AppLogger.w("JsPluginRepository", "Failed reading cached manifest for ${endpoint.id}", e)
+                null
+            }
             syncedAt = manifestFile.lastModified()
         }
 
@@ -265,36 +331,47 @@ class JsPluginRepository(
             try {
                 rawJson = downloadTextOrThrow(safeUrl)
                 ensureCacheDir()
-                runCatching {
+                try {
                     manifestFile.writeText(rawJson)
                     manifestFile.setLastModified(nowMs)
+                } catch (e: Exception) {
+                    AppLogger.w("JsPluginRepository", "Failed caching manifest for ${endpoint.id}", e)
                 }
                 syncedAt = nowMs
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                fetchError = e.message ?: "Failed to fetch manifest"
-                AppLogger.w("JsPluginRepository", "Manifest fetch failed for $safeUrl", e)
+                fetchError = formatErrorReason(e, fallback = "Failed to fetch manifest")
+                AppLogger.w("JsPluginRepository", "Manifest fetch failed for $safeUrl: $fetchError", e)
                 if (safeFallbackUrl != null) {
                     try {
                         rawJson = downloadTextOrThrow(safeFallbackUrl)
                         effectiveManifestUrl = safeFallbackUrl
                         fetchError = null
                         ensureCacheDir()
-                        runCatching {
+                        try {
                             manifestFile.writeText(rawJson)
                             manifestFile.setLastModified(nowMs)
+                        } catch (eWrite: Exception) {
+                            AppLogger.w("JsPluginRepository", "Failed caching fallback manifest for ${endpoint.id}", eWrite)
                         }
                         syncedAt = nowMs
                     } catch (ce2: CancellationException) {
                         throw ce2
                     } catch (e2: Exception) {
-                        AppLogger.w("JsPluginRepository", "Fallback manifest fetch failed for $safeFallbackUrl", e2)
+                        val fallbackErr = formatErrorReason(e2, fallback = "Fallback failed")
+                        AppLogger.w("JsPluginRepository", "Fallback manifest fetch failed for $safeFallbackUrl: $fallbackErr", e2)
+                        fetchError = "$fetchError (fallback: $fallbackErr)"
                     }
                 }
                 // Offline fallback to stale disk manifest
                 if (rawJson == null && manifestFile.isFile) {
-                    rawJson = runCatching { manifestFile.readText() }.getOrNull()?.takeIf { it.isNotBlank() }
+                    rawJson = try {
+                        manifestFile.readText().takeIf { it.isNotBlank() }
+                    } catch (eRead: Exception) {
+                        AppLogger.w("JsPluginRepository", "Failed reading stale manifest for ${endpoint.id}", eRead)
+                        null
+                    }
                     syncedAt = manifestFile.lastModified()
                 }
             }
@@ -340,14 +417,10 @@ class JsPluginRepository(
         }
     }
 
-    private suspend fun downloadText(url: String): String? =
-        try {
-            downloadTextOrThrow(url)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Exception) {
-            null
-        }
+    private fun formatErrorReason(e: Throwable, fallback: String): String {
+        val msg = e.message?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }
+        return msg ?: e.javaClass.simpleName.ifBlank { fallback }
+    }
 
     private suspend fun downloadTextOrThrow(url: String): String {
         val request = Request.Builder()

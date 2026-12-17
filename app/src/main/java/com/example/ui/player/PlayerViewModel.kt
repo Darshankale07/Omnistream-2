@@ -3925,7 +3925,10 @@ class PlayerViewModel(
         fun isDeviceOnline(context: Context): Boolean {
             return try {
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                    ?: return true
+                if (cm == null) {
+                    AppLogger.w("PlayerViewModel", "ConnectivityManager unavailable; reporting offline")
+                    return false
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     val network = cm.activeNetwork ?: return false
                     val caps = cm.getNetworkCapabilities(network) ?: return false
@@ -3934,8 +3937,9 @@ class PlayerViewModel(
                 } else {
                     cm.activeNetworkInfo?.isConnected == true
                 }
-            } catch (_: Exception) {
-                true
+            } catch (e: Exception) {
+                AppLogger.w("PlayerViewModel", "Connectivity check failed; reporting offline", e)
+                false
             }
         }
     }

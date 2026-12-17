@@ -44,7 +44,7 @@ class SubtitleDownloadWorker(
         val app = applicationContext as? OmniStreamApp ?: return@withContext Result.success()
         val container = app.container
         val moshi = container.networkModule.moshi
-        val httpClient = container.networkModule.mediaHttpClient
+        val httpClient = container.networkModule.streamingHttpClient
         val dao = container.database.offlineDownloadDao()
 
         val pendingType = Types.newParameterizedType(List::class.java, PendingSubtitleDownloadDto::class.java)

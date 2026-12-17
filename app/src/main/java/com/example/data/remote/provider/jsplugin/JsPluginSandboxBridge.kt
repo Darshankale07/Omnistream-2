@@ -293,9 +293,6 @@ internal class JsPluginHttpBridge(
     private val perRequestTimeoutMs: Long = 10_000L,
 ) {
     private val followClient: OkHttpClient = baseHttpClient.newBuilder()
-        .apply {
-            interceptors().removeAll { it.javaClass.simpleName.contains("Retry", ignoreCase = true) }
-        }
         .connectTimeout(perRequestTimeoutMs.coerceAtMost(6_000L), TimeUnit.MILLISECONDS)
         .readTimeout(perRequestTimeoutMs, TimeUnit.MILLISECONDS)
         .writeTimeout(6_000L, TimeUnit.MILLISECONDS)

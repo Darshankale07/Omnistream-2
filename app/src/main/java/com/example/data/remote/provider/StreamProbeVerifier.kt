@@ -403,10 +403,6 @@ class HttpStreamProbeVerifier(
 ) : StreamCandidateVerifier {
 
     private val probeClient: OkHttpClient = baseHttpClient.newBuilder()
-        .apply {
-            // Remove retry interceptors so probing fails fast and never stalls behind backoff loops
-            interceptors().removeAll { it.javaClass.simpleName.contains("Retry", ignoreCase = true) }
-        }
         .connectTimeout(probeTimeoutMs.coerceAtMost(5_000L), TimeUnit.MILLISECONDS)
         .readTimeout(probeTimeoutMs.coerceAtMost(10_000L), TimeUnit.MILLISECONDS)
         .writeTimeout(3_000L, TimeUnit.MILLISECONDS)

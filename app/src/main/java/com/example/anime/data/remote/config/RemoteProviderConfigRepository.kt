@@ -320,6 +320,9 @@ class RemoteProviderConfigRepository(
 
     private val latestHeaderRulesRef = AtomicReference<List<ProviderHeaderRule>>(DEFAULT_HEADER_RULES)
     private val inMemoryCacheRef = AtomicReference<MemoryCachedConfig?>(null)
+    private val latestTmdbProxyUrlRef = AtomicReference<String?>(
+        UrlSecurity.sanitizeConfiguredProviderUrlOrNull(defaultTmdbProxyUrl)?.trimEnd('/'),
+    )
 
     init {
         // Hydrate blocklist, filter rules, and header rules from bundled assets immediately at startup.
@@ -328,8 +331,13 @@ class RemoteProviderConfigRepository(
             val defaults = resolveDefaults(bundled.defaults)
             applyFiltersToRuntime(filters, defaults)
             latestHeaderRulesRef.set(mergeHeaderRules(parseHeaderRules(bundled.headerRules)))
+            UrlSecurity.sanitizeConfiguredProviderUrlOrNull(
+                bundled.tmdbProxy?.baseUrl ?: bundled.tmdbProxy?.url,
+            )?.trimEnd('/')?.let { latestTmdbProxyUrlRef.set(it) }
         }
     }
+
+    fun getLatestTmdbProxyBaseUrl(): String? = latestTmdbProxyUrlRef.get()
 
     /**
      * Synchronous best-effort lookup of per-host HTTP header rules from the latest resolved
@@ -482,6 +490,9 @@ class RemoteProviderConfigRepository(
             prefs.remove(KEY_HEADER_RULES_JSON)
             prefs.remove(KEY_FETCHED_AT_MS)
         }
+        val devOverride = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(developerTmdbProxyOverride())?.trimEnd('/')
+        val compiledFallback = UrlSecurity.sanitizeConfiguredProviderUrlOrNull(defaultTmdbProxyUrl)?.trimEnd('/')
+        latestTmdbProxyUrlRef.set(devOverride ?: compiledFallback)
     }
 
     private fun hasAnyCachedValue(prefs: Preferences): Boolean =
@@ -817,8 +828,11 @@ class RemoteProviderConfigRepository(
             ?: prefs[KEY_REMOTE_CONFIG_URL_USED]?.takeIf { it.isNotBlank() }
             ?: configUrl
 
+        val effectiveTmdbProxy = devTmdbProxy ?: cachedTmdbProxy ?: compiledTmdbProxy
+        latestTmdbProxyUrlRef.set(effectiveTmdbProxy.takeIf { it.isNotBlank() })
+
         return ResolvedProviderConfig(
-            tmdbProxyBaseUrl = devTmdbProxy ?: cachedTmdbProxy ?: compiledTmdbProxy,
+            tmdbProxyBaseUrl = effectiveTmdbProxy,
             moviesAndTvPrimaryType = cachedMoviesTvType,
             moviesAndTvPrimaryBaseUrl = effectiveMoviesTv,
             enrichmentProxyBaseUrl = devEnrichment ?: cachedEnrichment ?: compiledEnrichment,

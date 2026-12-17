@@ -51,11 +51,17 @@ import com.example.ui.clips.ClipsRepository
 import com.example.ui.livetv.RadioBrowserRepository
 import com.example.ui.player.PipActionController
 import com.example.ui.player.PlayerViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
@@ -67,24 +73,85 @@ class AppContainer(context: Context) {
     )
 
     private var remoteConfigRef: RemoteProviderConfigRepository? = null
+    private val tmdbApiKeySnapshotRef = AtomicReference<String?>(null)
+    private val tmdbProxyOverrideSnapshotRef = AtomicReference<String?>(null)
 
     val networkModule: NetworkModule = NetworkModule(
         settingsStore = settingsStore,
+        tmdbKeyProvider = {
+            tmdbApiKeySnapshotRef.get() ?: settingsStore.getTmdbApiKeySnapshot()
+        },
         tmdbProxyBaseUrlProvider = {
-            remoteConfigRef?.getTmdbProxyBaseUrl()?.takeIf { it.isNotBlank() }
-                ?: settingsStore.getTmdbProxyBaseUrlOverride()
+            remoteConfigRef?.getLatestTmdbProxyBaseUrl()?.takeIf { it.isNotBlank() }
+                ?: tmdbProxyOverrideSnapshotRef.get()
+                ?: settingsStore.getTmdbProxyBaseUrlOverrideSnapshot()
                 ?: com.example.BuildConfig.TMDB_PROXY_DEFAULT_URL.takeIf { it.isNotBlank() }
         },
     )
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    internal suspend fun <T> collectWithRecovery(
+        tag: String,
+        flow: Flow<T>,
+        retryDelayMs: Long = 1_500L,
+        maxConsecutiveFailures: Int = 10,
+        onEach: suspend (T) -> Unit,
+    ) {
+        var consecutiveFailures = 0
+        while (coroutineContext.isActive) {
+            try {
+                flow.collect { value ->
+                    consecutiveFailures = 0
+                    onEach(value)
+                }
+                break
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                consecutiveFailures++
+                AppLogger.e("AppContainer", "$tag collector failed (attempt $consecutiveFailures)", e)
+                if (consecutiveFailures >= maxConsecutiveFailures) {
+                    AppLogger.e("AppContainer", "$tag collector stopped after $maxConsecutiveFailures consecutive failures", e)
+                    break
+                }
+                delay(retryDelayMs * consecutiveFailures.coerceAtMost(4))
+            }
+        }
+    }
+
+    private suspend fun runStartupTaskLogged(tag: String, block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppLogger.w("AppContainer", "Startup task '$tag' failed", e)
+        }
+    }
+
+    fun updateTmdbApiKeySnapshot(key: String?) {
+        tmdbApiKeySnapshotRef.set(key?.trim()?.takeIf { it.isNotEmpty() })
+    }
+
+    fun updateTmdbProxyOverrideSnapshot(proxyUrl: String?) {
+        tmdbProxyOverrideSnapshotRef.set(UrlSecurity.sanitizeHttpsUrlOrNull(proxyUrl)?.trimEnd('/'))
+    }
+
     init {
         appScope.launch {
-            runCatching {
-                settingsStore.dohProvider.collect { option ->
-                    networkModule.dnsResolver.setProvider(option)
-                }
+            collectWithRecovery("dohProvider", settingsStore.dohProvider) { option ->
+                networkModule.dnsResolver.setProvider(option)
+            }
+        }
+        appScope.launch {
+            collectWithRecovery("tmdbApiKey", settingsStore.tmdbApiKey) { key ->
+                tmdbApiKeySnapshotRef.set(key)
+            }
+        }
+        appScope.launch {
+            collectWithRecovery("tmdbProxyOverride", settingsStore.tmdbProxyBaseUrlOverride) { url ->
+                tmdbProxyOverrideSnapshotRef.set(url?.trimEnd('/'))
             }
         }
     }
@@ -92,7 +159,7 @@ class AppContainer(context: Context) {
     val remoteProviderConfigRepository: RemoteProviderConfigRepository =
         RemoteProviderConfigRepository(
             context = appContext,
-            httpClient = networkModule.mediaHttpClient,
+            httpClient = networkModule.metadataHttpClient,
             moshi = networkModule.moshi,
             developerTmdbProxyOverride = { settingsStore.getTmdbProxyBaseUrlOverride() },
             developerMoviesAndTvOverride = { settingsStore.getMoviesAndTvPrimaryUrlOverride() },
@@ -103,44 +170,48 @@ class AppContainer(context: Context) {
         ).also { repo ->
             remoteConfigRef = repo
             appScope.launch {
-                runCatching { repo.refreshIfStale(forceRefresh = false) }
+                runStartupTaskLogged("remoteProviderConfigRefresh") {
+                    repo.refreshIfStale(forceRefresh = false)
+                }
             }
         }
 
     val jsPluginRepository: JsPluginRepository = JsPluginRepository(
         context = appContext,
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.streamingHttpClient,
         remoteProviderConfigRepository = remoteProviderConfigRepository,
         disabledPluginIdsProvider = { settingsStore.getDisabledJsPluginIds() },
         userAddedRepoUrlsProvider = { settingsStore.getCustomJsPluginRepoUrls() },
     ).also { pluginRepo ->
         appScope.launch {
-            runCatching { pluginRepo.loadCatalog(forceRefresh = false) }
+            runStartupTaskLogged("jsPluginCatalogLoad") {
+                pluginRepo.loadCatalog(forceRefresh = false)
+            }
         }
     }
 
     val jsPluginEngine: JsPluginEngine = JsPluginEngine(
         repository = jsPluginRepository,
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.streamingHttpClient,
         tmdbIdLookup = { exactId, source -> lookupTmdbIdForPlugin(exactId, source) },
     )
 
     val providerHealthDiagnosticsService: ProviderHealthDiagnosticsService =
         ProviderHealthDiagnosticsService(
             remoteProviderConfigRepository = remoteProviderConfigRepository,
-            baseHttpClient = networkModule.mediaHttpClient,
+            baseHttpClient = networkModule.streamingHttpClient,
             activeDohPresetProvider = { settingsStore.dohProvider.first().name.lowercase() },
             mirrorHealthScorer = mirrorHealthScorer,
             jsPluginEngine = jsPluginEngine,
         )
 
     val openSubtitlesV3Client: OpenSubtitlesV3Client = OpenSubtitlesV3Client(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
         moshi = networkModule.moshi,
     )
 
     val onlineSubtitleSearchRepository: OnlineSubtitleSearchRepository = OnlineSubtitleSearchRepository(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
         openSubtitlesV3Client = openSubtitlesV3Client,
         archiveApi = networkModule.archiveApi,
         openSubtitlesApiKeyProvider = { settingsStore.getOpenSubtitlesApiKey() },
@@ -148,14 +219,14 @@ class AppContainer(context: Context) {
     )
 
     val skipSegmentsRepository: SkipSegmentsRepository = SkipSegmentsRepository(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
         moshi = networkModule.moshi,
         responseCacheDao = database.networkResponseCacheDao(),
         animeIdMapUrlProvider = { remoteProviderConfigRepository.getResolvedConfig().metadata.animeIdMapUrl },
     )
 
     val debridUnrestrictor: DebridUnrestrictor = DebridUnrestrictor(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.streamingHttpClient,
         moshi = networkModule.moshi,
         tokenProvider = { service -> settingsStore.getDebridToken(service) },
     )
@@ -164,7 +235,7 @@ class AppContainer(context: Context) {
         providerId: String,
         manifestUrl: String,
     ): StremioAddonProvider = StremioAddonProvider(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.streamingHttpClient,
         moshi = networkModule.moshi,
         manifestUrlProvider = { manifestUrl },
         providerId = providerId,
@@ -178,7 +249,7 @@ class AppContainer(context: Context) {
         }
 
     val streamProbeVerifier: HttpStreamProbeVerifier = HttpStreamProbeVerifier(
-        baseHttpClient = networkModule.mediaHttpClient,
+        baseHttpClient = networkModule.streamingHttpClient,
     )
 
     private suspend fun lookupTitleForExtractor(exactId: String, source: MediaSource): String? {
@@ -190,12 +261,17 @@ class AppContainer(context: Context) {
         }
         database.catalogCacheDao().findByMediaKey("${source.name}:$exactId")?.title?.takeIf { it.isNotBlank() }?.let { return it }
         if (exactId.startsWith("tt", ignoreCase = true)) {
-            val details = runCatching {
+            val details = try {
                 cinemetaRepository.getDetails(
                     imdbId = exactId,
                     isSeries = source.isSeries,
                 )
-            }.getOrNull()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                AppLogger.w("AppContainer", "Cinemeta title lookup failed for $exactId", e)
+                null
+            }
             details?.item?.title?.takeIf { it.isNotBlank() }?.let { return it }
         }
         return null
@@ -238,7 +314,7 @@ class AppContainer(context: Context) {
                     val provider = when {
                         ep.type.equals("moviebox", ignoreCase = true) -> {
                             MovieBoxStreamProvider(
-                                httpClient = networkModule.mediaHttpClient,
+                                httpClient = networkModule.streamingHttpClient,
                                 moshi = networkModule.moshi,
                                 baseUrlProvider = { ep.baseUrl },
                                 providerId = ep.id,
@@ -250,7 +326,7 @@ class AppContainer(context: Context) {
                         }
                         else -> {
                             HttpMediaStreamProvider(
-                                httpClient = networkModule.mediaHttpClient,
+                                httpClient = networkModule.streamingHttpClient,
                                 moshi = networkModule.moshi,
                                 baseUrlProvider = { ep.baseUrl },
                                 providerId = ep.id,
@@ -303,7 +379,7 @@ class AppContainer(context: Context) {
     )
 
     val enrichmentProxyClient: EnrichmentProxyClient = EnrichmentProxyClient(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
         moshi = networkModule.moshi,
         baseUrlProvider = { remoteProviderConfigRepository.getEnrichmentProxyBaseUrl() },
     )
@@ -325,7 +401,7 @@ class AppContainer(context: Context) {
     )
 
     val deepMetadataHydrator: DeepMetadataHydrator = DeepMetadataHydrator(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
         moshi = networkModule.moshi,
         cinemetaRepository = cinemetaRepository,
         tvMazeApi = networkModule.tvMazeApi,
@@ -342,7 +418,7 @@ class AppContainer(context: Context) {
         tvMazeApi = networkModule.tvMazeApi,
         aniListService = aniListService,
         archiveApi = networkModule.archiveApi,
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
         moshi = networkModule.moshi,
     )
 
@@ -388,22 +464,20 @@ class AppContainer(context: Context) {
         context = appContext,
         offlineDownloadDao = database.offlineDownloadDao(),
         moshi = networkModule.moshi,
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.streamingHttpClient,
         hostHeaderRulesProvider = { host -> remoteProviderConfigRepository.resolveHeaderRulesForHost(host) },
         freshStreamResolver = { entity -> resolveFreshDownloadStream(entity) },
     ).also { engine ->
         appScope.launch {
-            runCatching {
-                settingsStore.wifiOnlyDownloads.collect { wifiOnly ->
-                    engine.setWifiOnlyDownloads(wifiOnly)
-                }
+            collectWithRecovery("wifiOnlyDownloads", settingsStore.wifiOnlyDownloads) { wifiOnly ->
+                engine.setWifiOnlyDownloads(wifiOnly)
             }
         }
     }
 
     val downloadTrackInspector: DownloadTrackInspector = DownloadTrackInspector(
         context = appContext,
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.streamingHttpClient,
         hostHeaderRulesProvider = { host -> remoteProviderConfigRepository.resolveHeaderRulesForHost(host) },
     )
 
@@ -423,11 +497,11 @@ class AppContainer(context: Context) {
     )
 
     val clipsRepository: ClipsRepository = ClipsRepository(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
     )
 
     val radioBrowserRepository: RadioBrowserRepository = RadioBrowserRepository(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
     )
 
     val localVideoScanner: LocalVideoScanner = LocalVideoScanner(
@@ -436,19 +510,21 @@ class AppContainer(context: Context) {
     )
 
     val traktDeviceAuthClient: TraktDeviceAuthClient = TraktDeviceAuthClient(
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
     )
 
     val pipActionController: PipActionController = PipActionController()
 
     val appUpdateRepository: AppUpdateRepository = AppUpdateRepository(
         context = appContext,
-        httpClient = networkModule.mediaHttpClient,
+        httpClient = networkModule.metadataHttpClient,
         moshi = networkModule.moshi,
         settingsStore = settingsStore,
     ).also { updater ->
         appScope.launch {
-            runCatching { updater.checkForUpdate(force = false) }
+            runStartupTaskLogged("appUpdateCheck") {
+                updater.checkForUpdate(force = false)
+            }
         }
     }
 
@@ -462,7 +538,7 @@ class AppContainer(context: Context) {
     )
 
     val imageLoader: ImageLoader = ImageLoader.Builder(appContext)
-        .okHttpClient(networkModule.mediaHttpClient)
+        .okHttpClient(networkModule.metadataHttpClient)
         .memoryCache {
             MemoryCache.Builder(appContext)
                 .maxSizePercent(0.20)
@@ -500,7 +576,14 @@ class AppContainer(context: Context) {
             source.supportsStreamAdapter &&
             !entity.mediaId.startsWith("tt", ignoreCase = true)
         ) {
-            val detailsRes = runCatching { catalogRepository.getDetails(source, entity.mediaId) }.getOrNull()
+            val detailsRes = try {
+                catalogRepository.getDetails(source, entity.mediaId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                AppLogger.w("AppContainer", "Details lookup failed while refreshing download ${entity.mediaId}", e)
+                null
+            }
             (detailsRes as? RepoResult.Success)?.data?.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
                 ?: entity.mediaId
         } else {

@@ -177,8 +177,20 @@ class PlayerHardeningAndOfflineTest {
         ExoPlayerHardeningConfig.buildMemorySafeLoadControl(isLowRamDevice = false)
 
         val networkModule = NetworkModule(SecureSettingsStore(context))
-        assertEquals(30_000, networkModule.mediaHttpClient.readTimeoutMillis)
-        assertEquals(60_000, networkModule.mediaHttpClient.callTimeoutMillis)
+        assertEquals(30_000, networkModule.streamingHttpClient.readTimeoutMillis)
+        assertEquals(60_000, networkModule.streamingHttpClient.callTimeoutMillis)
+        assertFalse(networkModule.streamingHttpClient.retryOnConnectionFailure)
+        assertTrue(
+            networkModule.streamingHttpClient.interceptors.none {
+                it is com.example.data.remote.ExponentialBackoffRetryInterceptor
+            },
+        )
+        assertTrue(networkModule.metadataHttpClient.retryOnConnectionFailure)
+        assertTrue(
+            networkModule.metadataHttpClient.interceptors.any {
+                it is com.example.data.remote.ExponentialBackoffRetryInterceptor
+            },
+        )
     }
 
     @Test

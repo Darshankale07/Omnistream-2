@@ -2,6 +2,7 @@ package com.example.data.download
 
 import android.content.Context
 import android.net.Uri
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MimeTypes
@@ -40,7 +41,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -468,7 +468,15 @@ class OmniDownloadEngine(
                 AppLogger.w("OmniDownloadEngine", "Direct DownloadManager add failed on resume", inner)
                 offlineDownloadDao.updateStatus(downloadId, DownloadStatus.FAILED.name)
             }
-            enqueueMedia3DownloadRequest(downloadId, freshRequest)
+            runCatching {
+                DownloadService.sendSetStopReason(
+                    appContext,
+                    OmniDownloadService::class.java,
+                    downloadId,
+                    Download.STOP_REASON_NONE,
+                    /* foreground = */ false,
+                )
+            }
         } else {
             resumeMedia3Download(downloadId)
         }
@@ -606,23 +614,27 @@ class OmniDownloadEngine(
         if (host != null) {
             headersByHost[host]?.let { if (it.isNotEmpty()) return it }
         }
-        // Synchronous Room fallback for cold-restart downloads
-        val dbEntity = runCatching {
-            runBlocking(Dispatchers.IO) {
-                offlineDownloadDao.getByStreamUrl(full)
+        // Cold-restart fallback: only query Room synchronously off the main thread (Media3 I/O worker)
+        val isMainThread = runCatching { Looper.myLooper() == Looper.getMainLooper() }.getOrDefault(false)
+        if (!isMainThread) {
+            val dbEntity = try {
+                offlineDownloadDao.getByStreamUrlSync(full)
                     ?: host?.let { h ->
-                        offlineDownloadDao.getAll().firstOrNull { entity ->
+                        offlineDownloadDao.getAllSync().firstOrNull { entity ->
                             runCatching { Uri.parse(entity.streamUrl).host?.equals(h, ignoreCase = true) == true }
                                 .getOrDefault(false)
                         }
                     }
+            } catch (e: Exception) {
+                AppLogger.w("OmniDownloadEngine", "Failed synchronous Room header lookup for $host", e)
+                null
             }
-        }.getOrNull()
-        if (dbEntity != null) {
-            val resolved = extractEntityHeadersMap(dbEntity)
-            if (resolved.isNotEmpty()) {
-                registerHeaders(dbEntity.downloadId, dbEntity.streamUrl, resolved)
-                return resolved
+            if (dbEntity != null) {
+                val resolved = extractEntityHeadersMap(dbEntity)
+                if (resolved.isNotEmpty()) {
+                    registerHeaders(dbEntity.downloadId, dbEntity.streamUrl, resolved)
+                    return resolved
+                }
             }
         }
         return emptyMap()

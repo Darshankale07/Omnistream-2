@@ -609,12 +609,21 @@ class JsPluginEngine(
     ): JsPluginExecutionResult = withContext(Dispatchers.IO) {
         val started = clock()
         try {
-            val script = repository.loadScriptSource(plugin, forceRefresh = forceRefreshScript)
-            if (script.isNullOrBlank()) {
+            val script = when (val scriptRes = repository.loadScriptSourceDetailed(plugin, forceRefresh = forceRefreshScript)) {
+                is ScriptLoadResult.Success -> scriptRes.script
+                is ScriptLoadResult.Failed -> {
+                    return@withContext JsPluginExecutionResult(
+                        plugin = plugin,
+                        latencyMs = (clock() - started).coerceAtLeast(1L),
+                        errorMessage = "Script download failed: ${scriptRes.errorMessage}",
+                    )
+                }
+            }
+            if (script.isBlank()) {
                 return@withContext JsPluginExecutionResult(
                     plugin = plugin,
                     latencyMs = (clock() - started).coerceAtLeast(1L),
-                    errorMessage = "Script download failed",
+                    errorMessage = "Script download failed: Empty script",
                 )
             }
             val outcome = scriptExecutor.executeGetStreamsWithLogs(

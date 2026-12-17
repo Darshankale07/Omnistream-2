@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.security.KeyStore
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -123,15 +124,41 @@ class SecureSettingsStore(
         !prefs[KEY_TMDB_ENCRYPTED].isNullOrBlank()
     }
 
+    private val tmdbApiKeySnapshotRef = AtomicReference<String?>(null)
+    private val tmdbProxyOverrideSnapshotRef = AtomicReference<String?>(null)
+
+    val tmdbApiKey: Flow<String?> = dataStore.data.map { prefs ->
+        val encrypted = prefs[KEY_TMDB_ENCRYPTED]
+        val decrypted = encrypted?.let { crypto.decrypt(it)?.trim()?.takeIf { k -> k.isNotEmpty() } }
+        tmdbApiKeySnapshotRef.set(decrypted)
+        decrypted
+    }
+
+    val tmdbProxyBaseUrlOverride: Flow<String?> = dataStore.data.map { prefs ->
+        val safe = UrlSecurity.sanitizeHttpsUrlOrNull(prefs[KEY_TMDB_PROXY_BASE_URL])
+        tmdbProxyOverrideSnapshotRef.set(safe)
+        safe
+    }
+
+    fun getTmdbApiKeySnapshot(): String? = tmdbApiKeySnapshotRef.get()
+
+    fun getTmdbProxyBaseUrlOverrideSnapshot(): String? = tmdbProxyOverrideSnapshotRef.get()
+
     suspend fun getTmdbApiKey(): String? = withContext(Dispatchers.IO) {
-        val encrypted = dataStore.data.first()[KEY_TMDB_ENCRYPTED] ?: return@withContext null
-        crypto.decrypt(encrypted)?.trim()?.takeIf { it.isNotEmpty() }
+        val encrypted = dataStore.data.first()[KEY_TMDB_ENCRYPTED] ?: run {
+            tmdbApiKeySnapshotRef.set(null)
+            return@withContext null
+        }
+        val decrypted = crypto.decrypt(encrypted)?.trim()?.takeIf { it.isNotEmpty() }
+        tmdbApiKeySnapshotRef.set(decrypted)
+        decrypted
     }
 
     suspend fun saveTmdbApiKey(rawKey: String) = withContext(Dispatchers.IO) {
         val trimmed = rawKey.trim()
         require(trimmed.isNotEmpty()) { "TMDB key must not be blank" }
         val encrypted = crypto.encrypt(trimmed)
+        tmdbApiKeySnapshotRef.set(trimmed)
         dataStore.edit { prefs ->
             prefs[KEY_TMDB_ENCRYPTED] = encrypted
             prefs[KEY_SETUP_COMPLETED] = true
@@ -139,6 +166,7 @@ class SecureSettingsStore(
     }
 
     suspend fun clearTmdbApiKey() = withContext(Dispatchers.IO) {
+        tmdbApiKeySnapshotRef.set(null)
         dataStore.edit { prefs ->
             prefs.remove(KEY_TMDB_ENCRYPTED)
         }
@@ -367,11 +395,14 @@ class SecureSettingsStore(
     }
 
     suspend fun getTmdbProxyBaseUrlOverride(): String? = withContext(Dispatchers.IO) {
-        UrlSecurity.sanitizeHttpsUrlOrNull(dataStore.data.first()[KEY_TMDB_PROXY_BASE_URL])
+        val safe = UrlSecurity.sanitizeHttpsUrlOrNull(dataStore.data.first()[KEY_TMDB_PROXY_BASE_URL])
+        tmdbProxyOverrideSnapshotRef.set(safe)
+        safe
     }
 
     suspend fun saveTmdbProxyBaseUrlOverride(rawUrl: String?) = withContext(Dispatchers.IO) {
         val safe = UrlSecurity.sanitizeHttpsUrlOrNull(rawUrl)
+        tmdbProxyOverrideSnapshotRef.set(safe)
         dataStore.edit { prefs ->
             if (safe != null) prefs[KEY_TMDB_PROXY_BASE_URL] = safe else prefs.remove(KEY_TMDB_PROXY_BASE_URL)
         }
@@ -529,6 +560,7 @@ class SecureSettingsStore(
     suspend fun resetAnimeProviderOverrides() = resetAllProviderOverrides()
 
     suspend fun resetAllProviderOverrides() = withContext(Dispatchers.IO) {
+        tmdbProxyOverrideSnapshotRef.set(null)
         dataStore.edit { prefs ->
             prefs.remove(KEY_TMDB_PROXY_BASE_URL)
             prefs.remove(KEY_MOVIES_TV_PRIMARY_URL)

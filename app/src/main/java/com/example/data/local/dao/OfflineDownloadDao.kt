@@ -24,8 +24,14 @@ interface OfflineDownloadDao {
     @Query("SELECT * FROM offline_downloads WHERE streamUrl = :streamUrl LIMIT 1")
     suspend fun getByStreamUrl(streamUrl: String): OfflineDownloadEntity?
 
+    @Query("SELECT * FROM offline_downloads WHERE streamUrl = :streamUrl LIMIT 1")
+    fun getByStreamUrlSync(streamUrl: String): OfflineDownloadEntity?
+
     @Query("SELECT * FROM offline_downloads ORDER BY createdAt DESC")
     suspend fun getAll(): List<OfflineDownloadEntity>
+
+    @Query("SELECT * FROM offline_downloads ORDER BY createdAt DESC")
+    fun getAllSync(): List<OfflineDownloadEntity>
 
     @Query(
         """

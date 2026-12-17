@@ -611,22 +611,6 @@ class StremioAddonProvider(
         }
     }
 
-    internal fun parseStreamsResponse(
-        body: String,
-        exactId: String,
-        source: MediaSource,
-        seasonNumber: Int?,
-        episodeNumber: Int?,
-    ): PlaybackResolutionResult = kotlinx.coroutines.runBlocking {
-        parseStreamsResponseSuspend(
-            body = body,
-            exactId = exactId,
-            source = source,
-            seasonNumber = seasonNumber,
-            episodeNumber = episodeNumber,
-        )
-    }
-
     internal suspend fun parseStreamsResponseSuspend(
         body: String,
         exactId: String,

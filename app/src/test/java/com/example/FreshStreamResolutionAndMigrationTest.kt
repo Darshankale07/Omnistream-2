@@ -387,11 +387,23 @@ class FreshStreamResolutionAndMigrationTest {
             }
         }
 
+        val fakeNetworkClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Thread.sleep(400L)
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(ByteArray(4096).toResponseBody("video/mp4".toMediaType()))
+                    .build()
+            }
+            .build()
         val engine = OmniDownloadEngine(
             context = context,
             offlineDownloadDao = db.offlineDownloadDao(),
             moshi = moshi,
-            httpClient = OkHttpClient.Builder().build(),
+            httpClient = fakeNetworkClient,
             freshStreamResolver = resolver,
         )
 

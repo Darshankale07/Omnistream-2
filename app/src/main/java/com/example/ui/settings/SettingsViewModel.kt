@@ -417,6 +417,7 @@ class SettingsViewModel(
         val trimmed = key.trim()
         if (trimmed.isEmpty()) return
         viewModelScope.launch {
+            container.updateTmdbApiKeySnapshot(trimmed)
             container.settingsStore.saveTmdbApiKey(trimmed)
             onDone()
         }
@@ -424,6 +425,7 @@ class SettingsViewModel(
 
     fun removeTmdbKey(onDone: () -> Unit) {
         viewModelScope.launch {
+            container.updateTmdbApiKeySnapshot(null)
             container.settingsStore.clearTmdbApiKey()
             onDone()
         }
@@ -586,9 +588,11 @@ class SettingsViewModel(
         }
 
         viewModelScope.launch {
+            container.updateTmdbProxyOverrideSnapshot(cleanTmdbProxy.ifEmpty { null })
             container.settingsStore.saveTmdbProxyBaseUrlOverride(cleanTmdbProxy.ifEmpty { null })
             container.settingsStore.saveEnrichmentProxyBaseUrlOverride(cleanEnrichmentProxy.ifEmpty { null })
             container.settingsStore.saveMoviesAndTvPrimaryUrlOverride(cleanMoviesAndTv.ifEmpty { null })
+            container.remoteProviderConfigRepository.refreshIfStale(forceRefresh = false)
             container.streamOrchestrator.clearInMemoryHealthState()
             container.mediaRatingsRepository.clearCaches()
             refreshAdvancedProviderState()
@@ -605,7 +609,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             advancedProvidersFlow.update { it.copy(isValidatingStremioAddon = true) }
             val probe = StremioAddonProvider(
-                httpClient = container.networkModule.mediaHttpClient,
+                httpClient = container.networkModule.streamingHttpClient,
                 moshi = container.networkModule.moshi,
                 manifestUrlProvider = { normalized },
             )
@@ -850,6 +854,7 @@ class SettingsViewModel(
 
     fun resetAllProviderOverrides(onDone: () -> Unit) {
         viewModelScope.launch {
+            container.updateTmdbProxyOverrideSnapshot(null)
             container.settingsStore.resetAllProviderOverrides()
             container.remoteProviderConfigRepository.clearCachedRemoteConfig()
             container.jsPluginRepository.clearCache()

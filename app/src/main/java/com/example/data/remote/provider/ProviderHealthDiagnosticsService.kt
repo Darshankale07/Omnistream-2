@@ -236,9 +236,6 @@ class ProviderHealthDiagnosticsService(
 ) {
 
     private val baseClient: OkHttpClient = baseHttpClient.newBuilder()
-        .apply {
-            interceptors().removeAll { it.javaClass.simpleName.contains("Retry", ignoreCase = true) }
-        }
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(false)

@@ -780,7 +780,7 @@ private fun OmniMainAppShell(
                     val vm: PlayerViewModel = viewModel(
                         factory = PlayerViewModel.Factory(
                             appContext = container.appContext,
-                            mediaHttpClient = container.networkModule.mediaHttpClient,
+                            mediaHttpClient = container.networkModule.streamingHttpClient,
                             playbackResolver = container.playbackResolver,
                             catalogRepository = container.catalogRepository,
                             libraryRepository = container.libraryRepository,
@@ -882,7 +882,7 @@ private fun OmniMainAppShell(
                     val vm: PlayerViewModel = viewModel(
                         factory = PlayerViewModel.Factory(
                             appContext = container.appContext,
-                            mediaHttpClient = container.networkModule.mediaHttpClient,
+                            mediaHttpClient = container.networkModule.streamingHttpClient,
                             playbackResolver = container.playbackResolver,
                             catalogRepository = container.catalogRepository,
                             libraryRepository = container.libraryRepository,
@@ -943,7 +943,7 @@ private fun OmniMainAppShell(
                         key = sessionKey,
                         factory = PlayerViewModel.Factory(
                             appContext = container.appContext,
-                            mediaHttpClient = container.networkModule.mediaHttpClient,
+                            mediaHttpClient = container.networkModule.streamingHttpClient,
                             playbackResolver = container.playbackResolver,
                             catalogRepository = container.catalogRepository,
                             libraryRepository = container.libraryRepository,
